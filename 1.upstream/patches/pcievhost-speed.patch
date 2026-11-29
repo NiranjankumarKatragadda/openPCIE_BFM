@@ -135,7 +135,7 @@
  
      // Ordered set and Training sequence reception state
      LinkEventCount_t linkevent;
-@@ -261,6 +282,29 @@
+@@ -261,6 +282,31 @@
      bool             draining_queue;
      bool             tx_disabled;
  
@@ -149,6 +149,8 @@
 +    uint32_t         replay_start;
 +    int              replay_num;
 +    uint32_t         replay_rec_ticks; // GetLinkRecoveryTicks() when last looked: the timer holds in Recovery
++    bool             retrain_wait;     // REPLAY_NUM rolled over: the replay waits for the retraining
++    uint32_t         retrain_rec;      // ... GetLinkRecoveryTicks() then: it moves once Recovery ran
 +
 +    // openPCIE: one-shot faults (InjectFault()), and the packet being sent
 +    // with its CRC inverted on the wire
@@ -165,7 +167,7 @@
  } PcieModelState_t, *pPcieModelState_t;
  
  // -------------------------------------------------------------------------
-@@ -287,6 +331,7 @@
+@@ -287,6 +333,7 @@
  void        AddPktToQueue        (const pPcieModelState_t const state, const pPkt_t const packet);
  void        AddPktToQueueDelay   (const pPcieModelState_t const state, const pPkt_t const packet);
  void        ExtractPhyInput      (const pPcieModelState_t const state, const uint32_t* const rawlinkin);
@@ -230,16 +232,17 @@
  // -------------------------------------------------------------------------
  // SendPacket()
  //
-@@ -59,6 +70,8 @@
+@@ -59,6 +70,9 @@
  //
  // -------------------------------------------------------------------------
  
 +static void Replay (const int node);
++static bool ReplayRollover (const int node);
 +
  void SendPacket(const int node)
  {
      int lanes = 0, idx = 0;
-@@ -84,6 +97,22 @@
+@@ -84,18 +98,52 @@
  
      this->draining_queue = true;
  
@@ -262,7 +265,22 @@
      // If we have outstanding Acks, clear the head of the queue for the
      // acknowledged packets
      if (!usrconf->DisableAck)
-@@ -93,9 +122,14 @@
+     {
++        // openPCIE: the replay timer holds in Recovery (3.5.2.1): catch it up
++        // on the Recovery since the last look first, before an Ack, a Nak or
++        // the replay after a retraining restarts it (later, it would count
++        // that Recovery twice)
++        {
++            uint32_t rec = GetLinkRecoveryTicks(node);
++            if (this->replay_running)
++            {
++                this->replay_start += rec - this->replay_rec_ticks;
++            }
++            this->replay_rec_ticks = rec;
++        }
++
+         // Service received  acknowledges
+ 
          if (this->curr_ack != NULLACK)
          {
              while ((this->head_p != NULL && this->head_p != this->send_p) &&
@@ -278,7 +296,7 @@
                  tmp_p = this->head_p;
                  this->head_p = this->head_p->NextPkt;
                  CheckFree(tmp_p->data);
-@@ -108,15 +142,100 @@
+@@ -108,15 +156,107 @@
              this->curr_ack = NULLACK;
          }
  
@@ -296,20 +314,21 @@
 +        // already queued go out meanwhile, and again in the replay
 +        if (this->curr_nak != NULLACK && TS_SKP_A7RC(node) && this->LinkWidth == 1 && GetLinkSpeed(node) == 2 &&
 +            !this->nak_wait)
-+        {
+         {
+-            this->send_p = this->head_p;
+-            while (this->send_p->seq > this->curr_nak)
 +            this->nak_wait = true;
 +            this->nak_seen = GetCycleCount(node);
 +        }
 +        if (this->curr_nak != NULLACK &&
 +            !(this->nak_wait && (int32_t)(GetCycleCount(node) - this->nak_seen) < A7RC_NAK_REPLAY_TICKS))
-         {
--            this->send_p = this->head_p;
--            while (this->send_p->seq > this->curr_nak)
++        {
 +            this->nak_wait = false;
 +            while ((this->head_p != NULL && this->head_p != this->send_p) &&
 +                   ((this->head_p->seq != DLLP_SEQ_ID && ((this->curr_nak - this->head_p->seq) & 0xfff) < 2048) ||
 +                    (this->head_p->seq == DLLP_SEQ_ID)))
-+            {
+             {
+-                this->send_p = this->send_p->NextPkt;
 +                if (this->head_p->seq != DLLP_SEQ_ID)
 +                {
 +                    this->replay_num = 0;           // openPCIE: forward progress
@@ -320,28 +339,41 @@
 +                CheckFree(tmp_p);
 +            }
 +            if (this->head_p == NULL)
-             {
--                this->send_p = this->send_p->NextPkt;
++            {
 +                this->head_p = this->end_p = this->send_p;
              }
-+            Replay(node);
              this->curr_nak = NULLACK;
-+            if (this->send_p != NULL)               // openPCIE: a replay counts (3.5.2.1)
++            // openPCIE: a replay counts (3.5.2.1), if there is one: on the
++            // rollover it waits for the retraining (below), as one already waiting
++            if (!this->retrain_wait && this->head_p != this->send_p && ReplayRollover(node))
 +            {
-+                if (++this->replay_num == 4)
-+                {
-+                    VPrint("SendPacket: Info --- REPLAY_NUM rolled over at node %d\n", node);
-+                    CorrectableDetected(this);      // REPLAY_NUM Rollover
-+                    this->replay_num = 0;
-+                }
-+                this->replay_start = GetCycleCount(node);
++                CorrectableDetected(this);          // REPLAY_NUM Rollover
 +            }
++            else if (!this->retrain_wait)
++            {
++                Replay(node);
++                if (this->send_p != NULL)
++                {
++                    this->replay_start = GetCycleCount(node);
++                }
++            }
++        }
++
++        // openPCIE: REPLAY_NUM rolled over: the replay once the link retrained
++        // (3.5.2.1). Recovery ran when its ticks moved; this runs only with
++        // the transmitter on, so in L0 again
++        if (this->retrain_wait && GetLinkRecoveryTicks(node) != this->retrain_rec)
++        {
++            this->retrain_wait = false;
++            Replay(node);
++            this->replay_start = GetCycleCount(node);
 +        }
 +
 +        // openPCIE: the replay timer (3.5.2.1) runs while a TLP sent is not
 +        // Acked, from its start or the last Ack that purged; on expiry the
-+        // unAcked TLPs go again, and REPLAY_NUM counts up (Recovery at 4 is
-+        // the LTSSM's, logged here). Upstream had none: it replayed on a Nak only
++        // unAcked TLPs go again, and REPLAY_NUM counts up; its rollover
++        // retrains the link first (ReplayRollover()). Upstream had none: it
++        // replayed on a Nak only
 +        {
 +            bool unacked = false;
 +            for (tmp_p = this->head_p; tmp_p != NULL && tmp_p != this->send_p; tmp_p = tmp_p->NextPkt)
@@ -355,12 +387,6 @@
 +            bool     x4    = this->LinkWidth == 4;   // the wrapper's width: the link's, here
 +            uint32_t timer = (GetLinkSpeed(node) == 2) ? (a7x1 ? 2 * REPLAY_TIMER_GEN1 : x4 ? REPLAY_TIMER_GEN2_X4 : REPLAY_TIMER_GEN2)
 +                                                       : (x4 ? REPLAY_TIMER_GEN1_X4 : REPLAY_TIMER_GEN1);
-+            uint32_t rec   = GetLinkRecoveryTicks(node);
-+            if (this->replay_running)
-+            {
-+                this->replay_start += rec - this->replay_rec_ticks;   // held in Recovery (3.5.2.1)
-+            }
-+            this->replay_rec_ticks = rec;
 +            if (!unacked)
 +            {
 +                this->replay_running = false;
@@ -370,21 +396,20 @@
 +                this->replay_running = true;
 +                this->replay_start   = GetCycleCount(node);
 +            }
-+            else if ((int32_t)(GetCycleCount(node) - this->replay_start) >= (int32_t)timer && !this->nak_wait)
++            else if ((int32_t)(GetCycleCount(node) - this->replay_start) >= (int32_t)timer && !this->nak_wait &&
++                     !this->retrain_wait)
 +            {
 +                CorrectableDetected(this);          // Replay Timer Timeout (and Rollover)
-+                if (++this->replay_num == 4)
++                if (!ReplayRollover(node))
 +                {
-+                    VPrint("SendPacket: Info --- REPLAY_NUM rolled over at node %d\n", node);
-+                    this->replay_num = 0;
++                    Replay(node);
 +                }
-+                Replay(node);
 +                this->replay_start = GetCycleCount(node);
 +            }
          }
  
          // If we've ACk/NAKs to send, insert to front of send list
-@@ -165,6 +284,18 @@
+@@ -165,6 +305,18 @@
      // Main output packet loop
      do
      {
@@ -403,7 +428,7 @@
          // Loop through lanes
          for (lanes = 0; lanes < this->LinkWidth; lanes++)
          {
-@@ -186,14 +317,70 @@
+@@ -186,14 +338,70 @@
              }
              else
              {
@@ -476,7 +501,7 @@
  
              // Last lane
              if (lanes == (this->LinkWidth-1))
-@@ -222,7 +409,22 @@
+@@ -222,7 +430,22 @@
              // At end of packet move to next unless padding
              if (this->send_p)
              {
@@ -500,7 +525,7 @@
                  {
                      // At the end of the packet output DLLP/TLP to display
                      if (this->send_p->data[0] == SDP)
-@@ -233,10 +435,90 @@
+@@ -233,10 +456,90 @@
                      {
                          DispTl(this, this->send_p, false);
                      }
@@ -591,7 +616,7 @@
                      padding = (this->send_p == NULL);
                  }
              }
-@@ -628,6 +910,8 @@
+@@ -628,6 +931,8 @@
      SET_CPL_CID(cid, pkt_p);
      SET_CPL_RID(rid, pkt_p);
      SET_CPL_STATUS(status, pkt_p);
@@ -600,7 +625,7 @@
      SET_CPL_BYTE_COUNT(status ? 4 : CalcByteCount(rlength, fbe, lbe), pkt_p);
      SET_CPL_LOW_ADDR(status ? 0 : (addr | CalcLoAddr(fbe)) & 0x7f, pkt_p);
      SET_DLLP_SEQ(this->seq, pkt_p);
-@@ -1374,7 +1658,7 @@
+@@ -1374,7 +1679,7 @@
  
      // If no Ack pending, or requested Ack is higher than current sequence, generate
      // a new packet and set Ack pointer to it
@@ -609,7 +634,7 @@
      {
  
          // Free up space for superseded Ack
-@@ -1458,12 +1742,14 @@
+@@ -1458,12 +1763,14 @@
  
      // If no Nak pending, or requested Nak is lowest sequence, generate
      // a new packet and set NAK pointer to it
@@ -626,7 +651,7 @@
              CheckFree(this->nak_to_send_p->data);
              CheckFree(this->nak_to_send_p);
          }
-@@ -1571,7 +1857,53 @@
+@@ -1571,7 +1878,53 @@
      packet->Retry = 0;
      packet->ByteCount = 8;
  
@@ -681,7 +706,7 @@
  
      if (!queue)
      {
-@@ -1734,7 +2066,7 @@
+@@ -1734,7 +2087,7 @@
          for (lanes = 0; lanes < this->LinkWidth; lanes++)
          {
              LinkOut[sequence][lanes] = (sequence == 0) ? COM : Type;
@@ -690,7 +715,7 @@
                                      lanes, this->LinkWidth, node), lanes != this->LinkWidth-1, node);
  
              // When the last OS symbol is being output, display the OS
-@@ -1836,7 +2168,9 @@
+@@ -1836,7 +2189,9 @@
              }
              else if (sequence == TS_DATA_RATE_SEQ)
              {
@@ -701,7 +726,7 @@
              }
              else if (sequence == TS_CONTROL_SEQ)
              {
-@@ -1847,7 +2181,7 @@
+@@ -1847,7 +2202,7 @@
                  LinkOut[sequence][lanes] = identifier;
              }
  
@@ -710,7 +735,7 @@
                                                             lanes, this->LinkWidth, node), lanes != this->LinkWidth-1, node);
  
              // When the last TS symbol is being output, display the TS
-@@ -1869,6 +2203,14 @@
+@@ -1869,6 +2224,14 @@
      }
  
      this->draining_queue = old_draining_state;
@@ -725,7 +750,7 @@
  }
  
  void SendTs (const int identifier, const int lane_num, const int link_num, const int n_fts, const int control, const bool is_gen2, const int node)
-@@ -2050,6 +2392,34 @@
+@@ -2050,6 +2413,34 @@
  }
  
  // -------------------------------------------------------------------------
@@ -760,7 +785,7 @@
  // ResetEventCount()
  //
  // Clear count for each lane for give OS/TS type. Returns
-@@ -2491,6 +2861,37 @@
+@@ -2491,6 +2882,37 @@
  }
  
  // -------------------------------------------------------------------------
@@ -798,7 +823,7 @@
  // SetTxDisabled()
  //
  // -------------------------------------------------------------------------
-@@ -2511,6 +2912,113 @@
+@@ -2511,6 +2933,130 @@
  }
  
  // -------------------------------------------------------------------------
@@ -878,6 +903,23 @@
 +// DLLPs already sent between them: an old UpdateFC could move the partner's
 +// credit limit back (upstream sent them again)
 +// -------------------------------------------------------------------------
++
++static bool ReplayRollover (const int node)
++{
++    // openPCIE: REPLAY_NUM counts a replay; from 3 it rolls over to 0: the
++    // link retrains (Recovery), and the replay waits until that is done
++    // (3.5.2.1). Returns true on the rollover, the replay not yet sent
++    if (++this->replay_num < 4)
++    {
++        return false;
++    }
++    VPrint("SendPacket: Info --- REPLAY_NUM rolled over at node %d: retraining the link\n", node);
++    this->replay_num   = 0;
++    this->retrain_wait = true;
++    this->retrain_rec  = GetLinkRecoveryTicks(node);
++    RetrainLink(node);
++    return true;
++}
 +
 +static void Replay (const int node)
 +{
@@ -1822,7 +1864,7 @@
          pmem[idx++] = (addr & ADDR_LO_BYTE_MASK);
  
          // Jump over payload and tail
-@@ -1716,7 +2051,27 @@
+@@ -1716,7 +2051,29 @@
      state->head_p        = state->send_p        = state->end_p = NULL;
      state->ack_to_send_p = state->nak_to_send_p = NULL;
      state->curr_ack      = state->curr_nak      = NULLACK;
@@ -1840,6 +1882,8 @@
 +    state->replay_running = false;
 +    state->replay_num    = 0;
 +    state->replay_rec_ticks = 0;
++    state->retrain_wait  = false;
++    state->retrain_rec   = 0;
 +    state->dup_copy      = NULL;
 +    state->fault         = 0;
 +    state->corrupt_p     = NULL;
@@ -1850,7 +1894,7 @@
  
      for (fc_vc = 0; fc_vc < NUM_VIRTUAL_CHANNELS; fc_vc++)
      {
-@@ -1821,8 +2176,20 @@
+@@ -1821,8 +2178,20 @@
      // Remove any previous linkage
      packet->NextPkt = NULL;
  
@@ -1873,7 +1917,7 @@
      {
          state->end_p = state->send_p = state->head_p = packet;
      // Queue has at least one packet
-@@ -1844,6 +2211,7 @@
+@@ -1844,6 +2213,7 @@
              state->NakHolder.NextPkt = packet;
          }
  
@@ -1881,7 +1925,7 @@
          // Point current end of queue NextPkt pointer to
          // the new packet, and then update end_p to the
          // added packet.
-@@ -1910,7 +2278,9 @@
+@@ -1910,7 +2280,9 @@
  
      for (idx = 0; idx < state->LinkWidth; idx++)
      {
@@ -1892,7 +1936,7 @@
  
          // ----- Extracting Ordered Sets/Training Sequences for each lane -----
  
-@@ -1986,6 +2356,19 @@
+@@ -1986,6 +2358,19 @@
                  case  5: linkevent->Tseq[idx].control  = linkin[idx];
                      break;
                  case  6: linkevent->Tseq[idx].id       = linkin[idx];
@@ -1912,7 +1956,7 @@
                      break;
                  case  7: case  8: case  9: case 10:
                  case 11: case 12: case 13: case 14: case 15:
-@@ -2069,12 +2452,18 @@
+@@ -2069,12 +2454,18 @@
                  pkt->data = state->pRxPktData;
                  pkt->seq  = (pkt->data[0] == SDP) ? DLLP_SEQ_ID : ((((pkt->data[1] & 0xff) << 8) | (pkt->data[2] & 0xff)) & 0xfff);
                  pkt->Retry = 0;
@@ -1932,7 +1976,7 @@
              }
          }
      }
-@@ -2107,29 +2496,65 @@
+@@ -2107,29 +2498,65 @@
  
  void TxFcInitInt (const pFlowControl_t const flw, const pUserConfig_t const usrcfg, const int node)
  {
@@ -2006,7 +2050,7 @@
          // Ensure that at least one InitFC2 set is transmitted, even if at INITFC_FI2 already
          if (flw->fc_state[0] == INITFC_FI2 && flw->fc_init_count[0] >= FC_INIT_SENT_MIN)
          {
-@@ -2148,6 +2573,11 @@
+@@ -2148,6 +2575,11 @@
      DebugVPrint("** Received InitFC type %d hdrval=%d dataval=%d rx_fc_state=%d fc_state=%d @ node %d\n",
              type, hdrval, dataval, flw->rx_fc_state[0], flw->fc_state[0], node);
  

@@ -143,7 +143,7 @@ enum
     R_FC_ORDER, R_FC_SAME, R_FC_INF, R_FC_FWD, R_FC_RANGE, R_FC_PERIOD, R_TLP_EARLY, R_EP_CREDITS,
     R_CFG_ID, R_CFG_HEADER, R_CFG_CAPS, R_CFG_PCIE_CAP, R_CFG_LINK, R_CFG_EXT_CAPS, R_CFG_BAR, R_CFG_RO,
     R_CFG_RW1C, R_CFG_FN, R_ORDER, R_DLLP_RSVD, R_FC_INIT_MIN, R_FC_CPL_INF, R_FC_RETURN, R_FRAMING,
-    R_UR, R_CRS, R_ERR_STATUS, R_REPLAY_ORDER, R_BAD_TLP, R_DUPLICATE, R_REQ_BME,
+    R_UR, R_CRS, R_ERR_STATUS, R_REPLAY_ORDER, R_BAD_TLP, R_DUPLICATE, R_REPLAY_NUM, R_REQ_BME,
     R_PL_L0_ONLY, R_PL_SPEED, R_PL_TS_FIELDS, R_PL_SKP, R_PL_EIOS,
     R_NUM
 };
@@ -212,6 +212,7 @@ static Rule rules[R_NUM] =
     {"DL.REPLAY-ORDER", "3.5.2.1", "a replay starts at the oldest unAcked TLP (after a Nak, the one after its), in order, before any new TLP"},
     {"DL.BAD-TLP",      "3.5.3.1", "a TLP with a bad LCRC is Naked with the last good sequence number, and dropped"},
     {"DL.DUPLICATE",    "3.5.3.1", "a duplicate TLP (sent again after its Ack) is Acked within the Ack latency limit, not Naked, and dropped"},
+    {"DL.REPLAY-NUM",   "3.5.2.1", "REPLAY_NUM rolls over on the 4th replay without an Ack or Nak that advanced: that replay only after the endpoint retrained the link (its TS1)"},
     {"TL.REQ-BME",      "7.5.1.1", "the endpoint's memory and I/O requests only with Bus Master Enable set"},
     {"PL.L0-ONLY",      "4.2.6.4", "no TLP or DLLP from the endpoint's first TS1/TS2 of a training or Recovery until it can be in L0: the RC back in L0, or 16 symbol times and a DLLP after the RC began Configuration.Idle or Recovery.Idle"},
     {"PL.SPEED",        "4.2.6.4.3", "a speed change up only in a Recovery whose TS2s from the endpoint carried speed_change, to a rate they advertised (down to 2.5 GT/s: also the fallback, 4.2.6.4.2)"},
@@ -252,6 +253,8 @@ static unsigned rc_nullified  = 0;      // the RC's nullified TLPs (FAULT_TX_NUL
 static bool     poison_np     = false;  // a poisoned non-posted request: its UR, and maybe Non-Fatal too
 static unsigned rc_naks       = 0;      // for the report: the RC's Naks, the endpoint's replays
 static unsigned ep_rpl_runs   = 0, ep_rpl_tlps = 0;
+static unsigned ep_rpl_noprog = 0;      // the endpoint's replays since an Ack or Nak advanced (its REPLAY_NUM)
+static bool     ep_ts_since   = false;  // ... a TS1/TS2 from it since its last replay: it retrained
 
 // The probe: the endpoint's Data Link timing, as the RC sees it (with the
 // link), printed at the end (ChkReport()), as openPCIE's HM_PROBE measures
@@ -1579,6 +1582,14 @@ static void RxTlp(const pPkt_t pkt, const int edb)
             }
             corr_since  |= !rc_nak_since;        // the endpoint's Replay Timer Timeout: Correctable
             rc_nak_since = false;               // a Nak excuses one replay
+            // REPLAY_NUM rolls over on the 4th replay without progress: the
+            // link retrains before that replay goes (3.5.2.1)
+            if (++ep_rpl_noprog == 4)
+            {
+                Check(R_REPLAY_NUM, ep_ts_since, "TLP %d: the 4th replay without an Ack that advanced, and no retraining (TS1) before it", seq);
+                ep_rpl_noprog = 0;
+            }
+            ep_ts_since = false;
         }
         ep_last_rpl   = (seq == ((ep_next_seq - 1) & 0xfff)) ? -1 : seq;   // the newest TLP ends the replay
         ep_tx_ns[seq] = L0Now();
@@ -1665,6 +1676,7 @@ static void TxPkt(const pPkt_t pkt)
                 ep_acked       = a;
                 ep_ack_prev_ns = ep_ack_ns;
                 ep_ack_ns      = L0Now();
+                ep_rpl_noprog  = 0;             // forward progress: REPLAY_NUM back to 0
             }
         }
         else if (base == DL_INITFC2_P || base == DL_INITFC2_NP || base == DL_INITFC2_CPL)
@@ -1939,6 +1951,7 @@ static void OsMonitor(int type, int lane, pTS_t ts, void *usrptr)
         return;
     }
     pl_ep_training = true;
+    ep_ts_since    = true;                      // DL.REPLAY-NUM: a retraining
     if (!train && st != CHK_LTSSM_RECOVERY && st != CHK_LTSSM_L0)
     {
         return;                                 // the RC in Detect: the endpoint may be ahead
