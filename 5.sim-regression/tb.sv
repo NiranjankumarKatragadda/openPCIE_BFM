@@ -76,14 +76,17 @@ module tb #(
 
   localparam int L = LANES;
 
-  bit   [16*L-1:0] rc_rx_data, ep_rx_data;
-  bit   [ 2*L-1:0] rc_rx_datak, ep_rx_datak;
-  logic [16*L-1:0] rc_tx_data, ep_tx_data;
-  logic [ 2*L-1:0] rc_tx_datak, ep_tx_datak;
+  localparam int N = 2 * L;   // symbols per PCLK: two per lane
+
+  // the link, one symbol per element (openPCIE_BFM_pkg); what the models
+  // receive carries the Receiver Errors a PHY reported (PHY=core: none)
+  vh_rx_sym_t [N-1:0] rc_rx, ep_rx;
+  vh_sym_t    [N-1:0] rc_tx, ep_tx;
 
   if (PHY) begin : g_phy
-    logic [16*L-1:0] p_tx_data, p_rx_data, ep_tx_q;
-    logic [ 2*L-1:0] p_tx_datak, p_rx_datak, ep_txk_q;
+    logic [16*L-1:0] p_tx_data, p_rx_data;
+    logic [ 2*L-1:0] p_tx_datak, p_rx_datak;
+    vh_sym_t [N-1:0] ep_tx_q;
     logic [   L-1:0] p_tx_elec_idle, p_rx_valid, p_rx_elec_idle;
     logic [     1:0] p_powerdown;
     logic [     2:0] p_rx_status;
@@ -97,10 +100,8 @@ module tb #(
         .rst_n        (nreset),
         .link_up      (),
         .vh_gen2      (rc_gen2),
-        .vh_txdata    (rc_tx_data),
-        .vh_txdatak   (rc_tx_datak),
-        .vh_rxdata    (rc_rx_data),
-        .vh_rxdatak   (rc_rx_datak),
+        .vh_tx        (rc_tx),
+        .vh_rx        (rc_rx),
         .mac_reset    (p_mac_reset),
         .powerdown    (p_powerdown),
         .rate         (p_rate),
@@ -109,7 +110,7 @@ module tb #(
         .tx_data      (p_tx_data),
         .tx_datak     (p_tx_datak),
         .phy_status   (p_phy_status),
-        .rx_status    (p_rx_status),
+        .rx_status    ({L{p_rx_status}}),   // pipe_phy_core: one RxStatus for all lanes
         .rx_valid     (p_rx_valid),
         .rx_elec_idle (p_rx_elec_idle),
         .rx_data      (p_rx_data),
@@ -138,34 +139,29 @@ module tb #(
         .rx_data      (p_rx_data),
         .rx_datak     (p_rx_datak),
         .rcvr_present (ep_nreset),
-        .host_rxdata  (ep_rx_data),
-        .host_rxdatak (ep_rx_datak),
-        .host_txdata  (ep_tx_q),
-        .host_txdatak (ep_txk_q)
+        .host_rx      (ep_rx),
+        .host_tx      (ep_tx_q)
     );
 
     // the endpoint's TX through one register stage, as on the link without PHY
     always_ff @(posedge pclk or negedge nreset) begin
-      if (!nreset) begin
-        ep_tx_q  <= {2 * L{NOSIG_SYM[7:0]}};
-        ep_txk_q <= '1;
-      end
-      else begin
-        ep_tx_q  <= ep_tx_data;
-        ep_txk_q <= ep_tx_datak;
-      end
+      if (!nreset) ep_tx_q <= {N{NOSIG_SYM}};
+      else         ep_tx_q <= ep_tx;
     end
   end : g_phy
   else begin : g_link
-    // the link: one register stage each way, idle (NOSIG) in reset
+    // the link: one register stage each way, idle (NOSIG) in reset; no PHY,
+    // so no Receiver Error (err 0)
     always_ff @(posedge pclk or negedge nreset) begin
       if (!nreset) begin
-        {rc_rx_data, rc_rx_datak} <= {{2 * L{NOSIG_SYM[7:0]}}, {2 * L{1'b1}}};
-        {ep_rx_data, ep_rx_datak} <= {{2 * L{NOSIG_SYM[7:0]}}, {2 * L{1'b1}}};
+        rc_rx <= {N{1'b0, NOSIG_SYM}};
+        ep_rx <= {N{1'b0, NOSIG_SYM}};
       end
       else begin
-        {rc_rx_data, rc_rx_datak} <= {ep_tx_data, ep_tx_datak};
-        {ep_rx_data, ep_rx_datak} <= {rc_tx_data, rc_tx_datak};
+        for (int i = 0; i < N; i++) begin
+          rc_rx[i] <= {1'b0, ep_tx[i]};
+          ep_rx[i] <= {1'b0, rc_tx[i]};
+        end
       end
     end
   end : g_link
@@ -177,10 +173,8 @@ module tb #(
         .DataWidth (16)
     ) pipe_view (
         .pclk (pclk),
-        .dn   (rc_tx_data),
-        .dnk  (rc_tx_datak),
-        .up   (ep_tx_data),
-        .upk  (ep_tx_datak)
+        .dn   (rc_tx),
+        .up   (ep_tx)
     );
   end : g_view
 
@@ -193,10 +187,8 @@ module tb #(
     ) u_rc (
         .pclk               (pclk),
         .nreset             (nreset),
-        .RxData             (rc_rx_data),
-        .RxDataK            (rc_rx_datak),
-        .TxData             (rc_tx_data),
-        .TxDataK            (rc_tx_datak),
+        .Rx               (rc_rx),
+        .Tx               (rc_tx),
         .pipe_dn_pclk       (),
         .pipe_dn_data       (),
         .pipe_dn_datak      (),
@@ -245,10 +237,8 @@ module tb #(
     ) u_ep (
         .pclk               (pclk),
         .nreset             (ep_nreset),
-        .RxData             (ep_rx_data),
-        .RxDataK            (ep_rx_datak),
-        .TxData             (ep_tx_data),
-        .TxDataK            (ep_tx_datak),
+        .Rx               (ep_rx),
+        .Tx               (ep_tx),
         .pipe_dn_pclk       (),
         .pipe_dn_data       (),
         .pipe_dn_datak      (),
@@ -310,10 +300,8 @@ module tb #(
         .gen2               (rate_sel),
         .nreset             (nreset),
         .Gen2ClkSel         (rc_gen2),
-        .RxData             (rc_rx_data),
-        .RxDataK            (rc_rx_datak),
-        .TxData             (rc_tx_data),
-        .TxDataK            (rc_tx_datak),
+        .Rx               (rc_rx),
+        .Tx               (rc_tx),
         .pipe_dn_pclk       (),
         .pipe_dn_data       (),
         .pipe_dn_datak      (),
@@ -365,10 +353,8 @@ module tb #(
         .gen2               (rate_sel),
         .nreset             (ep_nreset),
         .Gen2ClkSel         (),
-        .RxData             (ep_rx_data),
-        .RxDataK            (ep_rx_datak),
-        .TxData             (ep_tx_data),
-        .TxDataK            (ep_tx_datak),
+        .Rx               (ep_rx),
+        .Tx               (ep_tx),
         .pipe_dn_pclk       (),
         .pipe_dn_data       (),
         .pipe_dn_datak      (),

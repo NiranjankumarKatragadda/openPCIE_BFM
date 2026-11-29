@@ -210,7 +210,7 @@ static Rule rules[R_NUM] =
     {"TL.CRS",          "2.3.1",   "CRS only until the first successful Configuration Completion"},
     {"CFG.ERR-STATUS",  "6.2.5",   "Device Status after an error, Figure 6-2 (no AER): a posted UR Non-Fatal and UR Detected; an Advisory one (non-posted UR, RBER) no severity; Bad TLP/DLLP, replay timeout Correctable"},
     {"DL.REPLAY-ORDER", "3.5.2.1", "a replay starts at the oldest unAcked TLP (after a Nak, the one after its), in order, before any new TLP"},
-    {"DL.BAD-TLP",      "3.5.3.1", "a TLP with a bad LCRC is Naked with the last good sequence number, and dropped"},
+    {"DL.BAD-TLP",      "3.5.3.1", "a TLP with a bad LCRC, or with a Receiver Error (an 8b/10b disparity error, 4.2.1.3), is Naked with the last good sequence number, and dropped"},
     {"DL.DUPLICATE",    "3.5.3.1", "a duplicate TLP (sent again after its Ack) is Acked within the Ack latency limit, not Naked, and dropped"},
     {"DL.REPLAY-NUM",   "3.5.2.1", "REPLAY_NUM rolls over on the 4th replay without an Ack or Nak that advanced: that replay only after the endpoint retrained the link (its TS1)"},
     {"TL.REQ-BME",      "7.5.1.1", "the endpoint's memory and I/O requests only with Bus Master Enable set"},
@@ -497,7 +497,7 @@ static void RxAckNak(const bool nak, const int seq)
     // A bad TLP: Naked with the sequence number before it, not Acked
     if (rc_bad_seq >= 0 && (nak || NotBehind(seq, rc_bad_seq, 4096)))
     {
-        Check(R_BAD_TLP, nak && seq == ((rc_bad_seq - 1) & 0xfff), "TLP %d sent with a bad LCRC or a skipped sequence number: the endpoint's %s %d",
+        Check(R_BAD_TLP, nak && seq == ((rc_bad_seq - 1) & 0xfff), "TLP %d sent with a bad LCRC, a skipped sequence number or a disparity error: the endpoint's %s %d",
               rc_bad_seq, nak ? "Nak" : "Ack", seq);
         if (nak)
         {
@@ -1709,9 +1709,19 @@ static void TxPkt(const pPkt_t pkt)
         uint32_t bc = ((H(d, 6) & 0xf) << 8) | H(d, 7);
         ep_np_done += !(H(d, 0) & TL_TYPE_WRITE) || (bc ? bc : 4096) <= Len(d) * 4;
     }
+    // A symbol from the wrong disparity column (serial): a Receiver Error, so
+    // the endpoint drops the TLP and Naks it, with the last good one (4.2.1.3,
+    // 3.5.3.1). The TLP it went in: the first new one after which the fault
+    // no longer waits (one with no symbol to take it passes it on)
+    if (seq == ((rc_last_seq + 1) & 0xfff) && (rc_fault_arm & FAULT_TX_BAD_DISP) && !(GetFaults(chk_node) & FAULT_TX_BAD_DISP))
+    {
+        rc_bad_seq    = seq;
+        rc_fault_arm &= ~FAULT_TX_BAD_DISP;
+        corr_since    = true;                   // the endpoint's Receiver Error
+    }
     // A bad LCRC, or a sequence number one ahead on the wire: the endpoint
     // Naks, with the last good one (3.5.3.1)
-    if (seq == ((rc_last_seq + 1) & 0xfff) && (rc_fault_arm & (FAULT_TX_BAD_LCRC | FAULT_TX_SEQ_SKIP)))
+    else if (seq == ((rc_last_seq + 1) & 0xfff) && (rc_fault_arm & (FAULT_TX_BAD_LCRC | FAULT_TX_SEQ_SKIP)))
     {
         rc_bad_seq    = seq;
         rc_fault_arm &= (rc_fault_arm & FAULT_TX_BAD_LCRC) ? ~FAULT_TX_BAD_LCRC : ~FAULT_TX_SEQ_SKIP;
@@ -2062,8 +2072,8 @@ int ChkReport(void)
     // The RC's faults: each hit a TLP and was answered
     if (rc_fault_arm || rc_bad_seq >= 0 || rc_dup_seq >= 0 || rc_nak_owed)
     {
-        Check(R_BAD_TLP, rc_bad_seq < 0 && !(rc_fault_arm & (FAULT_TX_BAD_LCRC | FAULT_TX_SEQ_SKIP)),
-              "a TLP sent with a bad LCRC or a skipped sequence number never Naked");
+        Check(R_BAD_TLP, rc_bad_seq < 0 && !(rc_fault_arm & (FAULT_TX_BAD_LCRC | FAULT_TX_SEQ_SKIP | FAULT_TX_BAD_DISP)),
+              "a TLP sent with a bad LCRC, a skipped sequence number or a disparity error never Naked");
         Check(R_DUPLICATE, rc_dup_seq < 0 && !(rc_fault_arm & FAULT_TX_DUP), "a TLP sent twice never Acked");
         Check(R_REPLAY_ORDER, !rc_nak_owed, "the replay after the RC's Nak never came");
     }

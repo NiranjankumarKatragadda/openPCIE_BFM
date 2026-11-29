@@ -49,17 +49,18 @@
 //   decoder page of a dump. See PIPEx1__pcieVHost.sv.
 //==========================================================================
 
-module RCPIPEx1__pcieVHost #(
+module RCPIPEx1__pcieVHost
+  import openPCIE_BFM_pkg::*;
+#(
     parameter int NodeNum   = 1,
     parameter int DataWidth = 64,  // 8, 16, 32 or 64
     parameter int DllBytes  = 8    // dll_rx_data width, in bytes
 ) (
     input  logic                     pclk,
     input  logic                     nreset,
-    input  logic [  DataWidth-1:0]   RxData,
-    input  logic [DataWidth/8-1:0]   RxDataK,
-    output logic [  DataWidth-1:0]   TxData,
-    output logic [DataWidth/8-1:0]   TxDataK,
+    // the link, one symbol per element (PIPEx1__pcieVHost)
+    input  vh_rx_sym_t [DataWidth/8-1:0] Rx,
+    output vh_sym_t    [DataWidth/8-1:0] Tx,
     output logic                     pipe_dn_pclk,
     output logic [  DataWidth-1:0]   pipe_dn_data,
     output logic [DataWidth/8-1:0]   pipe_dn_datak,

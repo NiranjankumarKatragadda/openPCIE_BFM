@@ -10,9 +10,10 @@
 //   Lanes = 1 it is openCologne-PCIE's PIPEx1__pcieVHost, which that project
 //   uses for its host and its mock EP.
 //
-//   TxData/RxData are this node's PIPE link, lane l in bits
-//   [l*DataWidth +: DataWidth]. x1 runs upstream's pcieVHostPipex1, x4 our
-//   pcieVHostPipexN (2.rtl/pcieVHostPipexN.sv). The other outputs are named by
+//   Tx/Rx are this node's PIPE link (vh_sym_t, vh_rx_sym_t: openPCIE_BFM_pkg);
+//   inside, TxData/RxData, lane l in bits [l*DataWidth +: DataWidth]. x1
+//   runs upstream's pcieVHostPipex1, x4 our pcieVHostPipexN
+//   (2.rtl/pcieVHostPipexN.sv). The other outputs are named by
 //   link direction, the same on both sides (dn = RC -> EP, up = EP -> RC),
 //   with the names WaveCrux auto-binds (a decoder signal matches the suffix
 //   of a port name under a shared prefix):
@@ -34,7 +35,9 @@
 //   of an alias from 1.1.
 //==========================================================================
 
-module PIPExN__pcieVHost #(
+module PIPExN__pcieVHost
+  import openPCIE_BFM_pkg::*;
+#(
     parameter int NodeNum   = 1,
     parameter bit EndPoint  = 0,   // 0: RC, 1: EP
     parameter int Lanes     = 1,   // 1 or 4
@@ -46,12 +49,12 @@ module PIPExN__pcieVHost #(
     input  logic                     nreset,
     output logic                     Gen2ClkSel, // GEN2_CLK register: the test bench's clocks are Gen2
 
-    // the PIPE link of this node: electrical idle is NOSIG (K flag, 0xFF) per
-    // symbol, on every simulator (pcieVHostPipex1.sv)
-    input  logic [  Lanes*DataWidth-1:0] RxData,
-    input  logic [Lanes*DataWidth/8-1:0] RxDataK,
-    output logic [  Lanes*DataWidth-1:0] TxData,
-    output logic [Lanes*DataWidth/8-1:0] TxDataK,
+    // the PIPE link of this node, one symbol per element, lane l in elements
+    // [l*DataWidth/8 +: DataWidth/8] (openPCIE_BFM_pkg): electrical idle is
+    // NOSIG (K flag, 0xFF) per symbol, on every simulator (pcieVHostPipex1.sv);
+    // Rx with the Receiver Error a PHY reported
+    input  vh_rx_sym_t [Lanes*DataWidth/8-1:0] Rx,
+    output vh_sym_t    [Lanes*DataWidth/8-1:0] Tx,
 
     // PIPE, by link direction
     output logic                     pipe_dn_pclk,
@@ -123,6 +126,19 @@ module PIPExN__pcieVHost #(
     repeat (DataWidth / 4 - 1) #(half * 1ns / 1000.0) pcieclk = ~pcieclk;
   end
 
+  // The link as words and K flags, lane l in bits [l*DataWidth +: DataWidth],
+  // for the model and by the names the WaveCrux sessions use (RxData,
+  // RxDataK, TxData, TxDataK); RxErr, bit 9 of the model's link symbol
+  logic [  Lanes*DataWidth-1:0] RxData,  TxData;
+  logic [Lanes*DataWidth/8-1:0] RxDataK, TxDataK, RxErr;
+
+  for (genvar s = 0; s < Lanes * DataWidth / 8; s++) begin : g_sym
+    assign RxData [8*s +: 8] = Rx[s].sym.data;
+    assign RxDataK[s]        = Rx[s].sym.k;
+    assign RxErr  [s]        = Rx[s].err;
+    assign Tx[s]             = {TxDataK[s], TxData[8*s +: 8]};
+  end
+
   // The model's taps, as this node sees them: Tx = sent, Rx = received
   logic [31:0] tap_tx_data, tap_rx_data, tap_dllp_tx, tap_dllp_rx;
   logic        tap_tx_sop, tap_tx_eop, tap_tx_valid;
@@ -142,6 +158,7 @@ module PIPExN__pcieVHost #(
         .ClkOut     (  /*LINT:OK*/),  // the test bench makes the clocks
         .RxData     (RxData),
         .RxDataK    (RxDataK),
+        .RxErr      (RxErr),
         .TxData     (TxData),
         .TxDataK    (TxDataK),
         .TlpTxData  (tap_tx_data),
@@ -171,6 +188,7 @@ module PIPExN__pcieVHost #(
         .ClkOut     (  /*LINT:OK*/),  // the test bench makes the clocks
         .RxData     (RxData),
         .RxDataK    (RxDataK),
+        .RxErr      (RxErr),
         .TxData     (TxData),
         .TxDataK    (TxDataK),
         .TlpTxData  (tap_tx_data),

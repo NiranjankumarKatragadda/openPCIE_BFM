@@ -53,7 +53,7 @@ unsigned ChkTagGen(const int tag);   // non-posted requests sent with 'tag' so f
 // was sent (the endpoint must still set UR Detected, CFG.ERR-STATUS)
 void ChkExpectUr(const int tag);
 void ChkUrPosted(void);
-void ChkFault(const int fault);                     // the RC injects FAULT_TX_BAD_LCRC, _DUP, _SEQ_SKIP (pcie.h) or CHK_FAULT_ACK_UNSENT next
+void ChkFault(const int fault);                     // the RC injects FAULT_TX_BAD_LCRC, _DUP, _SEQ_SKIP, _BAD_DISP (pcie.h) or CHK_FAULT_ACK_UNSENT next
 int  ChkEpNextSeq(void);                            // the endpoint's next new sequence number, as the RC saw it
 void ChkBurst(const bool on);                       // the RC's posted burst: measure its throughput (the probe)
 #define CHK_FAULT_ACK_UNSENT 0x10000                // the RC Acks a TLP the endpoint never sent (no pcie.h bit)

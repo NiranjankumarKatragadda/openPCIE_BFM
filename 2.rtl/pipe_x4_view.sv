@@ -16,15 +16,18 @@
 //   name a generate block at all.
 //==========================================================================
 
-module pipe_x4_view #(
+module pipe_x4_view
+  import openPCIE_BFM_pkg::*;
+#(
     parameter int DataWidth = 16
 ) (
-    input logic                     pclk,
-    input logic [4*DataWidth  -1:0] dn,   // RC -> EP, lane l in [l*DataWidth +: DataWidth]
-    input logic [4*DataWidth/8-1:0] dnk,
-    input logic [4*DataWidth  -1:0] up,   // EP -> RC
-    input logic [4*DataWidth/8-1:0] upk
+    // one symbol per element, lane l in [l*DataWidth/8 +: DataWidth/8]
+    input logic                        pclk,
+    input vh_sym_t [4*DataWidth/8-1:0] dn,     // RC -> EP
+    input vh_sym_t [4*DataWidth/8-1:0] up      // EP -> RC
 );
+
+  localparam int B = DataWidth / 8;   // symbols per lane
 
   logic                   pipe_dn_pclk, pipe_up_pclk;
   logic [  DataWidth-1:0] pipe_dn_data,  pipe_dn_data1,  pipe_dn_data2,  pipe_dn_data3;
@@ -32,12 +35,23 @@ module pipe_x4_view #(
   logic [  DataWidth-1:0] pipe_up_data,  pipe_up_data1,  pipe_up_data2,  pipe_up_data3;
   logic [DataWidth/8-1:0] pipe_up_datak, pipe_up_datak1, pipe_up_datak2, pipe_up_datak3;
 
+  // the symbols as words and K flags, lane l in [l*DataWidth +: DataWidth]
+  logic [4*DataWidth  -1:0] dn_data, up_data;
+  logic [4*DataWidth/8-1:0] dn_k,    up_k;
+
+  for (genvar s = 0; s < 4 * B; s++) begin : g_sym
+    assign dn_data[8*s +: 8] = dn[s].data;
+    assign dn_k   [s]        = dn[s].k;
+    assign up_data[8*s +: 8] = up[s].data;
+    assign up_k   [s]        = up[s].k;
+  end
+
   assign pipe_dn_pclk = pclk;
   assign pipe_up_pclk = pclk;
-  assign {pipe_dn_data3,  pipe_dn_data2,  pipe_dn_data1,  pipe_dn_data}  = dn;
-  assign {pipe_dn_datak3, pipe_dn_datak2, pipe_dn_datak1, pipe_dn_datak} = dnk;
-  assign {pipe_up_data3,  pipe_up_data2,  pipe_up_data1,  pipe_up_data}  = up;
-  assign {pipe_up_datak3, pipe_up_datak2, pipe_up_datak1, pipe_up_datak} = upk;
+  assign {pipe_dn_data3,  pipe_dn_data2,  pipe_dn_data1,  pipe_dn_data}  = dn_data;
+  assign {pipe_dn_datak3, pipe_dn_datak2, pipe_dn_datak1, pipe_dn_datak} = dn_k;
+  assign {pipe_up_data3,  pipe_up_data2,  pipe_up_data1,  pipe_up_data}  = up_data;
+  assign {pipe_up_datak3, pipe_up_datak2, pipe_up_datak1, pipe_up_datak} = up_k;
 
 endmodule: pipe_x4_view
 

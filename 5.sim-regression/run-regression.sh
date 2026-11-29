@@ -33,13 +33,16 @@ declare -A CONFIGS=(          # name: make variables
 )
 ORDER="default x1 x1-a7rc x4 phy x4-phy a7rc gen1"
 
-# sim:config: "issue|signature in the log (grep -E)"
-ICARUS_X4="iverilog#521, loop index on the outer dimension of a packed array|pcieVHostPipexN.sv:135"
-ICARUS_SVA="iverilog#120, no SVA (assert property)|pipe_mac_adapter.sv:193"
+# sim:config: "issue|signature in the log (grep -E)": the message, not its
+# line number, which moves with any edit of the file
+SIG_X4="pcieVHostPipexN.sv:[0-9]+: error: A reference to a net or variable \(.l.\) is not allowed in a constant expression"
+SIG_SVA="pipe_mac_adapter.sv:[0-9]+: error: Error in property_spec of concurrent assertion"
+ICARUS_X4="iverilog#521, loop index on the outer dimension of a packed array|$SIG_X4"
+ICARUS_SVA="iverilog#120, no SVA (assert property)|$SIG_SVA"
 declare -A KNOWN=(
     [icarus:x4]=$ICARUS_X4
     [icarus:phy]=$ICARUS_SVA
-    [icarus:x4-phy]="iverilog#521 and #120|pcieVHostPipexN.sv:135|pipe_mac_adapter.sv:193"
+    [icarus:x4-phy]="iverilog#521 and #120|$SIG_X4|$SIG_SVA"
 )
 
 report() {  # name, seconds, pass (0/1), what, result, [known: "issue|signature"]

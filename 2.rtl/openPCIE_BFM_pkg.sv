@@ -50,6 +50,22 @@ package openPCIE_BFM_pkg;
   // no 8b/10b code (upstream's NOSIG)
   localparam logic [8:0] NOSIG_SYM = {1'b1, 8'hFF};   // {K, byte}
 
+  // a symbol on a PIPE, as a pcieVHost model sends it: the K flag and the
+  // byte (NOSIG_SYM is one too). The model's ports carry one per symbol of
+  // the PCLK word, symbol 0 in element 0
+  typedef struct packed {
+    logic       k;
+    logic [7:0] data;
+  } vh_sym_t;
+
+  // ... and as it receives it: with the Receiver Error a PHY reported for it
+  // (RxStatus 100 or 111, 4.2.1.3; pipe_mac_adapter); 0 where no PHY reports
+  // to the model (the plain link, pipe_phy_core)
+  typedef struct packed {
+    logic    err;
+    vh_sym_t sym;
+  } vh_rx_sym_t;
+
   //------------------------------------------------------------------------
   // pcieVHost's VProc register map: the addresses its C model reads and
   // writes (pcie_vhost_map.h; ours: the taps, 210 to 217)

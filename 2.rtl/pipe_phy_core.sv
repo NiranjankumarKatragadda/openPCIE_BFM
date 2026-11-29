@@ -65,10 +65,8 @@ module pipe_phy_core
 
     // the link partner
     input  logic                     rcvr_present,  // receiver detection finds it
-    output logic [LANES*BYTES*8-1:0] host_rxdata,   // MAC TX -> partner
-    output logic [  LANES*BYTES-1:0] host_rxdatak,
-    input  logic [LANES*BYTES*8-1:0] host_txdata,   // partner -> MAC RX
-    input  logic [  LANES*BYTES-1:0] host_txdatak
+    output vh_rx_sym_t [LANES*BYTES-1:0] host_rx,   // MAC TX -> partner, one symbol per element
+    input  vh_sym_t    [LANES*BYTES-1:0] host_tx    // partner -> MAC RX
 );
 
   localparam bit   [1:0] P1        = 2'b10;
@@ -194,21 +192,22 @@ module pipe_phy_core
     end
   end
 
+  // the partner's symbols: this PHY has no 8b/10b, so it reports no Receiver
+  // Error (err 0)
+  vh_rx_sym_t [LANES*BYTES-1:0] tx_rx;
+
+  for (genvar s = 0; s < LANES * BYTES; s++) begin : g_tx_sym
+    assign tx_rx[s] = {1'b0, tx_symk[s], tx_sym[8*s +: 8]};   // {err, k, data}
+  end
+
   if (TX_FLOP) begin : g_tx_flop
     always_ff @(posedge pclk or negedge rst_n) begin
-      if (!rst_n) begin
-        host_rxdata  <= {LANES*BYTES{NOSIG_SYM[7:0]}};   // idle in reset
-        host_rxdatak <= '1;
-      end
-      else begin
-        host_rxdata  <= tx_sym;
-        host_rxdatak <= tx_symk;
-      end
+      if (!rst_n) host_rx <= {LANES*BYTES{1'b0, NOSIG_SYM}};   // idle in reset
+      else        host_rx <= tx_rx;
     end
   end
   else begin : g_tx_comb
-    assign host_rxdata  = tx_sym;
-    assign host_rxdatak = tx_symk;
+    assign host_rx = tx_rx;
   end
 
   //------------------------------------------------------------------
@@ -224,9 +223,9 @@ module pipe_phy_core
     for (genvar b = 0; b < BYTES; b++) begin : g_b
       localparam int S = BYTES*l + b;
 
-      assign nosig[b]          = ({host_txdatak[S], host_txdata[8*S +: 8]} === NOSIG_SYM);
-      assign rx_data [8*S +: 8] = nosig[b] ? 8'h00 : host_txdata[8*S +: 8];
-      assign rx_datak[S]        = nosig[b] ? 1'b0  : host_txdatak[S];
+      assign nosig[b]          = (host_tx[S] === vh_sym_t'(NOSIG_SYM));
+      assign rx_data [8*S +: 8] = nosig[b] ? 8'h00 : host_tx[S].data;
+      assign rx_datak[S]        = nosig[b] ? 1'b0  : host_tx[S].k;
     end
 
     assign idle  = &nosig;

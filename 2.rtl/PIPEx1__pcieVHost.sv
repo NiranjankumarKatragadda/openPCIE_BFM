@@ -42,7 +42,8 @@
 //   present. With WRAP=x1 the self-test uses it for both sides: the host,
 //   RCPIPEx1__pcieVHost, and the EP.
 //
-//   TxData/RxData are this node's PIPE link. The other outputs are named by
+//   Tx/Rx are this node's PIPE link (vh_sym_t, vh_rx_sym_t: openPCIE_BFM_pkg);
+//   inside, TxData/RxData and their K flags. The other outputs are named by
 //   link direction, the same on both sides (dn = RC -> EP, up = EP -> RC),
 //   with the names WaveCrux auto-binds (a decoder signal matches the suffix
 //   of a port name under a shared prefix):
@@ -63,7 +64,9 @@
 //   of an alias from 1.1.
 //==========================================================================
 
-module PIPEx1__pcieVHost #(
+module PIPEx1__pcieVHost
+  import openPCIE_BFM_pkg::*;
+#(
     parameter int NodeNum   = 1,
     parameter bit EndPoint  = 0,   // 0: RC, 1: EP
     parameter int DataWidth = 64,  // 8, 16, 32 or 64
@@ -72,12 +75,11 @@ module PIPEx1__pcieVHost #(
     input  logic                     pclk,     // the symbol clock / (DataWidth/8)
     input  logic                     nreset,
 
-    // the PIPE link of this node: electrical idle is NOSIG (K flag, 0xFF) per
-    // symbol, on every simulator (pcieVHostPipex1.sv)
-    input  logic [  DataWidth-1:0]   RxData,
-    input  logic [DataWidth/8-1:0]   RxDataK,
-    output logic [  DataWidth-1:0]   TxData,
-    output logic [DataWidth/8-1:0]   TxDataK,
+    // the PIPE link of this node, one symbol per element (openPCIE_BFM_pkg):
+    // electrical idle is NOSIG (K flag, 0xFF) per symbol, on every simulator
+    // (pcieVHostPipex1.sv); Rx with the Receiver Error a PHY reported
+    input  vh_rx_sym_t [DataWidth/8-1:0] Rx,
+    output vh_sym_t    [DataWidth/8-1:0] Tx,
 
     // PIPE, by link direction
     output logic                     pipe_dn_pclk,
@@ -142,6 +144,19 @@ module PIPEx1__pcieVHost #(
     repeat (DataWidth / 4 - 1) #(SYMCLK_HALF_PS * 1ns / 1000.0) pcieclk = ~pcieclk;
   end
 
+  // The link as words and K flags, for the model and by the names the
+  // WaveCrux sessions use (RxData, RxDataK, TxData, TxDataK); RxErr, bit 9
+  // of the model's link symbol (Decode())
+  logic [  DataWidth-1:0] RxData,  TxData;
+  logic [DataWidth/8-1:0] RxDataK, TxDataK, RxErr;
+
+  for (genvar s = 0; s < DataWidth / 8; s++) begin : g_sym
+    assign RxData [8*s +: 8] = Rx[s].sym.data;
+    assign RxDataK[s]        = Rx[s].sym.k;
+    assign RxErr  [s]        = Rx[s].err;
+    assign Tx[s]             = {TxDataK[s], TxData[8*s +: 8]};
+  end
+
   // The model's taps, as this node sees them: Tx = sent, Rx = received
   logic [31:0] tap_tx_data, tap_rx_data, tap_dllp_tx, tap_dllp_rx;
   logic        tap_tx_sop, tap_tx_eop, tap_tx_valid;
@@ -160,6 +175,7 @@ module PIPEx1__pcieVHost #(
       .ClkOut     (  /*LINT:OK*/),  // the test bench makes the clocks
       .RxData     (RxData),
       .RxDataK    (RxDataK),
+      .RxErr      (RxErr),
       .TxData     (TxData),
       .TxDataK    (TxDataK),
       .TlpTxData  (tap_tx_data),

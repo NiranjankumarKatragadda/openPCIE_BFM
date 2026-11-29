@@ -20,12 +20,14 @@
 //        per lane while the model sends NOSIG on every symbol of the word;
 //        a NOSIG symbol in a word that is not all idle goes out as D0.0
 //        (PIPE has no idle per symbol). RX: the PHY's data while RxValid
-//        and not RxElecIdle, NOSIG otherwise
+//        and not RxElecIdle, NOSIG otherwise; a lane's RxStatus 100 or 111
+//        marks its symbols of the PCLK as Receiver Errors (vh_rx[].err)
 //     5. rate change: Rate follows the model's Gen2 clock request; TX idle
 //        and RX NOSIG until the PhyStatus pulse that answers it
 //   Until L0 the model receives NOSIG and its TX is held idle. One bring-up
-//   per reset: a model back in Detect is not seen. One PhyStatus, RxStatus
-//   and TxDetectRx for all lanes, as pipe_phy_core has.
+//   per reset: a model back in Detect is not seen. One PhyStatus and
+//   TxDetectRx for all lanes, as pipe_phy_core has; RxStatus per lane (PIPE),
+//   receiver detection read on lane 0.
 //
 //   Assertions end the run: on the adapter's own PIPE rules, and on the
 //   PHY's answers (PhyStatus within PHYSTATUS_TO PCLK, never unasked, no X
@@ -50,10 +52,8 @@ module pipe_mac_adapter
 
     // the model (pcieVHost)
     input  logic                     vh_gen2,       // its Gen2 clock request
-    input  logic [LANES*BYTES*8-1:0] vh_txdata,     // model -> PHY
-    input  logic [  LANES*BYTES-1:0] vh_txdatak,
-    output logic [LANES*BYTES*8-1:0] vh_rxdata,     // PHY -> model
-    output logic [  LANES*BYTES-1:0] vh_rxdatak,
+    input  vh_sym_t    [LANES*BYTES-1:0] vh_tx,     // model -> PHY, one symbol per element
+    output vh_rx_sym_t [LANES*BYTES-1:0] vh_rx,     // PHY -> model, with its Receiver Errors
 
     // MAC -> PHY
     output logic                     mac_reset,     // PIPE Reset: 1 = in reset
@@ -66,7 +66,7 @@ module pipe_mac_adapter
 
     // PHY -> MAC
     input  logic                     phy_status,
-    input  logic [              2:0] rx_status,
+    input  logic [LANES-1:0][   2:0] rx_status,     // per lane
     input  logic [        LANES-1:0] rx_valid,
     input  logic [        LANES-1:0] rx_elec_idle,
     input  logic [LANES*BYTES*8-1:0] rx_data,
@@ -113,7 +113,7 @@ module pipe_mac_adapter
         DETECT: begin
           if (phy_status === 1'b1) begin
             tx_detect_rx <= 1'b0;
-            if (rx_status == 3'b011) begin
+            if (rx_status[0] == 3'b011) begin
               powerdown <= P0;
               state     <= TO_P0;
             end
@@ -168,19 +168,24 @@ module pipe_mac_adapter
   for (genvar l = 0; l < LANES; l++) begin : g_lane
     logic [BYTES-1:0] tx_nosig;
     logic             rx_ok;
+    logic             rx_err;
 
     assign rx_ok           = (state == L0) && (rx_valid[l] === 1'b1) && (rx_elec_idle[l] === 1'b0);
+    // RxStatus 100 (8b/10b decode error) or 111 (disparity error): a Receiver
+    // Error (PIPE 3.0, Base 2.1 4.2.1.3); one RxStatus for the PCLK, so every
+    // symbol of it
+    assign rx_err          = (rx_status[l] == 3'b100) || (rx_status[l] == 3'b111);
     assign tx_elec_idle[l] = (state != L0) || (&tx_nosig);
 
     for (genvar b = 0; b < BYTES; b++) begin : g_b
       localparam int S = BYTES*l + b;
 
-      assign tx_nosig[b]         = ({vh_txdatak[S], vh_txdata[8*S +: 8]} === NOSIG_SYM);
-      assign tx_data [8*S +: 8]  = tx_nosig[b] ? 8'h00 : vh_txdata[8*S +: 8];
-      assign tx_datak[S]         = tx_nosig[b] ? 1'b0  : vh_txdatak[S];
+      assign tx_nosig[b]        = (vh_tx[S] === vh_sym_t'(NOSIG_SYM));
+      assign tx_data [8*S +: 8] = tx_nosig[b] ? 8'h00 : vh_tx[S].data;
+      assign tx_datak[S]        = tx_nosig[b] ? 1'b0  : vh_tx[S].k;
 
-      assign vh_rxdata [8*S +: 8] = rx_ok ? rx_data[8*S +: 8] : NOSIG_SYM[7:0];
-      assign vh_rxdatak[S]        = rx_ok ? rx_datak[S]       : NOSIG_SYM[8];
+      assign vh_rx[S]           = {rx_ok && rx_err,                                    // .err
+                                   rx_ok ? {rx_datak[S], rx_data[8*S +: 8]} : NOSIG_SYM};   // .sym
     end
   end
 
@@ -199,7 +204,7 @@ module pipe_mac_adapter
 
   // P0 only after a receiver was found
   a_p0_found: assert property (@(posedge pclk) disable iff (!rst_n)
-      $rose(powerdown == P0) |-> $past(rx_status == 3'b011 && phy_status))
+      $rose(powerdown == P0) |-> $past(rx_status[0] == 3'b011 && phy_status))
     else $fatal(1, "pipe_mac_adapter: P0 without a receiver");
 
   // data only in P0; a rate change only when the model was idle

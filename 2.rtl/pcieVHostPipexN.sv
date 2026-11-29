@@ -34,6 +34,7 @@ module pcieVHostPipexN
     output logic                             ClkOut,
     input  logic [Lanes*DataWidth    -1:0]   RxData,
     input  logic [Lanes*DataWidth/8  -1:0]   RxDataK,
+    input  logic [Lanes*DataWidth/8  -1:0]   RxErr,    // a Receiver Error the PHY reported
     output bit   [Lanes*DataWidth    -1:0]   TxData,
     output bit   [Lanes*DataWidth/8  -1:0]   TxDataK,
 
@@ -50,11 +51,12 @@ module pcieVHostPipexN
 
   localparam int BYTES = DataWidth / 8;
 
-  // one 10-bit link symbol per lane, {0, K, byte}; lanes above Lanes are 0 and idle
+  // one 10-bit link symbol per lane, {Receiver Error, K, byte}; lanes above Lanes are 0 and idle
   logic [15:0][9:0] link_in, link_out;
 
   bit   [Lanes-1:0][DataWidth-1:0] rx_sample, tx_pipe;
   bit   [Lanes-1:0][   BYTES-1:0]  rxk_sample, txk_pipe;
+  bit   [Lanes-1:0][   BYTES-1:0]  rxe_sample;
   int                              rxcount;
 
   // electrical idle is NOSIG per symbol, both ways: the core's idle (its
@@ -70,7 +72,7 @@ module pcieVHostPipexN
     if (l < Lanes) begin : g_used
       assign rx_idle[l]      = ({rxk_sample[l][0], rx_sample[l][7:0]} == NOSIG_SYM);
       assign link_in_idle[l] = rx_idle[l];
-      assign link_in[l]      = {1'b0, rxk_sample[l][0], rx_sample[l][7:0]};
+      assign link_in[l]      = {rxe_sample[l][0], rxk_sample[l][0], rx_sample[l][7:0]};
     end else begin : g_unused
       assign link_in_idle[l] = 1'b1;
       assign link_in[l]      = '0;
@@ -89,16 +91,19 @@ module pcieVHostPipexN
       rxcount    <= 0;
       rx_sample  <= {Lanes*BYTES{NOSIG_SYM[7:0]}};
       rxk_sample <= '1;
+      rxe_sample <= '0;
     end else if (rxcount == 0) begin
       for (int l = 0; l < Lanes; l++) begin
         rx_sample[l]  <= RxData [l*DataWidth +: DataWidth];
         rxk_sample[l] <= RxDataK[l*BYTES     +: BYTES];
+        rxe_sample[l] <= RxErr  [l*BYTES     +: BYTES];
       end
       rxcount <= BYTES - 1;
     end else begin
       for (int l = 0; l < Lanes; l++) begin
         rx_sample[l]  <= DataWidth'(rx_sample[l]  >> 8);
         rxk_sample[l] <= BYTES'(rxk_sample[l] >> 1);
+        rxe_sample[l] <= BYTES'(rxe_sample[l] >> 1);
       end
       rxcount <= rxcount - 1;
     end
