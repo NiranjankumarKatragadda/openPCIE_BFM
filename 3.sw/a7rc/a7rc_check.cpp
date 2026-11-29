@@ -179,7 +179,7 @@ static Rule rules[R_NUM] =
     {"DL.NAK",          "3.5.3.1", "no Nak: the line is error-free, but for the RC's injected faults"},
     {"DL.LCRC",         "3.5.2.1", "TLP LCRC good, or inverted with EDB"},
     {"DL.SEQ",          "3.5.2.1", "TLP sequence numbers from 0, one up per new TLP"},
-    {"DL.REPLAY",       "3.5.2.1", "a replay only after an RC Nak, or once the replay timer expired, and by twice the timer"},
+    {"DL.REPLAY",       "3.5.2.1", "a replay only after an RC Nak that asks for one, or once the replay timer expired, and by twice the timer"},
     {"DL.ACK-SEQ",      "3.5.2.2", "Ack/Nak names a TLP sent, never an older one"},
     {"DL.ACK-LAT",      "3.5.3.1", "each TLP Acked within the Ack latency limit (no tolerance), plus a TLP in progress and the link"},
     {"FC.INIT-ORDER",   "3.3.1",   "InitFC1, then InitFC2, then UpdateFC; each set P, NP, Cpl in order; UpdateFC once FC_INIT2 can be done"},
@@ -1567,7 +1567,7 @@ static void RxTlp(const pPkt_t pkt, const int edb)
             // not before the timer (-0%), and not after twice it (+100%), with
             // the link's round trip and one TLP as slack
             Check(R_REPLAY, rc_nak_since || (since >= timer && since <= 2 * timer + CHK_REPLAY_SLACK_NS),
-                  "TLP %d sent again %llu ns after the replay timer started, no Nak from the RC, replay timer %llu ns",
+                  "TLP %d sent again %llu ns after the replay timer started, no Nak asking for it, replay timer %llu ns",
                   seq, (unsigned long long)since, (unsigned long long)timer);
             if (rc_nak_since)
             {
@@ -1653,8 +1653,10 @@ static void TxPkt(const pPkt_t pkt)
             {
                 rc_naks++;
                 rc_nak_ns    = L0Now();
-                rc_nak_since = true;
-                rc_nak_owed  = a != ((ep_next_seq - 1) & 0xfff);   // TLPs after it to send again
+                // TLPs after it to send again; a Nak of the newest TLP
+                // acknowledges it and owes none, so it excuses no replay
+                rc_nak_owed  = a != ((ep_next_seq - 1) & 0xfff);
+                rc_nak_since = rc_nak_owed;
             }
             // Ack and Nak both acknowledge up to a
             if (a != ep_acked && NotBehind(a, ep_acked, 4096))
