@@ -233,7 +233,7 @@ enum
 {
     S_FW, S_CFG_RD, S_CFG_WR, S_B2B_WR, S_B2B_RD, S_FILL, S_MIX_WR, S_MIX_RD, S_MULTI_DW, S_PARTIAL_BE, S_AT_4KB,
     S_GAP_NONE, S_GAP_RANDOM, S_BURST, S_OUT_MAX, S_UR_NP, S_UR_P, S_VDM1, S_ERR_CLR, S_ECRC, S_POISON, S_TC_ATTR, S_NAK, S_ACK_HOLD, S_ACK_SLOW, S_BURST_WR, S_BURST_ROUND, S_BAD_LCRC, S_DUP, S_BAD_DLLP,
-    S_DROP, S_NULLIFY, S_SEQ_SKIP, S_BAD_ECRC, S_ACK_UNSENT, S_NAK_ACKS, S_REPLAY_NUM, S_BAD_DISP, S_EP_REQ, S_FC_HOLD,
+    S_DROP, S_NULLIFY, S_SEQ_SKIP, S_BAD_ECRC, S_ACK_UNSENT, S_NAK_ACKS, S_REPLAY_NUM, S_BAD_DISP, S_BAD_CODE, S_EP_REQ, S_FC_HOLD,
     S_SPEED, S_RETRAIN, S_RETRAIN_SPEED,
     S_NUM
 };
@@ -247,7 +247,8 @@ static const char *stim_name[S_NUM] =
     "unsupported: posted (dropped)", "vendor message type 1 (dropped)", "error status cleared (RW1C)", "ECRC (TD 1) requests",
     "poisoned writes", "reads with TC 1-7, RO/NS", "Naks of good TLPs", "Acks held past the replay timer", "Acks late within the limit", "posted burst: writes", "posted burst: rounds read back",
     "TLPs with a bad LCRC", "duplicate TLPs", "DLLPs with a bad CRC", "the endpoint's TLPs lost",
-    "nullified TLPs", "sequence numbers skipped", "TLPs with a bad ECRC", "Acks for a TLP never sent", "Naks that acknowledge", "Acks held through a REPLAY_NUM rollover", "TLPs with a disparity error (serial)","the endpoint's requests (DMA)",
+    "nullified TLPs", "sequence numbers skipped", "TLPs with a bad ECRC", "Acks for a TLP never sent", "Naks that acknowledge", "Acks held through a REPLAY_NUM rollover", "TLPs with a disparity error (serial)", "TLPs whose END is a code error (serial)",
+    "the endpoint's requests (DMA)",
     "UpdateFCs held (credit starvation)", "speed changes, reads outstanding",
     "Recovery at a random point", "... with a speed change",
 };
@@ -1279,6 +1280,15 @@ static void Faults(pcieModelClass *pcie)
         FaultReads(pcie, 1, "a read sent with a disparity error");
     }
     stim[S_BAD_DISP]++;
+
+    // The END of the next request as a code in no column: a Receiver Error
+    // that takes the END too, so the endpoint must end that TLP without it,
+    // drop it and Nak (4.2.1.3, 3.5.3.1; DL.BAD-TLP), and take the next one
+    FaultMark("the RC sends a TLP whose END is a code error");
+    ChkFault(FAULT_TX_BAD_CODE);
+    InjectFault(FAULT_TX_BAD_CODE, rc_node);
+    FaultReads(pcie, 2, "a read after a TLP whose END is a code error");
+    stim[S_BAD_CODE]++;
 #endif
 
     // The endpoint's Correctable errors (Bad TLP, Bad DLLP, Replay Timer

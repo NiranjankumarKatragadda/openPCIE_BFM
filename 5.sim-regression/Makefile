@@ -150,6 +150,9 @@ USER_SRC    = $(CURDIR)/usercode/VUserMain1.cpp $(BFM)/3.sw/a7rc/VUserMain2.cpp 
               $(BFM)/3.sw/ltssm/ltssm.c
 VOBJS       = $(addprefix $(OBJDIR)/,$(patsubst %.cpp,%.o,$(patsubst %.c,%.o,$(notdir $(USER_SRC)))))
 USERLIB     = $(OBJDIR)/libuser.a
+# the VIP's libraries (build-vip.sh): a patch changes them, and the models
+# must be linked again then too
+VIP_LIBS    = $(wildcard $(VIP_DIR)/lib/*.a)
 
 # ---- HDL ----------------------------------------------------------------------
 # The models' sources in compile order: openPCIE_BFM_pkg first (no include
@@ -219,8 +222,8 @@ $(USERLIB): $(VOBJS)
 # and mold fails on network shares
 ifeq ($(SIM),verilator)
 SIMEXE      = $(OBJDIR)/Vtb
-$(SIMEXE): $(USERLIB) FORCE
-	@[ $(USERLIB) -nt $@ ] && rm -f $@; true
+$(SIMEXE): $(USERLIB) $(VIP_LIBS) FORCE
+	@for f in $(USERLIB) $(VIP_LIBS); do [ $$f -nt $@ ] && rm -f $@; done; true
 	@$(VERILATOR) --binary -sv --timing --timescale $(TIMESCALE) --top-module tb -Mdir $(OBJDIR) $(if $(WAVES_ON),--trace-fst) \
 	    -Wno-fatal -Wno-WIDTH -Wno-lint -Wno-style \
 	    $(addprefix -G,$(TB_PARAMS)) $(HDL_SRC) \
@@ -232,7 +235,7 @@ endif
 # ---- Icarus: the models over VPI ---------------------------------------------
 ifeq ($(SIM),icarus)
 SIMEXE      = $(OBJDIR)/sim
-$(OBJDIR)/VProc.vpi: $(USERLIB)
+$(OBJDIR)/VProc.vpi: $(USERLIB) $(VIP_LIBS)
 	@$(HOST_CXX) -shared -fPIC -pthread -rdynamic -o $@ \
 	    -Wl,-whole-archive $(USERLIB) -Wl,-no-whole-archive \
 	    -Wl,-whole-archive -L$(VIP_DIR)/lib -lpcieica -lcosimica -Wl,-no-whole-archive \
@@ -246,7 +249,7 @@ endif
 # ---- XSIM and JanusHDL: the models as a DPI-C library, VProc.so ---------------
 # xsim loads Vivado's own, older libstdc++ first: ours is linked in statically
 ifneq ($(filter xsim janushdl,$(SIM)),)
-$(OBJDIR)/VProc.so: $(USERLIB)
+$(OBJDIR)/VProc.so: $(USERLIB) $(VIP_LIBS)
 	@$(HOST_CXX) -shared -fPIC -rdynamic -static-libstdc++ -static-libgcc -o $@ \
 	    -Wl,-whole-archive $(USERLIB) -Wl,-no-whole-archive \
 	    -L$(VIP_DIR)/lib -lcosimlnx -lpcielnx -lpthread -lrt

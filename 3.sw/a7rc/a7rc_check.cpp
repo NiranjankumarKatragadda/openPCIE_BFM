@@ -121,6 +121,7 @@ static int chk_width = 1;
 #define CHK_SKP_MIN_SYM       1180      // SKP Ordered Set interval (4.2.7.1), on average
 #define CHK_SKP_MAX_SYM       1538
 #define CHK_SKP_GAP_SYM       (CHK_SKP_MAX_SYM + CHK_MPS_BYTES + 28)   // the longest gap a receiver takes (4.2.7.2)
+#define CHK_SKP_REC_SYM       (CHK_SKP_MAX_SYM + 32)   // ... an SKP due in Recovery: no packet there, the next TS boundary (4.2.7.1)
 #define CHK_LTSSM_DETECT      0         // GetLtssmState() (ltssm.c)
 #define CHK_LTSSM_POLLING     1
 #define CHK_LTSSM_CONFIG      2
@@ -210,14 +211,14 @@ static Rule rules[R_NUM] =
     {"TL.CRS",          "2.3.1",   "CRS only until the first successful Configuration Completion"},
     {"CFG.ERR-STATUS",  "6.2.5",   "Device Status after an error, Figure 6-2 (no AER): a posted UR Non-Fatal and UR Detected; an Advisory one (non-posted UR, RBER) no severity; Bad TLP/DLLP, replay timeout Correctable"},
     {"DL.REPLAY-ORDER", "3.5.2.1", "a replay starts at the oldest unAcked TLP (after a Nak, the one after its), in order, before any new TLP"},
-    {"DL.BAD-TLP",      "3.5.3.1", "a TLP with a bad LCRC, or with a Receiver Error (an 8b/10b disparity error, 4.2.1.3), is Naked with the last good sequence number, and dropped"},
+    {"DL.BAD-TLP",      "3.5.3.1", "a TLP with a bad LCRC, or with a Receiver Error (an 8b/10b disparity or code error, 4.2.1.3; one that takes its END too), is Naked with the last good sequence number, and dropped"},
     {"DL.DUPLICATE",    "3.5.3.1", "a duplicate TLP (sent again after its Ack) is Acked within the Ack latency limit, not Naked, and dropped"},
     {"DL.REPLAY-NUM",   "3.5.2.1", "REPLAY_NUM rolls over on the 4th replay without an Ack or Nak that advanced: that replay only after the endpoint retrained the link (its TS1)"},
     {"TL.REQ-BME",      "7.5.1.1", "the endpoint's memory and I/O requests only with Bus Master Enable set"},
     {"PL.L0-ONLY",      "4.2.6.4", "no TLP or DLLP from the endpoint's first TS1/TS2 of a training or Recovery until it can be in L0: the RC back in L0, or 16 symbol times and a DLLP after the RC began Configuration.Idle or Recovery.Idle"},
     {"PL.SPEED",        "4.2.6.4.3", "a speed change up only in a Recovery whose TS2s from the endpoint carried speed_change, to a rate they advertised (down to 2.5 GT/s: also the fallback, 4.2.6.4.2)"},
     {"PL.TS-FIELDS",    "4.2.4.1", "TS1/TS2: Data Rate bit 1 set, bits 0, 3-5 0, speed_change not in Polling or Configuration, the same rates there; Training Control 0 but Disable Scrambling (bits 5-7 reserved; the RC directs no Hot Reset, Disable, Loopback or Compliance Receive); after Configuration, the Link and Lane Numbers it set"},
-    {"PL.SKP",          "4.2.7.1", "SKP Ordered Sets, lane 0: in Polling, Configuration and L0 never more than 1538 + Max_Payload_Size + 28 Symbol Times apart (4.2.7.2); in L0 one per 1180 to 1538 (give or take one per L0 period)"},
+    {"PL.SKP",          "4.2.7.1", "SKP Ordered Sets, lane 0: in Polling, Configuration, Recovery (but while the endpoint is electrically idle there) and L0 never more than 1538 + Max_Payload_Size + 28 Symbol Times apart (4.2.7.2); in L0 one per 1180 to 1538 (give or take one per L0 period)"},
     {"PL.EIOS",         "4.2.4.2", "EIOS from the endpoint, lane 0: only in Recovery, on the way to Recovery.Speed (after TS2s with speed_change, at 2.5 GT/s with 5.0 GT/s on both sides; or, at 5.0 GT/s or back from a changed rate, after RcvrLock timed out with TS1 only, 4.2.6.4.1, or in RcvrCfg, after its TS2, once the RC sent EIOS, 4.2.6.4.3); one at 2.5 GT/s, two in a row at 5.0 GT/s; at least 32 TS2s with speed_change before (counted from its first); then electrically idle until the RC is, and for at least 800 ns after the later EIOS, 6 us without speed_change (4.2.6.4.2)"},
 };
 
@@ -497,7 +498,7 @@ static void RxAckNak(const bool nak, const int seq)
     // A bad TLP: Naked with the sequence number before it, not Acked
     if (rc_bad_seq >= 0 && (nak || NotBehind(seq, rc_bad_seq, 4096)))
     {
-        Check(R_BAD_TLP, nak && seq == ((rc_bad_seq - 1) & 0xfff), "TLP %d sent with a bad LCRC, a skipped sequence number or a disparity error: the endpoint's %s %d",
+        Check(R_BAD_TLP, nak && seq == ((rc_bad_seq - 1) & 0xfff), "TLP %d sent with a bad LCRC, a skipped sequence number or an 8b/10b error: the endpoint's %s %d",
               rc_bad_seq, nak ? "Nak" : "Ack", seq);
         if (nak)
         {
@@ -1709,14 +1710,16 @@ static void TxPkt(const pPkt_t pkt)
         uint32_t bc = ((H(d, 6) & 0xf) << 8) | H(d, 7);
         ep_np_done += !(H(d, 0) & TL_TYPE_WRITE) || (bc ? bc : 4096) <= Len(d) * 4;
     }
-    // A symbol from the wrong disparity column (serial): a Receiver Error, so
-    // the endpoint drops the TLP and Naks it, with the last good one (4.2.1.3,
-    // 3.5.3.1). The TLP it went in: the first new one after which the fault
-    // no longer waits (one with no symbol to take it passes it on)
-    if (seq == ((rc_last_seq + 1) & 0xfff) && (rc_fault_arm & FAULT_TX_BAD_DISP) && !(GetFaults(chk_node) & FAULT_TX_BAD_DISP))
+    // A symbol from the wrong disparity column, or an END in no column
+    // (serial): a Receiver Error, so the endpoint drops the TLP and Naks it,
+    // with the last good one (4.2.1.3, 3.5.3.1). The TLP it went in: the first
+    // new one after which the fault no longer waits (one with no symbol to
+    // take it passes it on)
+    int sym_fault = rc_fault_arm & (FAULT_TX_BAD_DISP | FAULT_TX_BAD_CODE);
+    if (seq == ((rc_last_seq + 1) & 0xfff) && sym_fault && !(GetFaults(chk_node) & sym_fault))
     {
         rc_bad_seq    = seq;
-        rc_fault_arm &= ~FAULT_TX_BAD_DISP;
+        rc_fault_arm &= ~sym_fault;
         corr_since    = true;                   // the endpoint's Receiver Error
     }
     // A bad LCRC, or a sequence number one ahead on the wire: the endpoint
@@ -1793,6 +1796,9 @@ static uint64_t pl_l0_from     = 0, pl_l0_sym_ns = 4;
 static unsigned pl_l0_periods  = 0;
 static uint64_t pl_skp_min     = ~0ull, pl_skp_max = 0;
 static bool     pl_skp_first   = false;     // the next SKP is the first of this L0
+static bool     pl_ep_eidle    = false;     // the endpoint electrically idle in Recovery (its EIOS, Recovery.Speed)
+static bool     pl_skp_rec     = false;     // the next SKP falls due in Recovery: CHK_SKP_REC_SYM
+static bool     pl_ep_pkt      = false;     // a packet from the endpoint since its last TS1/TS2 (in L0)
 static int      pl_state       = -1;        // the RC's LTSSM state at the last callback
 static unsigned pl_eios_n      = 0;         // EIOS in the burst open (0: none), the last one's time,
 static uint64_t pl_eios_ns     = 0;         // the rate at the first, and the shortest idle after
@@ -1865,6 +1871,37 @@ static void OsMonitor(int type, int lane, pTS_t ts, void *usrptr)
     uint64_t now  = GetLinkTimeNs(chk_node);
     int      st   = GetLtssmState(chk_node);
     bool     train = st == CHK_LTSSM_POLLING || st == CHK_LTSSM_CONFIG;
+    // The endpoint out of its electrical idle in Recovery: the SKP interval
+    // runs again from its first TS1/TS2 (4.2.7.1)
+    if (pl_ep_eidle && lane == 0 && (type == TS1_ID || type == TS2_ID))
+    {
+        pl_ep_eidle = false;
+        pl_skp_base = now;
+    }
+    if (st != CHK_LTSSM_RECOVERY)
+    {
+        pl_ep_eidle = false;
+    }
+    if (lane == 0 && (type == TS1_ID || type == TS2_ID))
+    {
+        pl_ep_pkt = false;
+    }
+    // SKP Ordered Sets are due in Polling, Configuration and Recovery but its
+    // electrical idle (Recovery.Speed), and in L0 (checked below)
+    bool     skp_due = train || (st == CHK_LTSSM_RECOVERY && !pl_ep_eidle);
+    // In Recovery the endpoint sends only ordered sets: an SKP due there waits
+    // one TS at most. Due before it (the interval run out in L0), or with the
+    // endpoint in L0 before the RC (its packets in Recovery.Idle), a packet may
+    // have held it
+    if (st != CHK_LTSSM_RECOVERY || pl_ep_eidle || pl_ep_pkt)
+    {
+        pl_skp_rec = false;
+    }
+    else if (!pl_skp_rec && (now - pl_skp_base) / PlSym() < CHK_SKP_MAX_SYM)
+    {
+        pl_skp_rec = true;
+    }
+    uint64_t skp_gap = pl_skp_rec ? CHK_SKP_REC_SYM : CHK_SKP_GAP_SYM;
     if (st != pl_state)
     {
         if (st == CHK_LTSSM_DETECT)
@@ -1922,6 +1959,7 @@ static void OsMonitor(int type, int lane, pTS_t ts, void *usrptr)
             }
             pl_eios_n      = 1;
             pl_eios_gen    = spd;
+            pl_ep_eidle    = st == CHK_LTSSM_RECOVERY;   // to Recovery.Speed: no SKP while idle
             pl_eios_min    = pl_eios_spdchg ? CHK_EIOS_IDLE_NS : CHK_EIOS_FAIL_NS;
             pl_eios_spdchg = false;
             pl_eios_sc_n   = 0;
@@ -1932,18 +1970,19 @@ static void OsMonitor(int type, int lane, pTS_t ts, void *usrptr)
     {
         PlEiosEnd(now);
     }
-    // SKP Ordered Sets in training (not Recovery: its Speed substate is electrically idle)
-    if (train && lane == 0 && (now - pl_skp_base) / PlSym() > CHK_SKP_GAP_SYM)
+    // SKP Ordered Sets in training and in Recovery (not while the endpoint is
+    // electrically idle there)
+    if (skp_due && lane == 0 && (now - pl_skp_base) / PlSym() > skp_gap)
     {
         Check(R_PL_SKP, false, "no SKP Ordered Set for %llu Symbol Times in LTSSM state %d",
               (unsigned long long)((now - pl_skp_base) / PlSym()), st);
         pl_skp_base = now;                      // once per interval missed
     }
-    if (type == SKP && lane == 0 && (st == CHK_LTSSM_L0 || train))
+    if (type == SKP && lane == 0 && (st == CHK_LTSSM_L0 || skp_due))
     {
         uint64_t gap = (now - pl_skp_base) / PlSym();
-        Check(R_PL_SKP, gap <= CHK_SKP_GAP_SYM, "SKP Ordered Set %llu Symbol Times after the last%s",
-              (unsigned long long)gap, pl_skp_first ? " (L0 entry)" : "");
+        Check(R_PL_SKP, gap <= skp_gap, "SKP Ordered Set %llu Symbol Times after the last%s",
+              (unsigned long long)gap, pl_skp_first ? " (L0 entry)" : (pl_skp_rec ? " (due in Recovery)" : ""));
         if (st == CHK_LTSSM_L0)
         {
             if (!pl_skp_first)
@@ -2005,6 +2044,7 @@ static void Monitor(const pPkt_t pkt, const int rx, const int edb, void *usrptr)
     if (rx)
     {
         PlEiosEnd(GetLinkTimeNs(chk_node));
+        pl_ep_pkt = true;
         // The endpoint is in L0 once it has had 8 idle symbols from the RC in
         // Configuration.Idle or Recovery.Idle and sent 16 from the first one
         // received, while the RC may still owe some of its own (4.2.6.3.6,
@@ -2072,8 +2112,8 @@ int ChkReport(void)
     // The RC's faults: each hit a TLP and was answered
     if (rc_fault_arm || rc_bad_seq >= 0 || rc_dup_seq >= 0 || rc_nak_owed)
     {
-        Check(R_BAD_TLP, rc_bad_seq < 0 && !(rc_fault_arm & (FAULT_TX_BAD_LCRC | FAULT_TX_SEQ_SKIP | FAULT_TX_BAD_DISP)),
-              "a TLP sent with a bad LCRC, a skipped sequence number or a disparity error never Naked");
+        Check(R_BAD_TLP, rc_bad_seq < 0 && !(rc_fault_arm & (FAULT_TX_BAD_LCRC | FAULT_TX_SEQ_SKIP | FAULT_TX_BAD_DISP | FAULT_TX_BAD_CODE)),
+              "a TLP sent with a bad LCRC, a skipped sequence number or an 8b/10b error never Naked");
         Check(R_DUPLICATE, rc_dup_seq < 0 && !(rc_fault_arm & FAULT_TX_DUP), "a TLP sent twice never Acked");
         Check(R_REPLAY_ORDER, !rc_nak_owed, "the replay after the RC's Nak never came");
     }

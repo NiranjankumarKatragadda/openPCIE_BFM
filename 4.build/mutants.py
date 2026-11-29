@@ -54,6 +54,17 @@ MUTANTS = [
     # Physical Layer
     ('pl-skp', 'PL.SKP', None, [
         ('ep', EP_TRAIN, '    pcie->configurePcie(CONFIG_DISABLE_SKIPS);   // MUTANT: no SKP', 'before')]),
+    # no SKP from the endpoint while it is in Recovery (the TX MAC of
+    # openCologne-PCIE #7): SKPs off as its LTSSM enters Recovery, on in L0.
+    # Only a speed change's Recovery outlasts an SKP interval: a shorter one
+    # may hold none
+    ('pl-skp-recovery', 'PL.SKP', 'gen2', [
+        ('ltssm', r'^        ltssm_state = LTSSM_RECOVERY;$',
+         '        if (node == 1) ConfigurePcie(CONFIG_DISABLE_SKIPS, 0, node);   /* MUTANT: no SKP in Recovery */',
+         'before'),
+        ('ltssm', r'^        ltssm_cur\[node\]   = LTSSM_L0;$',
+         '        if (node == 1) ConfigurePcie(CONFIG_ENABLE_SKIPS, DEFAULT_SKIP_INTERVAL, node);   /* MUTANT */',
+         'after')]),
     ('pl-ts-fields', 'PL.TS-FIELDS', None, [
         ('ep', EP_TRAIN, '    ConfigurePcieLtssm(CONFIG_LTSSM_TS_CTL, 0x10, node);   // MUTANT: reserved bit',
          'before')]),
