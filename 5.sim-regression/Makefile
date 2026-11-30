@@ -44,8 +44,9 @@
 #        and a WaveCrux session for it, work/waves/<SIM>.<config>.wavecrux
 #        (../4.build/wavecrux-session.py; default 0)
 #
-# The VIP (VProc, pcieVHost, mem_model) is built once by ../4.build/build-vip.sh
-# into ~/.cache/openPCIE_BFM/vip, with 1.upstream/patches/pcievhost-speed.patch and
+# The VIP (VProc, pcieVHost, mem_model) is built once per version by
+# ../4.build/build-vip.sh into ~/.cache/openPCIE_BFM/vip.d/<stamp>, with
+# 1.upstream/patches/pcievhost-speed.patch and
 # 1.upstream/patches/vproc-coroutine.patch.
 # =============================================================================
 
@@ -127,7 +128,10 @@ XSIM       ?= $(XILINX_VIVADO)/bin/xsim
 # ---- the VIP ------------------------------------------------------------------
 VIP_ENV     = VIP_PATCH=$(BFM)/1.upstream/patches/pcievhost-speed.patch \
               VPROC_PATCH=$(BFM)/1.upstream/patches/vproc-coroutine.patch
-VIP_DIR    ?= $(shell $(VIP_ENV) bash $(BFM)/4.build/build-vip.sh)
+ifndef VIP_DIR
+VIP_DIR    := $(shell $(VIP_ENV) bash $(BFM)/4.build/build-vip.sh)
+$(if $(VIP_DIR),,$(error building the VIP failed: $(VIP_ENV) bash $(BFM)/4.build/build-vip.sh))
+endif
 export VIP_DIR
 
 # ---- C/C++: the two programs, the checker, the LTSSM helper -------------------
@@ -216,6 +220,12 @@ $(OBJDIR)/%.o: $(BFM)/3.sw/ltssm/%.c | $(OBJDIR)
 $(USERLIB): $(VOBJS)
 	@rm -f $@
 	@$(HOST_AR) cr $@ $(VOBJS)
+
+# the VIP the objects were compiled against: another VIP_DIR (VIP version)
+# recompiles them with its headers, and so relinks
+$(OBJDIR)/vip.ref: FORCE | $(OBJDIR)
+	@[ "$$(cat $@ 2>/dev/null)" = "$(VIP_DIR)" ] || echo "$(VIP_DIR)" > $@
+$(VOBJS): $(OBJDIR)/vip.ref
 
 # ---- Verilator: one native executable, the models linked in (DPI-C) ----------
 # CFG_LDFLAGS_VERILATED cleared: a Verilator built with mold links through it,

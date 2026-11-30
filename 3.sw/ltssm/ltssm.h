@@ -91,6 +91,8 @@ EXTERN uint64_t GetLtssmL0Ns     (const int node);
 EXTERN int  GetLtssmRates        (const int node);   // the rates it advertises, TS_DATA_RATE_GEN1/2
 EXTERN uint64_t GetLtssmEiosNs   (const int node);   // its last EIOS in Recovery.Speed (GetLinkTimeNs())
 EXTERN uint64_t GetLtssmIdleNs   (const int node);   // Configuration.Idle/Recovery.Idle began, else 0
+EXTERN uint64_t GetLtssmLastIdleNs(const int node);  // ... the last of them began, kept through L0
+EXTERN uint64_t GetLtssmRecoveryNs(const int node);  // the Recovery after it began, else 0
 
 // Link profile (openPCIE): the link partner this node plays
 #define LTSSM_PROFILE_EP          0

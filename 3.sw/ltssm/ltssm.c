@@ -195,6 +195,10 @@ static uint64_t ltssm_eios_ns        [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] =
 static bool     ltssm_idle_to_rlock  [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = false};
 // When Configuration.Idle or Recovery.Idle began, 0 outside them (GetLtssmIdleNs())
 static uint64_t ltssm_idle_ns        [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = 0};
+// When the last of them began, kept through L0, and when the next Recovery
+// began; 0 since Detect or Configuration (GetLtssmLastIdleNs(), GetLtssmRecoveryNs())
+static uint64_t ltssm_last_idle_ns   [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = 0};
+static uint64_t ltssm_rec_ns         [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = 0};
 
 // Link time (openPCIE): ns up to the symbol clock tick ltssm_time_tick, for
 // GetLinkTimeNs(). A tick is 4 ns at Gen1, 2 ns at Gen2
@@ -247,6 +251,8 @@ static int Detect (const int link_width, const int node)
     VWrite(GEN2_CLK, 0, 1, node);  // the wrapper's clocks at Gen1 too, after a timeout at Gen2
     SetLaneReverse(false, node);   // lane numbers are assigned anew in Configuration
     ltssm_idle_ns[node]        = 0;
+    ltssm_last_idle_ns[node]   = 0;
+    ltssm_rec_ns[node]         = 0;
     ltssm_idle_to_rlock[node]  = false;
 
     // Quiet
@@ -405,7 +411,9 @@ static int Configuration(const int active_lanes, const int gen, const int target
 
     // Linkwidth.Start
     if (!ltssm_disable_disp_state[node]) VPrint("---> Configuration Start (node %d)\n", node);
-    ltssm_idle_ns[node] = 0;
+    ltssm_idle_ns[node]      = 0;
+    ltssm_last_idle_ns[node] = 0;
+    ltssm_rec_ns[node]       = 0;
 
     // If not done so before, randomly choose to go to disabled state
     if (config_disable[node] == false && ((ltssm_force_tests[node] & ENABLE_DISABLE) || ((ltssm_enable_tests[node] & ENABLE_DISABLE) && ((PcieRand(node) % 3) == 0))))
@@ -621,7 +629,8 @@ static int Configuration(const int active_lanes, const int gen, const int target
 
     // Idle
     if (!ltssm_disable_disp_state[node]) VPrint("---> Configuration Idle (node %d)\n", node);
-    ltssm_idle_ns[node] = GetLinkTimeNs(node);
+    ltssm_idle_ns[node]      = GetLinkTimeNs(node);
+    ltssm_last_idle_ns[node] = ltssm_idle_ns[node];
     i = 0;
     int idle_n = 16 + Vary(node);   // idle symbols sent from the first received (4.2.6.3.6)
     cfg_ts = 0;
@@ -784,6 +793,7 @@ static int Recovery (const int gen, const int target_state, const int node)
     // Hold TLPs and DLLPs until the link is back in L0
     SetTxDisabled(node);
 
+    ltssm_rec_ns[node] = GetLinkTimeNs(node);
     while (state != RECOVERY_IDLE)
     {
         switch (state)
@@ -997,7 +1007,8 @@ static int Recovery (const int gen, const int target_state, const int node)
 
     // --- Idle ---
     if (!ltssm_disable_disp_state[node]) VPrint("---> Recovery Idle (node %d)\n", node);
-    ltssm_idle_ns[node] = GetLinkTimeNs(node);
+    ltssm_idle_ns[node]      = GetLinkTimeNs(node);
+    ltssm_last_idle_ns[node] = ltssm_idle_ns[node];
     // Exit after 8 idle symbols received and 16 sent from the first one received
     i       = 0;
     more    = 16 + Vary(node);
@@ -1486,6 +1497,19 @@ int GetLtssmRates(const int node)
 uint64_t GetLtssmIdleNs(const int node)
 {
     return (ltssm_cur[node] == LTSSM_L0) ? 0 : ltssm_idle_ns[node];
+}
+
+// openPCIE: when the last Configuration.Idle or Recovery.Idle began, kept
+// through L0, and when the Recovery after it began (0 if none yet); both 0
+// since Detect or Configuration
+uint64_t GetLtssmLastIdleNs(const int node)
+{
+    return ltssm_last_idle_ns[node];
+}
+
+uint64_t GetLtssmRecoveryNs(const int node)
+{
+    return (ltssm_rec_ns[node] > ltssm_last_idle_ns[node]) ? ltssm_rec_ns[node] : 0;
 }
 
 uint64_t GetLtssmEiosNs(const int node)

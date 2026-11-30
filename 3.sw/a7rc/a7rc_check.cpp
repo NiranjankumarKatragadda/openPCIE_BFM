@@ -1943,6 +1943,7 @@ static void TxPkt(const pPkt_t pkt)
 static uint64_t pl_l0_ns       = 0;         // GetLtssmL0Ns() last seen: a new value, back in L0
 static int      pl_speed       = 0;         // the link speed in the last L0
 static bool     pl_ep_training = false;     // the endpoint sent TS1/TS2 since the link was last in L0
+static uint64_t pl_ep_ts_ns    = 0;         // ... its last one's time
 static bool     pl_rec_spdchg  = false;     // ... TS2 with speed_change, and the rates they advertised
 static int      pl_rec_rates   = 0;
 static int      pl_train_rates = -1;        // the rates advertised in Polling and Configuration
@@ -2159,6 +2160,7 @@ static void OsMonitor(int type, int lane, pTS_t ts, void *usrptr)
         return;
     }
     pl_ep_training = true;
+    pl_ep_ts_ns    = GetLinkTimeNs(chk_node);
     ep_ts_since    = true;                      // DL.REPLAY-NUM: a retraining
     if (!train && st != CHK_LTSSM_RECOVERY && st != CHK_LTSSM_L0)
     {
@@ -2211,7 +2213,23 @@ static void Monitor(const pPkt_t pkt, const int rx, const int edb, void *usrptr)
         // 16 symbol times and a DLLP's 8 (over the lanes) after the RC's first
         uint64_t idle  = GetLtssmIdleNs(chk_node);
         uint64_t sym   = (GetLinkSpeed(chk_node) == 2) ? 2 : 4;
-        bool     ep_l0 = idle && GetLinkTimeNs(chk_node) - idle >= (16 + (8 + chk_width - 1) / chk_width) * sym;
+        uint64_t need  = (16 + (8 + chk_width - 1) / chk_width) * sym;
+        uint64_t now   = GetLinkTimeNs(chk_node);
+        bool     ep_l0 = idle && now - idle >= need;
+        // With Recoveries back to back the RC may be in the next one, on the
+        // endpoint's late TS2s, while the endpoint finishes the last: its
+        // Idle data from the RC came between the RC's last Idle and that
+        // next Recovery, after its last TS1/TS2 left it (a round trip before
+        // the RC saw it)
+        uint64_t last  = GetLtssmLastIdleNs(chk_node);
+        if (!ep_l0 && last)
+        {
+            uint64_t rec = GetLtssmRecoveryNs(chk_node);
+            uint64_t ts  = (pl_ep_ts_ns > CHK_LINK_RT_NS) ? pl_ep_ts_ns - CHK_LINK_RT_NS : 0;
+            uint64_t ws  = (last > ts) ? last : ts;
+            uint64_t we  = rec ? rec : now;
+            ep_l0        = we > ws && we - ws >= need && now - ws >= need;
+        }
         Check(R_PL_L0_ONLY, !pl_ep_training || ep_l0, "%s from the endpoint after its TS1/TS2, before L0 (LTSSM state %d)",
               pkt->seq == DLLP_SEQ_ID ? "DLLP" : "TLP", GetLtssmState(chk_node));
     }
