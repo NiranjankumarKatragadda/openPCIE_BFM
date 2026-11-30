@@ -162,6 +162,7 @@ Found and fixed in this model; the RV32 ISS and openPCIE's own PHY model rows st
 | 80 | ours | `DL.REPLAY-NUM` counted an endpoint replay that crossed an advancing Ack after that Ack's reset, or not at all: one too many or one too few, and a false failure at x4 (found with the error Messages, which moved the timing) | fixed in `a7rc_check.cpp`: both counts kept, a violation only under both |
 | 81 | ours | The tester's `Dma()` counted the endpoint's Messages as its DMA requests, so it moved on before the DMA ended, and the next stages ran under it | fixed in `a7rc_check.cpp`: Messages not counted |
 | 82 | ours | `PL.L0-ONLY` failed an endpoint that finished the last Recovery while the RC, on its late TS2s, was already in the next: the RC's Idle time was reset, so the endpoint's legal DLLPs counted as sent in training (oCP's serial tester, Recoveries back to back) | fixed in `a7rc_check.cpp`: the RC's Idle data from its last Idle to the next Recovery counts, after the endpoint's last TS1/TS2 (a round trip before the RC saw it) |
+| 83 | ours | `DL.REPLAY` bounded the replay after a REPLAY_NUM rollover by twice the timer, in L0 time: the endpoint's return to L0 after the retraining, and the replay that waits for it, came on top. It passed only while openCologne-PCIE's EP left Recovery.Idle early ([openCologne-PCIE#33](https://github.com/chili-chips/openCologne-PCIE/issues/33)) | fixed in `a7rc_check.cpp`: no upper bound after a retraining (`DL.REPLAY-NUM` judges it) |
 
 --------------------
 #### End of Document

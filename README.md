@@ -63,6 +63,13 @@ What it adds to the upstream _pcieVHost_:
 #### The Artix-7 RC model
 > pcieVHost set up as the AMD `PCIE_2_1` root port, calibrated against the hard macro. It trains the link, runs the RC firmware's requests and checks the Endpoint against 61 rules of the PCIE spec.
 
+| What it has | Count | Details |
+|---|---|---|
+| Checker rules, each with its PCIe 2.1 section | 61 | [checkers](3.sw/a7rc/README.md#drive-and-check) |
+| Host faults: 12 Data Link (`Faults()`), 2 symbol errors on the serial line, a Malformed TLP, a Receiver Overflow | 16 | [stimulus](3.sw/a7rc/README.md#drive-and-check) |
+| Stress stages: slow Acks, posted bursts, UpdateFCs held during the EP's DMA, speed changes, Recovery at random points | 5 | [stimulus](3.sw/a7rc/README.md#drive-and-check) |
+| Mutants: broken EP models, each must fail its rule (`make mutants`) | 13 | [the checker against broken endpoints](3.sw/a7rc/README.md#drive-and-check) |
+
 #### Fixes and new features
 > Gen2 speed change through Recovery, lane reversal and polarity, one electrical-idle rule with no X or Z, transaction taps, fault injection, co-routines in VProc (about 22 times faster), no `#` delays on register outputs (Verilator 2 to 3 times faster; [timescale and delays](2.rtl/README.md#timescale)). Details: [what we added or removed](1.upstream/README.md#pcievhost-what-we-added-or-removed), [the issues we fixed](1.upstream/README.md#simulation-issues).
 

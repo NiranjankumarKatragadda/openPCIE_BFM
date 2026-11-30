@@ -1700,8 +1700,10 @@ static void RxTlp(const pPkt_t pkt, const int edb)
             uint64_t since = L0Now() - start;
             uint64_t timer = (GetLinkSpeed(chk_node) == 2) ? CHK_REPLAY_GEN2_SYM * 2 : CHK_REPLAY_GEN1_SYM * 4;
             // not before the timer (-0%), and not after twice it (+100%), with
-            // the link's round trip and one TLP as slack
-            Check(R_REPLAY, rc_nak_since || (since >= timer && since <= 2 * timer + CHK_REPLAY_SLACK_NS),
+            // the link's round trip and one TLP as slack; after a retraining
+            // (REPLAY_NUM's rollover, DL.REPLAY-NUM) the endpoint's L0 return
+            // and the replay that waits for it come on top: no upper bound then
+            Check(R_REPLAY, rc_nak_since || (since >= timer && (since <= 2 * timer + CHK_REPLAY_SLACK_NS || ep_ts_since)),
                   "TLP %d sent again %llu ns after the replay timer started, no Nak asking for it, replay timer %llu ns",
                   seq, (unsigned long long)since, (unsigned long long)timer);
             if (rc_nak_since)
