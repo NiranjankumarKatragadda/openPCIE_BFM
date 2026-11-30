@@ -57,6 +57,11 @@ void ChkFault(const int fault);                     // the RC injects FAULT_TX_B
 int  ChkEpNextSeq(void);                            // the endpoint's next new sequence number, as the RC saw it
 void ChkBurst(const bool on);                       // the RC's posted burst: measure its throughput (the probe)
 #define CHK_FAULT_ACK_UNSENT 0x10000                // the RC Acks a TLP the endpoint never sent (no pcie.h bit)
+#define CHK_FAULT_MALFORMED  0x20000                // the RC's next MWr is over Max_Payload_Size: Malformed, dropped
+#define CHK_FAULT_OVERFLOW   0x40000                // the RC's next posted writes ignore the credits (until ChkOverflow())
+void ChkOverflow(const unsigned lost);              // ... and that many of them were lost: a Receiver Overflow
+bool ChkEpPostCredits(unsigned *hdr, unsigned *data);   // the endpoint's InitFC1-P (0: infinite), once seen
+bool ChkErrMsgPending(void);                        // an error Message still owed (TL.ERR-MSG)
 void ChkEpDma(unsigned *reqs, unsigned *np_left);   // the endpoint's requests seen, and those not yet completed
 int  ChkOutstanding(void);                          // requests still waiting for a Completion
 unsigned ChkFails(const char *id);   // a rule's violations so far, by its ID

@@ -144,7 +144,7 @@ enum
     R_FC_ORDER, R_FC_SAME, R_FC_INF, R_FC_FWD, R_FC_RANGE, R_FC_PERIOD, R_TLP_EARLY, R_EP_CREDITS,
     R_CFG_ID, R_CFG_HEADER, R_CFG_CAPS, R_CFG_PCIE_CAP, R_CFG_LINK, R_CFG_EXT_CAPS, R_CFG_BAR, R_CFG_RO,
     R_CFG_RW1C, R_CFG_FN, R_ORDER, R_DLLP_RSVD, R_FC_INIT_MIN, R_FC_CPL_INF, R_FC_RETURN, R_FRAMING,
-    R_UR, R_CRS, R_ERR_STATUS, R_REPLAY_ORDER, R_BAD_TLP, R_DUPLICATE, R_REPLAY_NUM, R_REQ_BME,
+    R_UR, R_CRS, R_ERR_STATUS, R_REPLAY_ORDER, R_BAD_TLP, R_DUPLICATE, R_REPLAY_NUM, R_REQ_BME, R_ERR_MSG,
     R_PL_L0_ONLY, R_PL_SPEED, R_PL_TS_FIELDS, R_PL_SKP, R_PL_EIOS,
     R_NUM
 };
@@ -209,12 +209,13 @@ static Rule rules[R_NUM] =
     {"PL.FRAMING",      "4.2.2",   "no K symbol inside a packet; a DLLP is 8 symbols and ends in END"},
     {"TL.UR",           "2.3.1",   "an unsupported non-posted request gets UR, a supported one never"},
     {"TL.CRS",          "2.3.1",   "CRS only until the first successful Configuration Completion"},
-    {"CFG.ERR-STATUS",  "6.2.5",   "Device Status after an error, Figure 6-2 (no AER): a posted UR Non-Fatal and UR Detected; an Advisory one (non-posted UR, RBER) no severity; Bad TLP/DLLP, replay timeout Correctable"},
+    {"CFG.ERR-STATUS",  "6.2.5",   "Device Status after an error, Figure 6-2 (no AER): a posted UR Non-Fatal and UR Detected; an Advisory one (non-posted UR, RBER) no severity; Bad TLP/DLLP, replay timeout Correctable; Data Link Protocol Error, Malformed TLP, Receiver Overflow Fatal"},
     {"DL.REPLAY-ORDER", "3.5.2.1", "a replay starts at the oldest unAcked TLP (after a Nak, the one after its), in order, before any new TLP"},
     {"DL.BAD-TLP",      "3.5.3.1", "a TLP with a bad LCRC, or with a Receiver Error (an 8b/10b disparity or code error, 4.2.1.3; one that takes its END too), is Naked with the last good sequence number, and dropped"},
     {"DL.DUPLICATE",    "3.5.3.1", "a duplicate TLP (sent again after its Ack) is Acked within the Ack latency limit, not Naked, and dropped"},
     {"DL.REPLAY-NUM",   "3.5.2.1", "REPLAY_NUM rolls over on the 4th replay without an Ack or Nak that advanced: that replay only after the endpoint retrained the link (its TS1)"},
     {"TL.REQ-BME",      "7.5.1.1", "the endpoint's memory and I/O requests only with Bus Master Enable set"},
+    {"TL.ERR-MSG",      "6.2.5",   "Figure 6-2 (no AER): ERR_COR only with Correctable Error Reporting Enable, ERR_NONFATAL and ERR_FATAL only with theirs or SERR# Enable; and one within 100 us of each error the RC caused while it was on (a posted UR also needs UR Reporting Enable or SERR#)"},
     {"PL.L0-ONLY",      "4.2.6.4", "no TLP or DLLP from the endpoint's first TS1/TS2 of a training or Recovery until it can be in L0: the RC back in L0, or 16 symbol times and a DLLP after the RC began Configuration.Idle or Recovery.Idle"},
     {"PL.SPEED",        "4.2.6.4.3", "a speed change up only in a Recovery whose TS2s from the endpoint carried speed_change, to a rate they advertised (down to 2.5 GT/s: also the fallback, 4.2.6.4.2)"},
     {"PL.TS-FIELDS",    "4.2.4.1", "TS1/TS2: Data Rate bit 1 set, bits 0, 3-5 0, speed_change not in Polling or Configuration, the same rates there; Training Control 0 but Disable Scrambling (bits 5-7 reserved; the RC directs no Hot Reset, Disable, Loopback or Compliance Receive); after Configuration, the Link and Lane Numbers it set"},
@@ -249,12 +250,34 @@ static uint64_t rc_nak_ns     = 0;      // ... when
 static int      ep_acked_prev = 0xfff;  // the RC's Acks: the one before the last advance
 static bool     rc_init2_sent = false;  // the RC sent InitFC2: the endpoint may leave FC_INIT2
 static bool     corr_since    = false;  // a Correctable error at the endpoint since Device Status was read
-static bool     fatal_since   = false;  // ... a Fatal one: a Data Link Protocol Error (an Ack for a TLP never sent)
+static bool     fatal_since   = false;  // ... a Fatal one: a Data Link Protocol Error, a Malformed TLP, a Receiver Overflow
+
+// TL.ERR-MSG: the error Message enables, from the RC's Configuration Writes
+// and reads (Device Control 3:0, Command 8): 'may' from a write's request on,
+// 'sure' once its Completion confirmed them; and the Messages expected
+enum { EN_COR = 1, EN_NF = 2, EN_FATAL = 4, EN_UR = 8, EN_SERR = 16 };
+enum { EM_COR, EM_NF, EM_FATAL, EM_NUM };
+#define CHK_ERR_MSG_NS 100000ull                // the time a Message may take
+static uint32_t err_en_may = 0, err_en_sure = 0;
+static uint64_t err_msg_last[EM_NUM];           // the last one's time, ns (0: none yet)
+static bool     err_pend[EM_NUM];               // one expected ...
+static uint64_t err_due[EM_NUM];                // ... by then
+static const char *const err_msg_name[EM_NUM] = {"ERR_COR", "ERR_NONFATAL", "ERR_FATAL"};
+static bool     fc_return_off = false;          // a Receiver Overflow fault ran: posted credits are no longer judged
+static uint64_t ovf_at        = 0;              // ... from then
+static void     ErrExpect(const int em, const uint64_t at, const bool ur = false);
+static void     ErrMsgDue(const uint64_t now);
+static void     ErrMsgSeen(const uint32_t code);
+static uint32_t ErrEnBits(const int k, const uint32_t v);
+static uint32_t ErrEnMask(const int k);
+static bool     EpRber(void);
+static bool     ErrMsgOn(const int em, const uint32_t en);
 static unsigned rc_nullified  = 0;      // the RC's nullified TLPs (FAULT_TX_NULLIFY): on the wire, not sent
 static bool     poison_np     = false;  // a poisoned non-posted request: its UR, and maybe Non-Fatal too
 static unsigned rc_naks       = 0;      // for the report: the RC's Naks, the endpoint's replays
 static unsigned ep_rpl_runs   = 0, ep_rpl_tlps = 0;
-static unsigned ep_rpl_noprog = 0;      // the endpoint's replays since an Ack or Nak advanced (its REPLAY_NUM)
+static unsigned ep_rpl_noprog[2] = {0, 0};   // the endpoint's replays since an Ack or Nak advanced (its REPLAY_NUM): with, without a replay that crossed that Ack
+static bool     ep_rpl_ok[2]     = {true, true};   // ... and no 4th without a retraining under that count
 static bool     ep_ts_since   = false;  // ... a TS1/TS2 from it since its last replay: it retrained
 
 // The probe: the endpoint's Data Link timing, as the RC sees it (with the
@@ -609,8 +632,10 @@ static void RxFc(const int type, const PktData_t *d)
               "UpdateFC type %d %u/%u, InitFC %u/%u", t, hdr, data, ep_init1_hdr[t], ep_init1_data[t]);
         Check(R_FC_FWD, (hdr_inf || NotBehind(hdr, ep_lim_hdr[t], 256)) && (data_inf || NotBehind(data, ep_lim_data[t], 4096)),
               "UpdateFC type %d %u/%u after %u/%u", t, hdr, data, ep_lim_hdr[t], ep_lim_data[t]);
-        Check(R_FC_RANGE, (hdr_inf || ((hdr - rc_cons_hdr[t]) & 0xff) <= 127) &&
-                          (data_inf || ((data - rc_cons_data[t]) & 0xfff) <= 2047),
+        // ... but after a Receiver Overflow, whose TLPs the RC counted and the
+        // endpoint did not (the credits are not defined then)
+        Check(R_FC_RANGE, (fc_return_off && t == FC_POST) || ((hdr_inf || ((hdr - rc_cons_hdr[t]) & 0xff) <= 127) &&
+                                            (data_inf || ((data - rc_cons_data[t]) & 0xfff) <= 2047)),
               "UpdateFC type %d %u/%u, the RC consumed %u/%u", t, hdr, data, rc_cons_hdr[t] & 0xff, rc_cons_data[t] & 0xfff);
         if (!hdr_inf)
         {
@@ -726,7 +751,7 @@ static void TxMemWrite(const PktData_t *d)
     uint64_t         base = GET_TLP_ADDRESS(d) & ~3ull;
     uint32_t         len  = Len(d), fbe = GET_TLP_FBE(d), lbe = GET_TLP_LBE(d);
     const PktData_t *p    = GET_TLP_PAYLOAD_PTR(d);
-    bool             pois = H(d, 2) & 0x40;
+    bool             pois = (H(d, 2) & 0x40) || (rc_fault_arm & CHK_FAULT_OVERFLOW);   // may be dropped
 
     for (uint32_t i = 0; i < len * 4; i++)
     {
@@ -770,6 +795,10 @@ static void TxRequest(const PktData_t *d)
         poison_status = true;
         poison_np    |= !((type == 0x00 && wr) || (type & 0x18) == 0x10);
         poison_dev   |= (type == 0x00 && wr) || (type & 0x18) == 0x10;
+        if (((type == 0x00 && wr) || (type & 0x18) == 0x10) && !EpRber())
+        {
+            ErrExpect(EM_NF, Now());            // not Advisory without RBER
+        }
     }
 
     if (type == 0x00 && !wr)
@@ -786,7 +815,13 @@ static void TxRequest(const PktData_t *d)
     }
     else
     {
-        if (type == 0x00 && wr)
+        if (type == 0x00 && wr && (rc_fault_arm & CHK_FAULT_MALFORMED))
+        {
+            rc_fault_arm &= ~CHK_FAULT_MALFORMED;   // over Max_Payload_Size: dropped (2.2.2), Fatal
+            fatal_since   = true;
+            ErrExpect(EM_FATAL, Now());
+        }
+        else if (type == 0x00 && wr)
         {
             TxMemWrite(d);
         }
@@ -819,6 +854,20 @@ static void TxRequest(const PktData_t *d)
     r.wdata   = (r.cfg && wr) ? ((d[TLP_DATA_OFFSET32] & 0xff) | ((d[TLP_DATA_OFFSET32 + 1] & 0xff) << 8) |
                                  ((d[TLP_DATA_OFFSET32 + 2] & 0xff) << 16) | ((uint32_t)(d[TLP_DATA_OFFSET32 + 3] & 0xff) << 24))
                               : 0;
+    if (r.cfg0 && wr)
+    {
+        int pcd = PcieCapDw();
+        int kr  = r.reg;
+        if ((kr == 1 && (r.be & 2)) || (pcd >= 0 && kr == pcd + 2 && (r.be & 1)))
+        {
+            err_en_may  |= ErrEnBits(kr, r.wdata);
+            err_en_sure &= ~ErrEnMask(kr) | ErrEnBits(kr, r.wdata);
+            for (int em = 0; em < EM_NUM; em++)
+            {
+                err_pend[em] &= ErrMsgOn(em, err_en_sure);   // the endpoint may now send none
+            }
+        }
+    }
     r.cap_bus = (type == 0x04 && wr) ? (int)H(d, 8) : -1;
     r.cap_dev = (type == 0x04 && wr) ? (int)(H(d, 9) >> 3) : -1;
     if (kind == REQ_MEM_RD || kind == REQ_MEM_RDLK)
@@ -856,6 +905,7 @@ static void TxRequest(const PktData_t *d)
 // says the LCRC starts
 static void RxTlpHeader(const PktData_t *d, const uint32_t symbols, const uint32_t lcrc_at)
 {
+    ErrMsgDue(Now());
     uint32_t fmt  = H(d, 0) >> 5;
     uint32_t type = H(d, 0) & 0x1f;
     bool     data = fmt & 2;
@@ -889,8 +939,9 @@ static void RxTlpHeader(const PktData_t *d, const uint32_t symbols, const uint32
         return;                                 // a Completion: RxCpl()
     }
 
-    // The endpoint's own request: memory and I/O only with Bus Master Enable
-    ep_reqs++;
+    // The endpoint's own request: memory and I/O only with Bus Master Enable;
+    // its Messages (the error Messages) do not count as its DMA's requests
+    ep_reqs += !msg;
     ep_np += (type <= 0x02 && !(H(d, 0) & TL_TYPE_WRITE)) || type == 0x02;
     if (type <= 0x02)
     {
@@ -904,7 +955,8 @@ static void RxTlpHeader(const PktData_t *d, const uint32_t symbols, const uint32
     }
     if (msg)
     {
-        return;                                 // byte 7 is the Message Code
+        ErrMsgSeen(H(d, 7));                    // byte 7 is the Message Code
+        return;
     }
 
     uint32_t fbe = GET_TLP_FBE(d), lbe = GET_TLP_LBE(d);
@@ -1014,6 +1066,74 @@ static void CfgBarSize(const int k, const uint32_t v)
     Check(R_CFG_BAR, ok, "BAR at %03xh reads 0x%08x after all ones", k * 4, v);
 }
 
+// Role-Based Error Reporting (Device Capabilities 15); assumed until read
+static bool EpRber(void)
+{
+    int pc = PcieCapDw();
+    return pc < 0 || !cfg_seen[pc + 1] || ((cfg_first[pc + 1] >> 15) & 1);
+}
+
+// TL.ERR-MSG: the Message of kind 'em' on with enables 'en' (Figure 6-2)
+static bool ErrMsgOn(const int em, const uint32_t en)
+{
+    bool serr = en & EN_SERR;
+    return em == EM_COR ? (en & EN_COR) != 0 : em == EM_NF ? ((en & EN_NF) || serr) : ((en & EN_FATAL) || serr);
+}
+
+// An error the RC caused at 'at' (ns): its Message expected, if surely
+// enabled; 'ur' a posted UR, which also needs UR Reporting Enable or SERR#
+static void ErrExpect(const int em, const uint64_t at, const bool ur)
+{
+    bool ur_on = (err_en_sure & EN_UR) || ((err_en_sure & EN_SERR) && EpRber());
+    if (!ErrMsgOn(em, err_en_sure) || (ur && !ur_on) || err_msg_last[em] >= at)
+    {
+        return;
+    }
+    if (!err_pend[em])
+    {
+        err_pend[em] = true;
+        err_due[em]  = at + CHK_ERR_MSG_NS;
+    }
+}
+
+static void ErrMsgDue(const uint64_t now)
+{
+    for (int em = 0; em < EM_NUM; em++)
+    {
+        if (err_pend[em] && now > err_due[em])
+        {
+            Check(R_ERR_MSG, false, "no %s within %llu us of an error it reports", err_msg_name[em],
+                  CHK_ERR_MSG_NS / 1000);
+            err_pend[em] = false;
+        }
+    }
+}
+
+// An endpoint Message: its code
+static void ErrMsgSeen(const uint32_t code)
+{
+    int em = code == 0x30 ? EM_COR : code == 0x31 ? EM_NF : code == 0x33 ? EM_FATAL : -1;
+    if (em < 0)
+    {
+        return;
+    }
+    Check(R_ERR_MSG, ErrMsgOn(em, err_en_may), "%s with its enable off (Device Control 3:0 0x%x, SERR# Enable %d)",
+          err_msg_name[em], err_en_may & 0xf, (err_en_may & EN_SERR) != 0);
+    err_msg_last[em] = Now();
+    err_pend[em]     = false;
+}
+
+// The enables in a Device Control (dc) or Command DW value
+static uint32_t ErrEnBits(const int k, const uint32_t v)
+{
+    return (k == 1) ? (((v >> 8) & 1) ? EN_SERR : 0) : (v & 0xf);
+}
+
+static uint32_t ErrEnMask(const int k)
+{
+    return (k == 1) ? EN_SERR : 0xf;
+}
+
 // A Type 0 CfgWr to function 0 completed: the next read of the DW is checked
 // against it
 static void CfgWritten(const Req &r)
@@ -1027,6 +1147,12 @@ static void CfgWritten(const Req &r)
     if (k == 1 && (r.be & 1))
     {
         ep_bme = (r.wdata >> 2) & 1;
+    }
+    int pc = PcieCapDw();
+    if ((k == 1 && (r.be & 2)) || (pc >= 0 && k == pc + 2 && (r.be & 1)))
+    {
+        err_en_may  = (err_en_may & ~ErrEnMask(k)) | ErrEnBits(k, r.wdata);
+        err_en_sure = (err_en_sure & ~ErrEnMask(k)) | ErrEnBits(k, r.wdata);
     }
 }
 
@@ -1044,6 +1170,11 @@ static void CfgRead(const int k, const uint32_t v)
     }
 
     int pc = PcieCapDw();
+    if (k == 1 || (pc >= 0 && k == pc + 2))
+    {
+        err_en_may  = (err_en_may & ~ErrEnMask(k)) | ErrEnBits(k, v);
+        err_en_sure = (err_en_sure & ~ErrEnMask(k)) | ErrEnBits(k, v);
+    }
     if (pc >= 0 && k == pc + 2)
     {
         // Device Status by Figure 6-2 (6.2.5), no AER. An Unsupported Request:
@@ -1067,7 +1198,7 @@ static void CfgRead(const int k, const uint32_t v)
             Check(R_ERR_STATUS, (v & bits) == bits && !(v & clr),
                   "Device Status 0x%04x after %s: 0x%04x expected set, 0x%04x clear", v >> 16,
                   ur_since ? "an Unsupported Request" : poison_dev ? "a poisoned request" :
-                  fatal_since ? "a Data Link Protocol Error" : "a Correctable error",
+                  fatal_since ? "a Fatal error" : "a Correctable error",
                   bits >> 16, clr >> 16);
             corr_since  = false;
             fatal_since = false;
@@ -1582,13 +1713,35 @@ static void RxTlp(const pPkt_t pkt, const int edb)
                 pr_timer[GetLinkSpeed(chk_node) == 2].add(since);
             }
             corr_since  |= !rc_nak_since;        // the endpoint's Replay Timer Timeout: Correctable
+            if (!rc_nak_since)
+            {
+                ErrExpect(EM_COR, Now());
+            }
             rc_nak_since = false;               // a Nak excuses one replay
             // REPLAY_NUM rolls over on the 4th replay without progress: the
-            // link retrains before that replay goes (3.5.2.1)
-            if (++ep_rpl_noprog == 4)
+            // link retrains before that replay goes (3.5.2.1). A replay that
+            // starts while an advancing Ack is still on its way (fresh) may
+            // have been counted by the endpoint before or after that Ack
+            // reset its REPLAY_NUM: both counts are kept, [0] with it, [1]
+            // without, and a violation is one under both
+            bool fourth = false;
+            for (int i = 0; i < 2; i++)
             {
-                Check(R_REPLAY_NUM, ep_ts_since, "TLP %d: the 4th replay without an Ack that advanced, and no retraining (TS1) before it", seq);
-                ep_rpl_noprog = 0;
+                if ((i == 0 || !fresh) && ++ep_rpl_noprog[i] == 4)
+                {
+                    fourth           = true;
+                    ep_rpl_ok[i]    &= ep_ts_since;
+                    ep_rpl_noprog[i] = 0;
+                }
+            }
+            if (fourth)
+            {
+                Check(R_REPLAY_NUM, ep_rpl_ok[0] || ep_rpl_ok[1],
+                      "TLP %d: the 4th replay without an Ack that advanced, and no retraining (TS1) before it", seq);
+                if (!ep_rpl_ok[0] && !ep_rpl_ok[1])
+                {
+                    ep_rpl_ok[0] = ep_rpl_ok[1] = true;   // reported: start again
+                }
             }
             ep_ts_since = false;
         }
@@ -1618,7 +1771,8 @@ static void TxPkt(const pPkt_t pkt)
         model_errors++;
     }
     uint32_t t = H(d, 0) & 0x1f, n = GET_TLP_LENGTH(d) ? GET_TLP_LENGTH(d) : 1024;
-    if (pkt->seq != DLLP_SEQ_ID && (t == 0x00 || t == 0x01) &&
+    bool malformed = (rc_fault_arm & CHK_FAULT_MALFORMED) && (H(d, 0) & TL_TYPE_WRITE);   // over MPS on purpose
+    if (pkt->seq != DLLP_SEQ_ID && (t == 0x00 || t == 0x01) && !malformed &&
         (((H(d, 0) & TL_TYPE_WRITE) ? n * 4 > CHK_MPS_BYTES : n * 4 > CHK_MRRS_BYTES) ||
          (GET_TLP_ADDRESS(d) & 0xffc) + n * 4 > 4096))
     {
@@ -1631,6 +1785,7 @@ static void TxPkt(const pPkt_t pkt)
     {
         rc_fault_arm &= ~FAULT_TX_BAD_DLLP;     // sent with a bad CRC: the endpoint drops it
         corr_since    = true;                   // its Bad DLLP
+        ErrExpect(EM_COR, Now());
         return;
     }
     if (pkt->seq == DLLP_SEQ_ID)
@@ -1650,6 +1805,7 @@ static void TxPkt(const pPkt_t pkt)
             {
                 rc_fault_arm &= ~CHK_FAULT_ACK_UNSENT;
                 fatal_since   = true;
+                ErrExpect(EM_FATAL, Now());
                 return;
             }
             int      old   = (ep_acked + 1) & 0xfff;
@@ -1677,7 +1833,8 @@ static void TxPkt(const pPkt_t pkt)
                 ep_acked       = a;
                 ep_ack_prev_ns = ep_ack_ns;
                 ep_ack_ns      = L0Now();
-                ep_rpl_noprog  = 0;             // forward progress: REPLAY_NUM back to 0
+                ep_rpl_noprog[0] = ep_rpl_noprog[1] = 0;   // forward progress: REPLAY_NUM back to 0
+                ep_rpl_ok[0]     = ep_rpl_ok[1]     = true;
             }
         }
         else if (base == DL_INITFC2_P || base == DL_INITFC2_NP || base == DL_INITFC2_CPL)
@@ -1721,6 +1878,7 @@ static void TxPkt(const pPkt_t pkt)
         rc_bad_seq    = seq;
         rc_fault_arm &= ~sym_fault;
         corr_since    = true;                   // the endpoint's Receiver Error
+        ErrExpect(EM_COR, Now());
     }
     // A bad LCRC, or a sequence number one ahead on the wire: the endpoint
     // Naks, with the last good one (3.5.3.1)
@@ -1729,6 +1887,7 @@ static void TxPkt(const pPkt_t pkt)
         rc_bad_seq    = seq;
         rc_fault_arm &= (rc_fault_arm & FAULT_TX_BAD_LCRC) ? ~FAULT_TX_BAD_LCRC : ~FAULT_TX_SEQ_SKIP;
         corr_since    = true;                   // the endpoint's Bad TLP
+        ErrExpect(EM_COR, Now());
     }
     else if (seq == rc_last_seq && (rc_fault_arm & FAULT_TX_DUP))
     {
@@ -2088,6 +2247,11 @@ void ChkInit(const int node)
 
 int ChkReport(void)
 {
+    for (int em = 0; em < EM_NUM; em++)
+    {
+        Check(R_ERR_MSG, !err_pend[em], "no %s by the end, for an error it reports", err_msg_name[em]);
+        err_pend[em] = false;
+    }
     // TLPs still waiting for their Ack, and the time since each type's last UpdateFC
     uint32_t gen   = GetLinkSpeed(chk_node);
     for (int s = 0; s < 4096; s++)
@@ -2175,7 +2339,7 @@ int ChkReport(void)
         bool     data_inf = ep_init1_data[t] == FC_INFINITE_CREDITS;
         Check(R_FC_INIT_MIN, data_inf || ep_init1_data[t] >= need, "InitFC1 type %d %u/%u: data at least %u",
               t, ep_init1_hdr[t], ep_init1_data[t], need);
-        if (!hdr_inf || !data_inf)
+        if ((!hdr_inf || !data_inf) && !(fc_return_off && t == FC_POST))
         {
             uint32_t hdr_left  = (ep_lim_hdr[t] - rc_cons_hdr[t]) & 0xff;
             uint32_t data_left = (ep_lim_data[t] - rc_cons_data[t]) & 0xfff;
@@ -2257,11 +2421,39 @@ void ChkExpectUr(const int tag)
 void ChkUrPosted(void)
 {
     ur_since |= UR_P;
+    ErrExpect(EM_NF, Now(), true);
 }
 
 void ChkFault(const int fault)
 {
     rc_fault_arm |= fault;
+    if (fault & CHK_FAULT_OVERFLOW)
+    {
+        fc_return_off = true;                   // credits past a Receiver Overflow are not defined
+        ovf_at        = Now();
+    }
+}
+
+void ChkOverflow(const unsigned lost)
+{
+    rc_fault_arm &= ~CHK_FAULT_OVERFLOW;
+    if (lost)
+    {
+        fatal_since = true;                     // Receiver Overflow (2.6.1.2): Fatal
+        ErrExpect(EM_FATAL, ovf_at);
+    }
+}
+
+bool ChkErrMsgPending(void)
+{
+    return err_pend[EM_COR] || err_pend[EM_NF] || err_pend[EM_FATAL];
+}
+
+bool ChkEpPostCredits(unsigned *hdr, unsigned *data)
+{
+    *hdr  = ep_init1_hdr[FC_POST];
+    *data = ep_init1_data[FC_POST];
+    return ep_init1_valid[FC_POST];
 }
 
 int ChkEpNextSeq(void)
@@ -2294,7 +2486,7 @@ bool ChkCreditsReturned(void)
 {
     for (int t = 0; t < FC_NUMTYPES; t++)
     {
-        if (!ep_init1_valid[t])
+        if (!ep_init1_valid[t] || (fc_return_off && t == FC_POST))   // posted: undefined past an overflow
         {
             continue;
         }

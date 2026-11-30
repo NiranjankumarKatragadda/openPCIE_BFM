@@ -97,6 +97,9 @@ MUTANTS = [
         ('ep', EP_FC, '    InjectFault(FAULT_TX_DUP, node);   // MUTANT: a TLP sent again, no Nak, no timeout',
          'after'),
         ('ep', EP_LOOP, '        SendDuplicate(node);   // MUTANT', 'after')]),
+    # Transaction Layer: an endpoint that sends no error Message (ep_err_msg.h)
+    ('tl-err-msg', 'TL.ERR-MSG', None, [
+        ('ep', r'^        EpErrMsg\(pcie, node\);$', '        // MUTANT: no error Messages', 'replace')]),
     # Flow control
     ('fc-update', 'FC.UPDATE-PERIOD', None, [
         ('ep', EP_FC, '    HoldFc(50000, node);   // MUTANT: no UpdateFC for 50000 ticks (100 us at Gen2)', 'after')]),

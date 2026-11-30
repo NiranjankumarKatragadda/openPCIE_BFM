@@ -234,7 +234,7 @@ enum
     S_FW, S_CFG_RD, S_CFG_WR, S_B2B_WR, S_B2B_RD, S_FILL, S_MIX_WR, S_MIX_RD, S_MULTI_DW, S_PARTIAL_BE, S_AT_4KB,
     S_GAP_NONE, S_GAP_RANDOM, S_BURST, S_OUT_MAX, S_UR_NP, S_UR_P, S_VDM1, S_ERR_CLR, S_ECRC, S_POISON, S_TC_ATTR, S_NAK, S_ACK_HOLD, S_ACK_SLOW, S_BURST_WR, S_BURST_ROUND, S_BAD_LCRC, S_DUP, S_BAD_DLLP,
     S_DROP, S_NULLIFY, S_SEQ_SKIP, S_BAD_ECRC, S_ACK_UNSENT, S_NAK_ACKS, S_REPLAY_NUM, S_BAD_DISP, S_BAD_CODE, S_EP_REQ, S_FC_HOLD,
-    S_SPEED, S_RETRAIN, S_RETRAIN_SPEED,
+    S_SPEED, S_RETRAIN, S_RETRAIN_SPEED, S_ERR_EN, S_MALFORMED, S_OVERFLOW,
     S_NUM
 };
 
@@ -250,7 +250,8 @@ static const char *stim_name[S_NUM] =
     "nullified TLPs", "sequence numbers skipped", "TLPs with a bad ECRC", "Acks for a TLP never sent", "Naks that acknowledge", "Acks held through a REPLAY_NUM rollover", "TLPs with a disparity error (serial)", "TLPs whose END is a code error (serial)",
     "the endpoint's requests (DMA)",
     "UpdateFCs held (credit starvation)", "speed changes, reads outstanding",
-    "Recovery at a random point", "... with a speed change",
+    "Recovery at a random point", "... with a speed change", "error Messages enabled (Device Control)",
+    "writes over Max_Payload_Size (Malformed)", "posted writes lost to an overflow",
 };
 
 static unsigned stim[S_NUM];
@@ -300,6 +301,12 @@ static void VUserInput_2(pPkt_t pkt, int status, void* usrptr)
                                                          (cpl_data[2] << 8) | cpl_data[3]) : 0;
             cpl_tag_seen |= 1u << (cpl_tag & 0x1f);
             cpl_count++;
+        }
+        else if ((type & 0x38) == 0x30 &&
+                 (pkt->data[TLP_TYPE_BYTE_OFFSET + 7] == MSG_ERR_COR || pkt->data[TLP_TYPE_BYTE_OFFSET + 7] == MSG_ERR_NONFATAL ||
+                  pkt->data[TLP_TYPE_BYTE_OFFSET + 7] == MSG_ERR_FATAL))
+        {
+            // the endpoint's error Messages, which the checker judges (TL.ERR-MSG)
         }
         else
         {
@@ -793,12 +800,42 @@ static void DevStatusCheck(pcieModelClass *pcie, const int reg)
     }
 }
 
-static void Unsupported(pcieModelClass *pcie)
+// The PCIe Capability's Device Control/Status DW (Capability + 8), 0 if none
+static int DevCtlDw(pcieModelClass *pcie)
 {
-    PktData_t d4[4] = {0x12, 0x34, 0x56, 0x78};
-    int       tag;
+    for (uint32_t ptr = CfgSweepRd(pcie, 0x34) & 0xfc, n = 0; n < 48 && ptr >= 0x40; n++)
+    {
+        uint32_t cap = CfgSweepRd(pcie, ptr);
+        if ((cap & 0xff) == 0x10)
+        {
+            return ptr + 8;
+        }
+        ptr = (cap >> 8) & 0xfc;
+    }
+    return 0;
+}
 
-    // An address past every BAR placed, on a 1 MB boundary
+// Device Control: Correctable, Non-Fatal, Fatal and UR Reporting Enable on,
+// the rest kept; Device Status written 0 (RW1C: kept). The endpoint sends
+// its error Messages from now on (TL.ERR-MSG). Returns its Max_Payload_Size
+// (bytes), read here: a later read of the DW would judge Device Status
+static uint32_t ErrReporting(pcieModelClass *pcie)
+{
+    int      dc  = DevCtlDw(pcie);
+    uint32_t mps = 128;
+    if (dc)
+    {
+        uint32_t v = CfgSweepRd(pcie, dc);
+        mps        = 128u << ((v >> 5) & 7);
+        CfgSweepWr(pcie, dc, (v & 0x0000fff0) | 0x0000000f);
+        stim[S_ERR_EN]++;
+    }
+    return mps;
+}
+
+// An address past every BAR placed, on a 1 MB boundary: an Unsupported Request
+static uint32_t UrMemAddr(void)
+{
     uint32_t top = FW_WINDOW_BASE;
     for (int i = 0; i < FW_NUM_BARS; i++)
     {
@@ -807,7 +844,15 @@ static void Unsupported(pcieModelClass *pcie)
             top = bar_base[i] + bar_size[i];
         }
     }
-    const uint32_t ur_mem = (top + 0xfffff) & ~0xfffffu;
+    return (top + 0xfffff) & ~0xfffffu;
+}
+
+static void Unsupported(pcieModelClass *pcie)
+{
+    PktData_t d4[4] = {0x12, 0x34, 0x56, 0x78};
+    int       tag;
+
+    const uint32_t ur_mem = UrMemAddr();
 
     // Device Status: found, then cleared, so each group below is judged alone
     int ds = 0;
@@ -1158,6 +1203,22 @@ static void Burst(pcieModelClass *pcie)
 
 static void Faults(pcieModelClass *pcie)
 {
+    // Error Messages from here on: each fault's error has its own (TL.ERR-MSG);
+    // first a posted UR, its ERR_NONFATAL
+    const uint32_t mps = ErrReporting(pcie);
+    const int      dc  = DevCtlDw(pcie);
+    {
+        PktData_t d4[4] = {0x12, 0x34, 0x56, 0x78};
+        pcie->memWrite(UrMemAddr(), d4, 4, 0, FW_REQUESTER_ID, SEND);
+        ChkUrPosted();
+        stim[S_UR_P]++;
+        LinkIdle(200, rc_node);
+        if (dc)
+        {
+            DevStatusCheck(pcie, dc);           // judged and cleared, alone
+        }
+    }
+
     // Nak: the first of four Completions; the others follow it again
     FaultMark("the RC Naks the next Completion");
     InjectFault(FAULT_RX_NAK_NEXT, rc_node);
@@ -1291,18 +1352,86 @@ static void Faults(pcieModelClass *pcie)
     stim[S_BAD_CODE]++;
 #endif
 
-    // The endpoint's Correctable errors (Bad TLP, Bad DLLP, Replay Timer
-    // Timeout): Correctable Error Detected in Device Status (CFG.ERR-STATUS)
-    for (uint32_t ptr = CfgSweepRd(pcie, 0x34) & 0xfc, n = 0; n < 48 && ptr >= 0x40; n++)
+    // A write one DW over the endpoint's Max_Payload_Size (Device Control):
+    // a Malformed TLP, discarded, Fatal (2.2.2, 6.2.7), its credits returned.
+    // Only if the endpoint's posted data credits can take it at all
+    unsigned hdr, data;
+    if (dc && mps < 4096 && ChkEpPostCredits(&hdr, &data) && (data == 0 || data * 16 >= mps + 4))
     {
-        uint32_t cap = CfgSweepRd(pcie, ptr);
-        if ((cap & 0xff) == 0x10)
+        FaultMark("the RC sends a write over Max_Payload_Size (Malformed)");
+        PktData_t big[MAX_PAYLOAD_BYTES];
+        for (uint32_t i = 0; i < mps + 4; i++)
         {
-            DevStatusCheck(pcie, ptr + 8);
-            break;
+            big[i] = Rand(256);
         }
-        ptr = (cap >> 8) & 0xfc;
+        ChkFault(CHK_FAULT_MALFORMED);
+        pcie->memWrite(bar_base[0], big, mps + 4, 0, FW_REQUESTER_ID, SEND);
+        FaultReads(pcie, 1, "a read after a Malformed TLP");
+        stim[S_MALFORMED]++;
     }
+
+    // The endpoint's Correctable and Fatal errors: Device Status
+    // (CFG.ERR-STATUS)
+    if (dc)
+    {
+        DevStatusCheck(pcie, dc);
+    }
+}
+
+//-------------------------------------------------------------
+// Overflow()
+//
+// The tester's last stage (not A7RC=1): posted writes past the endpoint's
+// posted header credits, back to back, the RC's credit check off; then each
+// read back. One lost is a Receiver Overflow (2.6.1.2), Fatal: Device
+// Status and ERR_FATAL (CFG.ERR-STATUS, TL.ERR-MSG); the check is optional,
+// so A7RC_NO_OVERFLOW_CHECK for an endpoint without it. An endpoint that
+// drains fast enough loses none, and owes nothing. The credits are not
+// judged after it (FC.RETURN): the spec leaves them undefined past an
+// overflow. Not with infinite posted header credits
+//-------------------------------------------------------------
+
+static void Overflow(pcieModelClass *pcie)
+{
+    unsigned hdr, data;
+    if (!ChkEpPostCredits(&hdr, &data) || hdr == 0 || bar_size[0] < 4)
+    {
+        return;
+    }
+    const uint32_t span = (bar_size[0] < 4096) ? bar_size[0] : 4096;
+    const uint32_t n    = (2 * hdr + 16 < span / 4) ? 2 * hdr + 16 : span / 4;   // each DW written once
+    FaultMark("the RC sends posted writes past the endpoint's credits");
+    ChkFault(CHK_FAULT_OVERFLOW);
+    SetTxFcIgnore(true, rc_node);               // the RC's credit check off, its own flow control on
+    for (uint32_t i = 0; i < n; i++)
+    {
+        uint32_t  v      = 0x0f1f0000 | i;
+        PktData_t buf[4] = {(PktData_t)(v >> 24), (PktData_t)((v >> 16) & 0xff), (PktData_t)((v >> 8) & 0xff),
+                            (PktData_t)(v & 0xff)};
+        pcie->memWrite(bar_base[0] + 4 * i, buf, 4, 0, FW_REQUESTER_ID, SEND);
+    }
+    SetTxFcIgnore(false, rc_node);
+    LinkIdle(4 * REPLAY_TIMER_GEN2, rc_node);
+    unsigned lost = 0;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        int tag = tx_tag++ & 0x1f;
+        pcie->memRead(bar_base[0] + 4 * i, 4, tag, FW_REQUESTER_ID, SEND);
+        WaitForCpl(tag, 4, "a read after the overflow");
+        lost += cpl_tag_data[tag] != (0x0f1f0000 | i);
+    }
+    VPrint("===> RC model: %u of %u writes past the credits lost (Receiver Overflow)\n", lost, n);
+#ifndef A7RC_NO_OVERFLOW_CHECK                   // an endpoint without the optional check (2.6.1.2) owes nothing
+    ChkOverflow(lost);
+#else
+    ChkOverflow(0);
+#endif
+    int dc = DevCtlDw(pcie);
+    if (dc)
+    {
+        DevStatusCheck(pcie, dc);
+    }
+    stim[S_OVERFLOW] += lost;
 }
 
 //-------------------------------------------------------------
@@ -1815,6 +1944,7 @@ extern "C" void VUserMain2(int node)
 #endif
         Speed(pcie);
         Retrain(pcie);
+        Overflow(pcie);                  // last: the credits are not defined after it
 #endif
     }
 #endif
@@ -1828,6 +1958,11 @@ extern "C" void VUserMain2(int node)
     // Every credit back (FC.RETURN): an UpdateFC at least every 30 us, +50% (2.6.1.2)
     uint64_t end_ns = GetLinkTimeNs(node);
     while (!ChkCreditsReturned() && GetLinkTimeNs(node) < end_ns + 45000)
+    {
+        LinkIdle(1, node);
+    }
+
+    while (ChkErrMsgPending() && GetLinkTimeNs(node) < end_ns + 145000)   // the error Messages owed
     {
         LinkIdle(1, node);
     }

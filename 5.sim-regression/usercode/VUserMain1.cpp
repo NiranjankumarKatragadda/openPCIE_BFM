@@ -58,6 +58,7 @@
 extern "C" {
 #include "ltssm.h"
 #include "ep_dma.h"
+#include "ep_err_msg.h"                // the error Messages (TL.ERR-MSG)
 #ifdef HM_PROBE
 #include "hm_probe.h"
 #endif
@@ -511,6 +512,7 @@ extern "C" void VUserMain1(int node)
     {
         LinkIdle(100, node);
         UpdateLinkStatus(pcie, lanes, node);
+        EpErrMsg(pcie, node);
 #ifndef SIM_SWITCHED
         EpDma(pcie, node, LinkIdle);
 #endif
