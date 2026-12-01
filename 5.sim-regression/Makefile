@@ -33,6 +33,8 @@
 # MIX    the tester's random mix: N writes and reads (default 64), read at
 #        run time; sustained load, as on hardware. About 0.4 us a request:
 #        MIX=1000 ends at 890 us; above MIX=3000 raise RUN_US
+# SOAK   the tester's read soak: N 1-DW reads at the highest rate, all 32
+#        tags busy (default 0, off), read at run time; raise RUN_US to fit
 # BURST  the tester's posted burst: N 1-DW writes back to back (default 64;
 #        0 skips it), read at run time
 # BURST_ROUNDS  R rounds of the burst, each read back (default 1)
@@ -58,6 +60,7 @@ PHY    ?= none
 A7RC   ?= 0
 SEED   ?= 1
 MIX    ?= 64
+SOAK   ?= 0
 BURST  ?= 64
 export A7RC_BURST = $(BURST)
 BURST_ROUNDS ?= 1
@@ -289,7 +292,7 @@ all: $(SIMEXE)
 # exit code is 0 only on RC MODEL RESULT: PASS (xsim exits 0 after $fatal)
 run: all
 	@cp -f $(CURDIR)/hex/ContDisps.hex $(OBJDIR)/hex/
-	@cd $(OBJDIR) && rm -f tb.fst tb.vcd && A7RC_SEED=$(SEED) A7RC_MIX=$(MIX) $(SIM_CMD) 2>&1 | tee run.log; \
+	@cd $(OBJDIR) && rm -f tb.fst tb.vcd && A7RC_SEED=$(SEED) A7RC_MIX=$(MIX) A7RC_SOAK=$(SOAK) $(SIM_CMD) 2>&1 | tee run.log; \
 	r=0; grep -a -q 'RC MODEL RESULT: PASS' run.log || r=1; \
 	if [ -n "$(WAVES_ON)" ]; then \
 	  mkdir -p $(WORK)/waves; \

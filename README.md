@@ -67,7 +67,8 @@ What it adds to the upstream _pcieVHost_:
 |---|---|---|
 | Checker rules, each with its PCIe 2.1 section | 61 | [checkers](3.sw/a7rc/README.md#drive-and-check) |
 | Host faults: 12 Data Link (`Faults()`), 2 symbol errors on the serial line, a Malformed TLP, a Receiver Overflow | 16 | [stimulus](3.sw/a7rc/README.md#drive-and-check) |
-| Stress stages: slow Acks, posted bursts, UpdateFCs held during the EP's DMA, speed changes, Recovery at random points | 5 | [stimulus](3.sw/a7rc/README.md#drive-and-check) |
+| Stress stages: slow Acks, posted bursts, UpdateFCs held during the EP's DMA, speed changes, Recovery at random points | 5 |
+| Soak, on request: N reads at the highest rate, all 32 tags busy (`make SOAK=N`; 20000 reads, 16 a microsecond, about 10 min) | 1 | [stimulus](3.sw/a7rc/README.md#drive-and-check) |
 | Mutants: broken EP models, each must fail its rule (`make mutants`) | 13 | [the checker against broken endpoints](3.sw/a7rc/README.md#drive-and-check) |
 
 #### Fixes and new features

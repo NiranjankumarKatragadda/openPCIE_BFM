@@ -234,7 +234,7 @@ enum
     S_FW, S_CFG_RD, S_CFG_WR, S_B2B_WR, S_B2B_RD, S_FILL, S_MIX_WR, S_MIX_RD, S_MULTI_DW, S_PARTIAL_BE, S_AT_4KB,
     S_GAP_NONE, S_GAP_RANDOM, S_BURST, S_OUT_MAX, S_UR_NP, S_UR_P, S_VDM1, S_ERR_CLR, S_ECRC, S_POISON, S_TC_ATTR, S_NAK, S_ACK_HOLD, S_ACK_SLOW, S_BURST_WR, S_BURST_ROUND, S_BAD_LCRC, S_DUP, S_BAD_DLLP,
     S_DROP, S_NULLIFY, S_SEQ_SKIP, S_BAD_ECRC, S_ACK_UNSENT, S_NAK_ACKS, S_REPLAY_NUM, S_BAD_DISP, S_BAD_CODE, S_EP_REQ, S_FC_HOLD,
-    S_SPEED, S_RETRAIN, S_RETRAIN_SPEED, S_ERR_EN, S_MALFORMED, S_OVERFLOW,
+    S_SPEED, S_RETRAIN, S_RETRAIN_SPEED, S_ERR_EN, S_MALFORMED, S_OVERFLOW, S_SOAK_RD, S_SOAK_WR,
     S_NUM
 };
 
@@ -252,6 +252,7 @@ static const char *stim_name[S_NUM] =
     "UpdateFCs held (credit starvation)", "speed changes, reads outstanding",
     "Recovery at a random point", "... with a speed change", "error Messages enabled (Device Control)",
     "writes over Max_Payload_Size (Malformed)", "posted writes lost to an overflow",
+    "soak: reads", "soak: writes",
 };
 
 static unsigned stim[S_NUM];
@@ -1760,6 +1761,99 @@ static void Mix(pcieModelClass *pcie)
         errors++;
     }
 }
+
+//-------------------------------------------------------------
+// Soak()
+//
+// The tester, make SOAK=N (A7RC_SOAK, read at run time; default 0, off):
+// N 1-DW reads of BAR0's scratch span (Mix() filled it) at the highest rate,
+// as a hardware read stress: back to back, all MIX_MAX_OUT tags busy, and a
+// 1-DW posted write after every SOAK_WR_EVERY reads, so the data changes
+// (TL.ORDER checks every read). A read not completed within
+// FW_CPL_TIMEOUT_NS stops it: the endpoint went silent. Prints its progress
+// and the rate it reached.
+//-------------------------------------------------------------
+
+#define SOAK_WR_EVERY 16
+#define SOAK_REPORT   10000                   // a progress line every SOAK_REPORT reads
+
+static int soak_count = 0;
+
+static void Soak(pcieModelClass *pcie)
+{
+    uint32_t span = (bar_size[0] < EP_SCRATCH_BYTES) ? bar_size[0] : EP_SCRATCH_BYTES;
+    if (!soak_count || span < 4)
+    {
+        return;
+    }
+
+    unsigned issued[MIX_MAX_OUT];
+    for (int t = 0; t < MIX_MAX_OUT; t++)
+    {
+        issued[t] = ChkTagGen(t);
+    }
+    auto busy  = [&](const int t) { return ChkTagLive(t) || ChkTagGen(t) != issued[t]; };
+    auto nbusy = [&]() { int n = 0; for (int t = 0; t < MIX_MAX_OUT; t++) { n += busy(t); } return n; };
+
+    uint64_t t0_ns = GetLinkTimeNs(rc_node);
+    int      tag   = 0;
+    for (int n = 0; n < soak_count; n++)
+    {
+        uint32_t addr = bar_base[0] + 4 * Rand(span / 4);
+        if (n && !(n % SOAK_WR_EVERY))
+        {
+            PktData_t buf[4];
+            for (int i = 0; i < 4; i++)
+            {
+                buf[i] = Rand(256);
+            }
+            pcie->memWrite(addr, buf, 4, 0, FW_REQUESTER_ID, SEND);
+            stim[S_SOAK_WR]++;
+        }
+
+        // the next free tag; wait for one while all are outstanding
+        uint64_t wait_ns = GetLinkTimeNs(rc_node);
+        while (nbusy() >= MIX_MAX_OUT && GetLinkTimeNs(rc_node) < wait_ns + FW_CPL_TIMEOUT_NS)
+        {
+            LinkIdle(1, rc_node);
+        }
+        if (nbusy() >= MIX_MAX_OUT)
+        {
+            VPrint("**** ERROR: RC model: soak: the endpoint went silent after %d reads, %d outstanding\n", n, nbusy());
+            errors++;
+            return;
+        }
+        for (int k = 0; k < MIX_MAX_OUT && busy(tag); k++)
+        {
+            tag = (tag + 1) % MIX_MAX_OUT;
+        }
+        issued[tag]++;
+        pcie->memRead(addr, 4, tag, FW_REQUESTER_ID, SEND);
+        stim[S_SOAK_RD]++;
+        tag = (tag + 1) % MIX_MAX_OUT;
+
+        if (!((n + 1) % SOAK_REPORT))
+        {
+            double us = (GetLinkTimeNs(rc_node) - t0_ns) / 1000.0;
+            VPrint("---> RC model: soak: %d of %d reads, %.3f reads/us\n", n + 1, soak_count, (n + 1) / us);
+        }
+    }
+
+    uint64_t sent_ns = GetLinkTimeNs(rc_node);
+    while (nbusy() && GetLinkTimeNs(rc_node) < sent_ns + FW_CPL_TIMEOUT_NS)
+    {
+        LinkIdle(1, rc_node);
+    }
+    if (nbusy())
+    {
+        VPrint("**** ERROR: RC model: soak: %d read(s) never completed\n", nbusy());
+        errors++;
+        return;
+    }
+    double us = (GetLinkTimeNs(rc_node) - t0_ns) / 1000.0;
+    VPrint("===> RC model: soak: %d reads in %.1f us, %.3f reads/us (%.0f MRd/ms)\n",
+           soak_count, us, soak_count / us, 1000.0 * soak_count / us);
+}
 #endif
 
 //-------------------------------------------------------------
@@ -1795,6 +1889,16 @@ extern "C" void VUserMain2(int node)
     if (mix_count != MIX_COUNT)
     {
         VPrint("===> RC model: %d mix requests (make MIX=N)\n", mix_count);
+    }
+    const char *soak_env = getenv("A7RC_SOAK");
+    soak_count           = soak_env ? (int)strtol(soak_env, NULL, 10) : 0;
+    if (soak_count < 0)
+    {
+        soak_count = 0;
+    }
+    if (soak_count)
+    {
+        VPrint("===> RC model: soak of %d reads (make SOAK=N)\n", soak_count);
     }
 
     // Burst()'s length (make BURST=N; 0 skips it)
@@ -1933,6 +2037,7 @@ extern "C" void VUserMain2(int node)
         CfgSweep(pcie);
         Stress(pcie, FW_WINDOW_BASE);    // BAR0, as Firmware() checked
         Mix(pcie);
+        Soak(pcie);                      // make SOAK=N; off by default
         SlowAcks(pcie);
         Burst(pcie);
 #ifndef HM_PROBE                         // make HM_PROBE=1 RC=model: the endpoint puts the faults

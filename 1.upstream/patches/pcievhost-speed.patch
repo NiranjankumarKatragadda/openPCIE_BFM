@@ -439,7 +439,7 @@
  
      // Ordered set and Training sequence reception state
      LinkEventCount_t linkevent;
-@@ -261,6 +286,35 @@
+@@ -261,6 +286,36 @@
      bool             draining_queue;
      bool             tx_disabled;
  
@@ -464,6 +464,7 @@
 +    pPkt_t           bad_code_p;       // FAULT_TX_BAD_CODE: the TLP whose END it is
 +    bool             rx_sym_err;       // openPCIE: a Receiver Error in the packet being received
 +    pPkt_t           dup_copy;         // FAULT_TX_DUP: a copy of a TLP sent, for SendDuplicate()
++    pPkt_t           dup_pending;      // ... queued by SendDuplicate(), not sent yet: no purge passes it
 +    PktData_t       *alt_data;         // FAULT_TX_NULLIFY, FAULT_TX_SEQ_SKIP: corrupt_p as it goes on the wire
 +    bool             alt_again;        // ... FAULT_TX_NULLIFY: then sent again as it is
 +    int              last_tx_seq;      // the newest TLP sent: an Ack or Nak after it is a Data Link Protocol Error
@@ -475,7 +476,7 @@
  } PcieModelState_t, *pPcieModelState_t;
  
  // -------------------------------------------------------------------------
-@@ -287,6 +341,7 @@
+@@ -287,6 +342,7 @@
  void        AddPktToQueue        (const pPcieModelState_t const state, const pPkt_t const packet);
  void        AddPktToQueueDelay   (const pPcieModelState_t const state, const pPkt_t const packet);
  void        ExtractPhyInput      (const pPcieModelState_t const state, const uint32_t* const rawlinkin);
@@ -540,187 +541,278 @@
  // -------------------------------------------------------------------------
  // SendPacket()
  //
-@@ -59,6 +70,9 @@
+@@ -59,6 +70,184 @@
  //
  // -------------------------------------------------------------------------
  
 +static void Replay (const int node);
 +static bool ReplayRollover (const int node);
++static void ServiceAckNak (const int node);
++
++// -------------------------------------------------------------------------
++// ServiceAckNak()
++//
++// openPCIE: the Acks and Naks received, and the replay timer (3.5.2.1).
++// SendPacket() runs it on entry and at every packet boundary: upstream ran it
++// on entry only, and SendPacket() returns only once its queue is empty, so
++// under a steady load (Completions to a stream of reads) no Ack freed a TLP
++// and the replay timer never ran; past 2048 unAcked TLPs the sequence numbers
++// aliased, and a late replay sent long-Acked TLPs again (make SOAK=5000)
++// -------------------------------------------------------------------------
++
++static void ServiceAckNak (const int node)
++{
++    pPkt_t tmp_p;
++
++    // openPCIE: the replay timer holds in Recovery (3.5.2.1): catch it up
++    // on the Recovery since the last look first, before an Ack, a Nak or
++    // the replay after a retraining restarts it (later, it would count
++    // that Recovery twice)
++    {
++        uint32_t rec = GetLinkRecoveryTicks(node);
++        if (this->replay_running)
++        {
++            this->replay_start += rec - this->replay_rec_ticks;
++        }
++        this->replay_rec_ticks = rec;
++    }
++
++    // Service received  acknowledges
++
++    if (this->curr_ack != NULLACK)
++    {
++        // openPCIE: during a replay (send_p sent before) the purge goes past
++        // send_p, and the replay moves on to the oldest unAcked TLP (3.5.2.1);
++        // a packet never sent stops it
++        while ((this->head_p != NULL && (this->head_p != this->send_p || (this->send_p->Retry > 0 && this->send_p != this->dup_pending))) &&
++               ((this->head_p->seq != DLLP_SEQ_ID && ((this->curr_ack - this->head_p->seq) & 0xfff) < 2048) ||
++                (this->head_p->seq == DLLP_SEQ_ID)))
++        {
++            if (this->head_p->seq != DLLP_SEQ_ID)
++            {
++                this->replay_start = GetCycleCount(node);   // openPCIE: an Ack that purges restarts the timer
++                this->replay_num   = 0;
++            }
++            tmp_p = this->head_p;
++            this->head_p = this->head_p->NextPkt;
++            if (tmp_p == this->send_p)
++            {
++                this->send_p = this->head_p;
++            }
++            CheckFree(tmp_p->data);
++            CheckFree(tmp_p);
++        }
++        if (this->head_p == NULL)
++        {
++            this->head_p = this->end_p = this->send_p;
++        }
++        this->curr_ack = NULLACK;
++    }
++
++    // openPCIE: both purges compare sequence numbers modulo 4096 (12 bits);
++    // upstream compared the unwrapped count, wrong after 4096 TLPs
++
++    // If we have received a NAK, reset the send pointer to the NAK'ed packet.
++    // openPCIE: the Nak acknowledges the TLPs up to its sequence number, so
++    // free those, then send again from the first one after it (upstream
++    // skipped while seq > Nak, and ran off the end of the queue)
++    // openPCIE: the Artix-7 RC profile at Gen2 x1 replays like the hard
++    // macro (make HM_PROBE=1): A7RC_NAK_REPLAY_TICKS after the Nak; TLPs
++    // already queued go out meanwhile, and again in the replay
++    if (this->curr_nak != NULLACK && TS_SKP_A7RC(node) && this->LinkWidth == 1 && GetLinkSpeed(node) == 2 &&
++        !this->nak_wait)
++    {
++        this->nak_wait = true;
++        this->nak_seen = GetCycleCount(node);
++    }
++    if (this->curr_nak != NULLACK &&
++        !(this->nak_wait && (int32_t)(GetCycleCount(node) - this->nak_seen) < A7RC_NAK_REPLAY_TICKS))
++    {
++        this->nak_wait = false;
++        // openPCIE: during a replay (send_p sent before) the purge goes past
++        // send_p, and the replay moves on to the oldest unAcked TLP (3.5.2.1);
++        // a packet never sent stops it
++        while ((this->head_p != NULL && (this->head_p != this->send_p || (this->send_p->Retry > 0 && this->send_p != this->dup_pending))) &&
++               ((this->head_p->seq != DLLP_SEQ_ID && ((this->curr_nak - this->head_p->seq) & 0xfff) < 2048) ||
++                (this->head_p->seq == DLLP_SEQ_ID)))
++        {
++            if (this->head_p->seq != DLLP_SEQ_ID)
++            {
++                this->replay_num = 0;           // openPCIE: forward progress
++            }
++            tmp_p = this->head_p;
++            this->head_p = this->head_p->NextPkt;
++            if (tmp_p == this->send_p)
++            {
++                this->send_p = this->head_p;
++            }
++            CheckFree(tmp_p->data);
++            CheckFree(tmp_p);
++        }
++        if (this->head_p == NULL)
++        {
++            this->head_p = this->end_p = this->send_p;
++        }
++        this->curr_nak = NULLACK;
++        // openPCIE: a replay counts (3.5.2.1), if there is one: on the
++        // rollover it waits for the retraining (below), as one already waiting
++        // openPCIE: a replay counts whenever a TLP sent is unAcked, also when a
++        // Nak comes during a replay (head_p == send_p then)
++        if (!this->retrain_wait && this->head_p != NULL &&
++            (this->head_p != this->send_p || this->head_p->Retry > 0) && ReplayRollover(node))
++        {
++            CorrectableDetected(this);          // REPLAY_NUM Rollover
++        }
++        else if (!this->retrain_wait)
++        {
++            Replay(node);
++            if (this->send_p != NULL)
++            {
++                this->replay_start = GetCycleCount(node);
++            }
++        }
++    }
++
++    // openPCIE: REPLAY_NUM rolled over: the replay once the link retrained
++    // (3.5.2.1). Recovery ran when its ticks moved; this runs only with
++    // the transmitter on, so in L0 again
++    if (this->retrain_wait && GetLinkRecoveryTicks(node) != this->retrain_rec)
++    {
++        this->retrain_wait = false;
++        Replay(node);
++        this->replay_start = GetCycleCount(node);
++    }
++
++    // openPCIE: the replay timer (3.5.2.1) runs while a TLP sent is not
++    // Acked, from its start or the last Ack that purged; on expiry the
++    // unAcked TLPs go again, and REPLAY_NUM counts up; its rollover
++    // retrains the link first (ReplayRollover()). Upstream had none: it
++    // replayed on a Nak only
++    {
++        bool unacked = false;
++        for (tmp_p = this->head_p; tmp_p != NULL && tmp_p != this->send_p; tmp_p = tmp_p->NextPkt)
++        {
++            unacked |= tmp_p->seq != DLLP_SEQ_ID;
++        }
++        // the Artix-7 RC profile at x1: the hard macro's timer, measured
++        // at Gen2 (make HM_PROBE=1): about 2.84 us, close to the Gen1
++        // value (legal at Gen2 x1: +100%; not at x4, whose table is lower)
++        bool     a7x1  = TS_SKP_A7RC(node) && this->LinkWidth == 1;
++        bool     x4    = this->LinkWidth == 4;   // the wrapper's width: the link's, here
++        uint32_t timer = (GetLinkSpeed(node) == 2) ? (a7x1 ? 2 * REPLAY_TIMER_GEN1 : x4 ? REPLAY_TIMER_GEN2_X4 : REPLAY_TIMER_GEN2)
++                                                   : (x4 ? REPLAY_TIMER_GEN1_X4 : REPLAY_TIMER_GEN1);
++        if (!unacked)
++        {
++            this->replay_running = false;
++        }
++        else if (!this->replay_running)
++        {
++            this->replay_running = true;
++            this->replay_start   = GetCycleCount(node);
++        }
++        else if ((int32_t)(GetCycleCount(node) - this->replay_start) >= (int32_t)timer && !this->nak_wait &&
++                 !this->retrain_wait)
++        {
++            CorrectableDetected(this);          // Replay Timer Timeout (and Rollover)
++            if (!ReplayRollover(node))
++            {
++                Replay(node);
++            }
++            this->replay_start = GetCycleCount(node);
++        }
++    }
++}
 +
  void SendPacket(const int node)
  {
      int lanes = 0, idx = 0;
-@@ -84,18 +98,52 @@
+@@ -84,40 +273,27 @@
  
      this->draining_queue = true;
  
+-    // If we have outstanding Acks, clear the head of the queue for the
+-    // acknowledged packets
+-    if (!usrconf->DisableAck)
 +    // openPCIE: while the transmitter is disabled (SetTxDisabled), send one
 +    // stripe of logical idle and keep the queue, Acks and Naks for later
 +    if (this->tx_disabled)
-+    {
+     {
+-        // Service received  acknowledges
+-
+-        if (this->curr_ack != NULLACK)
 +        for (lanes = 0; lanes < this->LinkWidth; lanes++)
-+        {
+         {
+-            while ((this->head_p != NULL && this->head_p != this->send_p) &&
+-                   ((this->head_p->seq != DLLP_SEQ_ID && this->head_p->seq <= this->curr_ack) ||
+-                    (this->head_p->seq == DLLP_SEQ_ID)))
+-            {
+-                tmp_p = this->head_p;
+-                this->head_p = this->head_p->NextPkt;
+-                CheckFree(tmp_p->data);
+-                CheckFree(tmp_p);
+-            }
+-            if (this->head_p == NULL)
+-            {
+-                this->head_p = this->end_p = this->send_p;
+-            }
+-            this->curr_ack = NULLACK;
 +            LinkOut[lanes] = 0;
 +            code           = Encode(LinkOut[lanes], usrconf->DisableScrambling, usrconf->Disable8b10b, lanes, this->LinkWidth, node);
 +            LinkIn[lanes]  = (uint32_t)VWrite(LINKADDR0+PHYS_LANE(this, lanes), code, lanes != this->LinkWidth-1, node);
-+        }
+         }
 +        DispRaw(this, LinkOut, false);
 +        ExtractPhyInput(this, LinkIn);
 +        this->draining_queue = false;
 +        return;
 +    }
-+
-     // If we have outstanding Acks, clear the head of the queue for the
-     // acknowledged packets
-     if (!usrconf->DisableAck)
-     {
-+        // openPCIE: the replay timer holds in Recovery (3.5.2.1): catch it up
-+        // on the Recovery since the last look first, before an Ack, a Nak or
-+        // the replay after a retraining restarts it (later, it would count
-+        // that Recovery twice)
-+        {
-+            uint32_t rec = GetLinkRecoveryTicks(node);
-+            if (this->replay_running)
-+            {
-+                this->replay_start += rec - this->replay_rec_ticks;
-+            }
-+            this->replay_rec_ticks = rec;
-+        }
-+
-         // Service received  acknowledges
- 
-         if (this->curr_ack != NULLACK)
-         {
-             while ((this->head_p != NULL && this->head_p != this->send_p) &&
--                   ((this->head_p->seq != DLLP_SEQ_ID && this->head_p->seq <= this->curr_ack) ||
-+                   ((this->head_p->seq != DLLP_SEQ_ID && ((this->curr_ack - this->head_p->seq) & 0xfff) < 2048) ||
-                     (this->head_p->seq == DLLP_SEQ_ID)))
-             {
-+                if (this->head_p->seq != DLLP_SEQ_ID)
-+                {
-+                    this->replay_start = GetCycleCount(node);   // openPCIE: an Ack that purges restarts the timer
-+                    this->replay_num   = 0;
-+                }
-                 tmp_p = this->head_p;
-                 this->head_p = this->head_p->NextPkt;
-                 CheckFree(tmp_p->data);
-@@ -108,15 +156,107 @@
-             this->curr_ack = NULLACK;
-         }
  
 -        // If we have received a NAK, reset the send pointer to the NAK'ed packet
 -        if (this->curr_nak != NULLACK)
-+        // openPCIE: both purges compare sequence numbers modulo 4096 (12 bits);
-+        // upstream compared the unwrapped count, wrong after 4096 TLPs
-+
-+        // If we have received a NAK, reset the send pointer to the NAK'ed packet.
-+        // openPCIE: the Nak acknowledges the TLPs up to its sequence number, so
-+        // free those, then send again from the first one after it (upstream
-+        // skipped while seq > Nak, and ran off the end of the queue)
-+        // openPCIE: the Artix-7 RC profile at Gen2 x1 replays like the hard
-+        // macro (make HM_PROBE=1): A7RC_NAK_REPLAY_TICKS after the Nak; TLPs
-+        // already queued go out meanwhile, and again in the replay
-+        if (this->curr_nak != NULLACK && TS_SKP_A7RC(node) && this->LinkWidth == 1 && GetLinkSpeed(node) == 2 &&
-+            !this->nak_wait)
-         {
+-        {
 -            this->send_p = this->head_p;
 -            while (this->send_p->seq > this->curr_nak)
-+            this->nak_wait = true;
-+            this->nak_seen = GetCycleCount(node);
-+        }
-+        if (this->curr_nak != NULLACK &&
-+            !(this->nak_wait && (int32_t)(GetCycleCount(node) - this->nak_seen) < A7RC_NAK_REPLAY_TICKS))
-+        {
-+            this->nak_wait = false;
-+            while ((this->head_p != NULL && this->head_p != this->send_p) &&
-+                   ((this->head_p->seq != DLLP_SEQ_ID && ((this->curr_nak - this->head_p->seq) & 0xfff) < 2048) ||
-+                    (this->head_p->seq == DLLP_SEQ_ID)))
-             {
+-            {
 -                this->send_p = this->send_p->NextPkt;
-+                if (this->head_p->seq != DLLP_SEQ_ID)
-+                {
-+                    this->replay_num = 0;           // openPCIE: forward progress
-+                }
-+                tmp_p = this->head_p;
-+                this->head_p = this->head_p->NextPkt;
-+                CheckFree(tmp_p->data);
-+                CheckFree(tmp_p);
-+            }
-+            if (this->head_p == NULL)
-+            {
-+                this->head_p = this->end_p = this->send_p;
-             }
-             this->curr_nak = NULLACK;
-+            // openPCIE: a replay counts (3.5.2.1), if there is one: on the
-+            // rollover it waits for the retraining (below), as one already waiting
-+            if (!this->retrain_wait && this->head_p != this->send_p && ReplayRollover(node))
-+            {
-+                CorrectableDetected(this);          // REPLAY_NUM Rollover
-+            }
-+            else if (!this->retrain_wait)
-+            {
-+                Replay(node);
-+                if (this->send_p != NULL)
-+                {
-+                    this->replay_start = GetCycleCount(node);
-+                }
-+            }
-+        }
-+
-+        // openPCIE: REPLAY_NUM rolled over: the replay once the link retrained
-+        // (3.5.2.1). Recovery ran when its ticks moved; this runs only with
-+        // the transmitter on, so in L0 again
-+        if (this->retrain_wait && GetLinkRecoveryTicks(node) != this->retrain_rec)
-+        {
-+            this->retrain_wait = false;
-+            Replay(node);
-+            this->replay_start = GetCycleCount(node);
-+        }
-+
-+        // openPCIE: the replay timer (3.5.2.1) runs while a TLP sent is not
-+        // Acked, from its start or the last Ack that purged; on expiry the
-+        // unAcked TLPs go again, and REPLAY_NUM counts up; its rollover
-+        // retrains the link first (ReplayRollover()). Upstream had none: it
-+        // replayed on a Nak only
-+        {
-+            bool unacked = false;
-+            for (tmp_p = this->head_p; tmp_p != NULL && tmp_p != this->send_p; tmp_p = tmp_p->NextPkt)
-+            {
-+                unacked |= tmp_p->seq != DLLP_SEQ_ID;
-+            }
-+            // the Artix-7 RC profile at x1: the hard macro's timer, measured
-+            // at Gen2 (make HM_PROBE=1): about 2.84 us, close to the Gen1
-+            // value (legal at Gen2 x1: +100%; not at x4, whose table is lower)
-+            bool     a7x1  = TS_SKP_A7RC(node) && this->LinkWidth == 1;
-+            bool     x4    = this->LinkWidth == 4;   // the wrapper's width: the link's, here
-+            uint32_t timer = (GetLinkSpeed(node) == 2) ? (a7x1 ? 2 * REPLAY_TIMER_GEN1 : x4 ? REPLAY_TIMER_GEN2_X4 : REPLAY_TIMER_GEN2)
-+                                                       : (x4 ? REPLAY_TIMER_GEN1_X4 : REPLAY_TIMER_GEN1);
-+            if (!unacked)
-+            {
-+                this->replay_running = false;
-+            }
-+            else if (!this->replay_running)
-+            {
-+                this->replay_running = true;
-+                this->replay_start   = GetCycleCount(node);
-+            }
-+            else if ((int32_t)(GetCycleCount(node) - this->replay_start) >= (int32_t)timer && !this->nak_wait &&
-+                     !this->retrain_wait)
-+            {
-+                CorrectableDetected(this);          // Replay Timer Timeout (and Rollover)
-+                if (!ReplayRollover(node))
-+                {
-+                    Replay(node);
-+                }
-+                this->replay_start = GetCycleCount(node);
-+            }
-         }
+-            }
+-            this->curr_nak = NULLACK;
+-        }
++    // If we have outstanding Acks, clear the head of the queue for the
++    // acknowledged packets
++    if (!usrconf->DisableAck)
++    {
++        ServiceAckNak(node);
  
          // If we've ACk/NAKs to send, insert to front of send list
-@@ -165,6 +305,18 @@
+         if (this->nak_to_send_p != NULL && ((GetCycleCount(node) - this->nak_to_send_p->TimeStamp) > usrconf->AckRate))
+@@ -163,13 +339,48 @@
+     }
+ 
      // Main output packet loop
++    bool hold = false;
      do
      {
++        // openPCIE: at a packet boundary, the Acks, Naks and replay timer
++        // (ServiceAckNak()); a new TLP waits while 2048 are unAcked, half
++        // the sequence space (3.5.2.1): the link idles until Acks come
++        hold = false;
++        if (idx == 0 && this->send_p != NULL && this->send_p != &(this->AckHolder) &&
++            this->send_p != &(this->NakHolder))
++        {
++            if (!usrconf->DisableAck)
++            {
++                ServiceAckNak(node);
++            }
++            if (this->send_p != NULL && this->send_p->data[0] == STP && this->send_p->Retry == 0)
++            {
++                int unacked = 0;
++                for (tmp_p = this->head_p; tmp_p != NULL && tmp_p != this->send_p; tmp_p = tmp_p->NextPkt)
++                {
++                    unacked += tmp_p->seq != DLLP_SEQ_ID;
++                }
++                hold = unacked >= 2048;
++            }
++        }
++
 +        // openPCIE: a SKP Ordered Set scheduled meanwhile goes at the next packet
 +        // boundary (4.2.7.1; a packet starts on lane 0 up to x4, 4.2.2). Upstream sent
 +        // them only once the queue had drained: traffic that kept it full
@@ -736,7 +828,21 @@
          // Loop through lanes
          for (lanes = 0; lanes < this->LinkWidth; lanes++)
          {
-@@ -186,14 +338,104 @@
+             // Flag when an SDP is output for this cycle (sticky)
+-            if (!sdp_output && !padding && this->send_p)
++            if (!sdp_output && !padding && this->send_p && !hold)
+             {
+                 sdp_output = (this->send_p->data[idx] == SDP);
+             }
+@@ -180,20 +391,111 @@
+                 LinkOut[lanes] = PAD;
+             }
+             // If nothing to send (and not padding), output IDLE
+-            else if (!this->send_p)
++            // openPCIE: also while a new TLP is held (2048 unAcked)
++            else if (!this->send_p || hold)
+             {
+                 LinkOut[lanes] = 0;
              }
              else
              {
@@ -843,7 +949,7 @@
  
              // Last lane
              if (lanes == (this->LinkWidth-1))
-@@ -222,7 +464,22 @@
+@@ -222,7 +524,22 @@
              // At end of packet move to next unless padding
              if (this->send_p)
              {
@@ -867,7 +973,7 @@
                  {
                      // At the end of the packet output DLLP/TLP to display
                      if (this->send_p->data[0] == SDP)
-@@ -233,10 +490,98 @@
+@@ -233,16 +550,110 @@
                      {
                          DispTl(this, this->send_p, false);
                      }
@@ -877,6 +983,10 @@
 +                    }
  
                      this->send_p->Retry += 1;
++                    if (this->send_p == this->dup_pending)
++                    {
++                        this->dup_pending = NULL;           // on the wire now: a purge may free it
++                    }
 +                    // openPCIE: the replay timer starts at the end of a TLP sent
 +                    // while it is stopped, and restarts at the end of the
 +                    // first TLP of a replay (3.5.2.1)
@@ -966,7 +1076,16 @@
                      padding = (this->send_p == NULL);
                  }
              }
-@@ -360,7 +705,7 @@
+         }
+     }
+-    while (this->send_p != NULL);
++    // openPCIE: a held TLP (2048 unAcked) returns after one idle stripe: the
++    // next call inserts the Acks and Naks due, and sees tx_disabled
++    while (this->send_p != NULL && !hold);
+ 
+     // If acknowledges disabled, then delete all the packets
+     // on the queue---the user code is responsible for retries
+@@ -360,7 +771,7 @@
      // any packets on queue (that do have space), or idle if queue empty
      if (!this->usrconf.DisableFc)
      {
@@ -975,7 +1094,7 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_POST],
                               this->flwcntl.FlowCntlDataCredits[0][FC_POST],
-@@ -482,7 +827,7 @@
+@@ -482,7 +893,7 @@
  
      if (!this->usrconf.DisableFc)
      {
@@ -984,7 +1103,7 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_NONPOST],
                               this->flwcntl.FlowCntlDataCredits[0][FC_NONPOST],
-@@ -628,6 +973,8 @@
+@@ -628,6 +1039,8 @@
      SET_CPL_CID(cid, pkt_p);
      SET_CPL_RID(rid, pkt_p);
      SET_CPL_STATUS(status, pkt_p);
@@ -993,7 +1112,7 @@
      SET_CPL_BYTE_COUNT(status ? 4 : CalcByteCount(rlength, fbe, lbe), pkt_p);
      SET_CPL_LOW_ADDR(status ? 0 : (addr | CalcLoAddr(fbe)) & 0x7f, pkt_p);
      SET_DLLP_SEQ(this->seq, pkt_p);
-@@ -658,7 +1005,7 @@
+@@ -658,7 +1071,7 @@
  
      if (!this->usrconf.DisableFc)
      {
@@ -1002,7 +1121,7 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_CMPL],
                               this->flwcntl.FlowCntlDataCredits[0][FC_CMPL],
-@@ -787,7 +1134,7 @@
+@@ -787,7 +1200,7 @@
  
      if (!this->usrconf.DisableFc)
      {
@@ -1011,7 +1130,7 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_NONPOST],
                               this->flwcntl.FlowCntlDataCredits[0][FC_NONPOST],
-@@ -895,7 +1242,7 @@
+@@ -895,7 +1308,7 @@
  
      if (!this->usrconf.DisableFc)
      {
@@ -1020,7 +1139,7 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_NONPOST],
                               this->flwcntl.FlowCntlDataCredits[0][FC_NONPOST],
-@@ -1012,7 +1359,7 @@
+@@ -1012,7 +1425,7 @@
  
      if (!this->usrconf.DisableFc)
      {
@@ -1029,7 +1148,7 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_NONPOST],
                               this->flwcntl.FlowCntlDataCredits[0][FC_NONPOST],
-@@ -1123,7 +1470,7 @@
+@@ -1123,7 +1536,7 @@
  
      if (!this->usrconf.DisableFc)
      {
@@ -1038,7 +1157,7 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_NONPOST],
                               this->flwcntl.FlowCntlDataCredits[0][FC_NONPOST],
-@@ -1301,7 +1648,7 @@
+@@ -1301,7 +1714,7 @@
  
      if (!this->usrconf.DisableFc)
      {
@@ -1047,7 +1166,7 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_POST],
                               this->flwcntl.FlowCntlDataCredits[0][FC_POST],
-@@ -1374,7 +1721,7 @@
+@@ -1374,7 +1787,7 @@
  
      // If no Ack pending, or requested Ack is higher than current sequence, generate
      // a new packet and set Ack pointer to it
@@ -1056,7 +1175,7 @@
      {
  
          // Free up space for superseded Ack
-@@ -1458,12 +1805,14 @@
+@@ -1458,12 +1871,14 @@
  
      // If no Nak pending, or requested Nak is lowest sequence, generate
      // a new packet and set NAK pointer to it
@@ -1073,7 +1192,7 @@
              CheckFree(this->nak_to_send_p->data);
              CheckFree(this->nak_to_send_p);
          }
-@@ -1571,7 +1920,53 @@
+@@ -1571,7 +1986,53 @@
      packet->Retry = 0;
      packet->ByteCount = 8;
  
@@ -1128,7 +1247,7 @@
  
      if (!queue)
      {
-@@ -1734,7 +2129,7 @@
+@@ -1734,7 +2195,7 @@
          for (lanes = 0; lanes < this->LinkWidth; lanes++)
          {
              LinkOut[sequence][lanes] = (sequence == 0) ? COM : Type;
@@ -1137,7 +1256,7 @@
                                      lanes, this->LinkWidth, node), lanes != this->LinkWidth-1, node);
  
              // When the last OS symbol is being output, display the OS
-@@ -1836,7 +2231,9 @@
+@@ -1836,7 +2297,9 @@
              }
              else if (sequence == TS_DATA_RATE_SEQ)
              {
@@ -1148,7 +1267,7 @@
              }
              else if (sequence == TS_CONTROL_SEQ)
              {
-@@ -1847,7 +2244,7 @@
+@@ -1847,7 +2310,7 @@
                  LinkOut[sequence][lanes] = identifier;
              }
  
@@ -1157,7 +1276,7 @@
                                                             lanes, this->LinkWidth, node), lanes != this->LinkWidth-1, node);
  
              // When the last TS symbol is being output, display the TS
-@@ -1869,6 +2266,14 @@
+@@ -1869,6 +2332,14 @@
      }
  
      this->draining_queue = old_draining_state;
@@ -1172,7 +1291,7 @@
  }
  
  void SendTs (const int identifier, const int lane_num, const int link_num, const int n_fts, const int control, const bool is_gen2, const int node)
-@@ -2050,6 +2455,55 @@
+@@ -2050,6 +2521,55 @@
  }
  
  // -------------------------------------------------------------------------
@@ -1228,7 +1347,7 @@
  // ResetEventCount()
  //
  // Clear count for each lane for give OS/TS type. Returns
-@@ -2491,6 +2945,37 @@
+@@ -2491,6 +3011,37 @@
  }
  
  // -------------------------------------------------------------------------
@@ -1266,7 +1385,7 @@
  // SetTxDisabled()
  //
  // -------------------------------------------------------------------------
-@@ -2511,6 +2996,152 @@
+@@ -2511,6 +3062,153 @@
  }
  
  // -------------------------------------------------------------------------
@@ -1343,6 +1462,7 @@
 +    if (this->dup_copy != NULL)
 +    {
 +        this->dup_copy->Retry = 1;
++        this->dup_pending     = this->dup_copy;
 +        AddPktToQueue(this, this->dup_copy);
 +        this->dup_copy = NULL;
 +        SendPacket(node);
@@ -2430,7 +2550,7 @@
          pmem[idx++] = (addr & ADDR_LO_BYTE_MASK);
  
          // Jump over payload and tail
-@@ -1716,7 +2144,32 @@
+@@ -1716,7 +2144,33 @@
      state->head_p        = state->send_p        = state->end_p = NULL;
      state->ack_to_send_p = state->nak_to_send_p = NULL;
      state->curr_ack      = state->curr_nak      = NULLACK;
@@ -2451,6 +2571,7 @@
 +    state->retrain_wait  = false;
 +    state->retrain_rec   = 0;
 +    state->dup_copy      = NULL;
++    state->dup_pending   = NULL;
 +    state->fault         = 0;
 +    state->corrupt_p     = NULL;
 +    state->bad_disp_p    = NULL;
@@ -2463,7 +2584,7 @@
  
      for (fc_vc = 0; fc_vc < NUM_VIRTUAL_CHANNELS; fc_vc++)
      {
-@@ -1821,8 +2274,20 @@
+@@ -1821,8 +2275,20 @@
      // Remove any previous linkage
      packet->NextPkt = NULL;
  
@@ -2486,7 +2607,7 @@
      {
          state->end_p = state->send_p = state->head_p = packet;
      // Queue has at least one packet
-@@ -1844,6 +2309,7 @@
+@@ -1844,6 +2310,7 @@
              state->NakHolder.NextPkt = packet;
          }
  
@@ -2494,7 +2615,7 @@
          // Point current end of queue NextPkt pointer to
          // the new packet, and then update end_p to the
          // added packet.
-@@ -1901,6 +2367,24 @@
+@@ -1901,6 +2368,24 @@
  //
  // -------------------------------------------------------------------------
  
@@ -2519,7 +2640,7 @@
  void ExtractPhyInput(const pPcieModelState_t const state, const unsigned int* const rawlinkin)
  {
      PktData_t linkin [MAX_LINK_WIDTH];
-@@ -1910,7 +2394,9 @@
+@@ -1910,7 +2395,9 @@
  
      for (idx = 0; idx < state->LinkWidth; idx++)
      {
@@ -2530,7 +2651,7 @@
  
          // ----- Extracting Ordered Sets/Training Sequences for each lane -----
  
-@@ -1986,6 +2472,19 @@
+@@ -1986,6 +2473,19 @@
                  case  5: linkevent->Tseq[idx].control  = linkin[idx];
                      break;
                  case  6: linkevent->Tseq[idx].id       = linkin[idx];
@@ -2550,7 +2671,7 @@
                      break;
                  case  7: case  8: case  9: case 10:
                  case 11: case 12: case 13: case 14: case 15:
-@@ -2017,6 +2516,23 @@
+@@ -2017,6 +2517,23 @@
  
          if (linkin[idx] == STP || linkin[idx] == SDP)
          {
@@ -2574,7 +2695,7 @@
              if (state->RxActive)
              {
                  VPrint( "ExtractPhyInput: %s***Error --- New STP/SDP (lane %d) whilst packet active at node %d%s\n", fmterrstr, idx, state->thisnode, fmtnormstr);
-@@ -2024,6 +2540,7 @@
+@@ -2024,6 +2541,7 @@
              }
              state->RxActive = true;
              state->RxDataIdx = 0;
@@ -2582,7 +2703,7 @@
              // Allocate some space for a new packet data
              if ((state->pRxPktData = (PktData_t *)calloc((MAX_RAW_PKT_SIZE) * sizeof(PktData_t), 1)) == NULL)
              {
-@@ -2046,8 +2563,16 @@
+@@ -2046,8 +2564,16 @@
                  VWrite(PVH_FATAL, 0, 0, state->thisnode);
              }
  
@@ -2600,7 +2721,7 @@
              {
                  // Mark buffer with terminations
                  (state->pRxPktData)[state->RxDataIdx++] = PKT_TERMINATION;
-@@ -2069,12 +2594,18 @@
+@@ -2069,12 +2595,18 @@
                  pkt->data = state->pRxPktData;
                  pkt->seq  = (pkt->data[0] == SDP) ? DLLP_SEQ_ID : ((((pkt->data[1] & 0xff) << 8) | (pkt->data[2] & 0xff)) & 0xfff);
                  pkt->Retry = 0;
@@ -2620,7 +2741,7 @@
              }
          }
      }
-@@ -2107,29 +2638,65 @@
+@@ -2107,29 +2639,65 @@
  
  void TxFcInitInt (const pFlowControl_t const flw, const pUserConfig_t const usrcfg, const int node)
  {
@@ -2694,7 +2815,7 @@
          // Ensure that at least one InitFC2 set is transmitted, even if at INITFC_FI2 already
          if (flw->fc_state[0] == INITFC_FI2 && flw->fc_init_count[0] >= FC_INIT_SENT_MIN)
          {
-@@ -2148,6 +2715,11 @@
+@@ -2148,6 +2716,11 @@
      DebugVPrint("** Received InitFC type %d hdrval=%d dataval=%d rx_fc_state=%d fc_state=%d @ node %d\n",
              type, hdrval, dataval, flw->rx_fc_state[0], flw->fc_state[0], node);
  
