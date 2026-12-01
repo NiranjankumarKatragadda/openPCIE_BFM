@@ -56,6 +56,7 @@ void ChkUrPosted(void);
 void ChkFault(const int fault);                     // the RC injects FAULT_TX_BAD_LCRC, _DUP, _SEQ_SKIP, _BAD_DISP, _BAD_CODE (pcie.h) or CHK_FAULT_ACK_UNSENT next
 int  ChkEpNextSeq(void);                            // the endpoint's next new sequence number, as the RC saw it
 void ChkBurst(const bool on);                       // the RC's posted burst: measure its throughput (the probe)
+void ChkIdleTimeout(const uint64_t ns);             // Recovery.Idle without Idle data: the endpoint's TS1s so long after it began (0: none)
 #define CHK_FAULT_ACK_UNSENT 0x10000                // the RC Acks a TLP the endpoint never sent (no pcie.h bit)
 #define CHK_FAULT_MALFORMED  0x20000                // the RC's next MWr is over Max_Payload_Size: Malformed, dropped
 #define CHK_FAULT_OVERFLOW   0x40000                // the RC's next posted writes ignore the credits (until ChkOverflow())

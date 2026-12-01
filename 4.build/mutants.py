@@ -19,7 +19,8 @@ Usage: mutants.py [--jobs N] [--out DIR] [--ep FILE] [--need NAME=ARGS]...
            (default usercode/VUserMain1.cpp)
   --need   a capability the repo has, and the make arguments it takes:
            gen2 (the tester's Gen2 speed changes run), gen1-rc (a Gen1 RC
-           and a Gen2 endpoint that changes the speed itself). A mutant
+           and a Gen2 endpoint that changes the speed itself), idle-to (the
+           Recovery.Idle timeout test runs: IDLE_TO=1). A mutant
            whose need is not given is not applicable here (n/a)
 
 Prints one line per mutant; exits 1 if a mutant passes, misses its rule, or
@@ -78,6 +79,12 @@ MUTANTS = [
         ('ltssm', re.escape('timeout  = RECOVERY_RCVRLOCK_TO_US * SYMCLK_TICKS_PER_US(ltssm_cur_gen[node]) / TS_TICKS;'),
          'timeout  = (ltssm_cur_gen[node] == 2) ? 4 : RECOVERY_RCVRLOCK_TO_US * SYMCLK_TICKS_PER_US(1) / TS_TICKS;'
          '   /* MUTANT: RcvrLock at 5.0 GT/s gives up long before 24 ms */', 'replace')]),
+    # the endpoint's first Recovery.Idle timeout goes to Detect, not
+    # Recovery.RcvrLock (upstream's LTSSM; openCologne-PCIE #34)
+    ('pl-idle-to', 'PL.IDLE-TO', 'idle-to', [
+        ('ltssm', r'^            if \(!ltssm_idle_to_rlock\[node\]\)$',
+         '            if (node != 1 && !ltssm_idle_to_rlock[node])   /* MUTANT: the endpoint to Detect at once */',
+         'replace')]),
     ('pl-eios-gen1', 'PL.EIOS', 'gen1-rc', [
         ('ltssm', re.escape('to_speed = directed && (ltssm_cur_gen[node] > 1 || '
                             '(ltssm_rate[node] & partner & TS_DATA_RATE_5G));'),

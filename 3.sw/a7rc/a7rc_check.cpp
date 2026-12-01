@@ -133,6 +133,9 @@ static int chk_width = 1;
 #define CHK_RCVRLOCK_NS       23900000  // Recovery.RcvrLock times out, to Recovery.Speed: 24 ms (4.2.6.4.1),
                                         // less the time the RC takes to see the Recovery (receiver lock)
 #define CHK_SC_TS2            32        // TS2s with speed_change before Recovery.Speed (4.2.6.4.3)
+#define CHK_IDLE_TO_NS        2000000   // Recovery.Idle times out: 2 ms (4.2.6.4.5)
+#define CHK_IDLE_TO_EARLY_NS  5000      // ... less 5 us: the endpoint may begin it before the RC
+#define CHK_IDLE_TO_LATE_NS   100000    // ... plus 5%
 
 // ---- Rules ----------------------------------------------------------------
 
@@ -145,7 +148,7 @@ enum
     R_CFG_ID, R_CFG_HEADER, R_CFG_CAPS, R_CFG_PCIE_CAP, R_CFG_LINK, R_CFG_EXT_CAPS, R_CFG_BAR, R_CFG_RO,
     R_CFG_RW1C, R_CFG_FN, R_ORDER, R_DLLP_RSVD, R_FC_INIT_MIN, R_FC_CPL_INF, R_FC_RETURN, R_FRAMING,
     R_UR, R_CRS, R_ERR_STATUS, R_REPLAY_ORDER, R_BAD_TLP, R_DUPLICATE, R_REPLAY_NUM, R_REQ_BME, R_ERR_MSG,
-    R_PL_L0_ONLY, R_PL_SPEED, R_PL_TS_FIELDS, R_PL_SKP, R_PL_EIOS,
+    R_PL_L0_ONLY, R_PL_SPEED, R_PL_TS_FIELDS, R_PL_SKP, R_PL_EIOS, R_PL_IDLE_TO,
     R_NUM
 };
 
@@ -221,6 +224,7 @@ static Rule rules[R_NUM] =
     {"PL.TS-FIELDS",    "4.2.4.1", "TS1/TS2: Data Rate bit 1 set, bits 0, 3-5 0, speed_change not in Polling or Configuration, the same rates there; Training Control 0 but Disable Scrambling (bits 5-7 reserved; the RC directs no Hot Reset, Disable, Loopback or Compliance Receive); after Configuration, the Link and Lane Numbers it set"},
     {"PL.SKP",          "4.2.7.1", "SKP Ordered Sets, lane 0: in Polling, Configuration, Recovery (but while the endpoint is electrically idle there) and L0 never more than 1538 + Max_Payload_Size + 28 Symbol Times apart (4.2.7.2); in L0 one per 1180 to 1538 (give or take one per L0 period)"},
     {"PL.EIOS",         "4.2.4.2", "EIOS from the endpoint, lane 0: only in Recovery, on the way to Recovery.Speed (after TS2s with speed_change, at 2.5 GT/s with 5.0 GT/s on both sides; or, at 5.0 GT/s or back from a changed rate, after RcvrLock timed out with TS1 only, 4.2.6.4.1, or in RcvrCfg, after its TS2, once the RC sent EIOS, 4.2.6.4.3); one at 2.5 GT/s, two in a row at 5.0 GT/s; at least 32 TS2s with speed_change before (counted from its first); then electrically idle until the RC is, and for at least 800 ns after the later EIOS, 6 us without speed_change (4.2.6.4.2)"},
+    {"PL.IDLE-TO",     "4.2.6.4.5", "Recovery.Idle without Idle data from the RC (make IDLE_TO=1): the endpoint times out after 2 ms (-5 us for its earlier start, +5%) to Recovery.RcvrLock, TS1s, not to Detect: the first timeout since L0 (idle_to_rlock_transitioned)"},
 };
 
 static int PcieCapDw(void);
@@ -2484,6 +2488,16 @@ int ChkEpNextSeq(void)
 void ChkBurst(const bool on)
 {
     pr_burst_on = on;
+}
+
+void ChkIdleTimeout(const uint64_t ns)
+{
+    Check(R_PL_IDLE_TO, ns != 0, "no TS1s from the endpoint within twice the 2 ms timeout: it went to Detect, or stayed in Recovery.Idle");
+    if (ns)
+    {
+        Check(R_PL_IDLE_TO, ns + CHK_IDLE_TO_EARLY_NS >= CHK_IDLE_TO_NS && ns <= CHK_IDLE_TO_NS + CHK_IDLE_TO_LATE_NS,
+              "the endpoint's TS1s %.3f us after Recovery.Idle began: its timeout is 2000 us", ns / 1000.0);
+    }
 }
 
 void ChkEpDma(unsigned *reqs, unsigned *np_left)

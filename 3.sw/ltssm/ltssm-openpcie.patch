@@ -78,7 +78,7 @@
  static int  ltssm_max_link_width     [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = DEFAULT_MAX_LINK_WIDTH};
  static int  ltssm_max_link_mask      [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = DEFAULT_MAX_LINK_WIDTH_MASK};
  static int  ltssm_detect_quiet_to    [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = DEFAULT_DETECT_QUIET_TIMEOUT};
-@@ -112,11 +176,66 @@
+@@ -112,11 +176,70 @@
  
  static int  ltssm_tx_n_fts           [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = 0};
  
@@ -105,6 +105,10 @@
 +// began; 0 since Detect or Configuration (GetLtssmLastIdleNs(), GetLtssmRecoveryNs())
 +static uint64_t ltssm_last_idle_ns   [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = 0};
 +static uint64_t ltssm_rec_ns         [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = 0};
++// The next Recovery.Idle sends TS2s, no Idle data (SetLtssmIdleWithhold()), and
++// how long after it began the partner's TS1s came, 0 if none (GetLtssmIdleToNs())
++static bool     ltssm_idle_withhold  [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = false};
++static uint64_t ltssm_idle_to_ns     [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = 0};
 +
 +// Link time (openPCIE): ns up to the symbol clock tick ltssm_time_tick, for
 +// GetLinkTimeNs(). A tick is 4 ns at Gen1, 2 ns at Gen2
@@ -145,7 +149,7 @@
  // Detect()
  // -------------------------------------------------------------------------
  
-@@ -127,10 +246,31 @@
+@@ -127,10 +250,31 @@
  
      ltssm_max_link_width[node] = link_width;
      ltssm_max_link_mask[node]  = ((1 << ltssm_max_link_width[node])-1) & 0xffff;
@@ -177,7 +181,7 @@
      // Loop until rcvr_idle_status indicates at least one lane not idle
      do
      {
-@@ -155,7 +295,7 @@
+@@ -155,7 +299,7 @@
  
  static int Polling(int *active_lanes, const int gen, const int node)
  {
@@ -186,7 +190,7 @@
      TS_t ts_status;
      int i;
  
-@@ -235,11 +375,33 @@
+@@ -235,11 +379,33 @@
  // Configuration()
  // -------------------------------------------------------------------------
  
@@ -221,7 +225,7 @@
  
      lnkwidth = (active_lanes & 0x8000) ? 16 :
                 (active_lanes & 0x80)   ? 8  :
-@@ -249,6 +411,9 @@
+@@ -249,6 +415,9 @@
  
      // Linkwidth.Start
      if (!ltssm_disable_disp_state[node]) VPrint("---> Configuration Start (node %d)\n", node);
@@ -231,7 +235,7 @@
  
      // If not done so before, randomly choose to go to disabled state
      if (config_disable[node] == false && ((ltssm_force_tests[node] & ENABLE_DISABLE) || ((ltssm_enable_tests[node] & ENABLE_DISABLE) && ((PcieRand(node) % 3) == 0))))
-@@ -267,9 +432,24 @@
+@@ -267,9 +436,24 @@
      }
  
      ResetEventCount(TS1_ID, node);
@@ -257,7 +261,7 @@
          ReadEventCount(TS1_ID, ts1_count, node);
          ts_status = GetTS(0, node);
  
-@@ -278,77 +458,182 @@
+@@ -278,77 +462,182 @@
              ts1_count[0] = 0;
              ResetEventCount(TS1_ID, node);
          }
@@ -324,8 +328,8 @@
 +            if (ts_status.linknum != ltssm_linknum[node] || ts_status.lanenum != lnkwidth-1-i)
 +            {
 +                reversed = 0;
-+            }
-+        }
+             }
+         }
 +
 +        reversed_seen = reversed ? reversed_seen + 1 : 0;
 +        if (reversed_seen >= 2)
@@ -340,8 +344,8 @@
 +            else
 +            {
 +                lanenums_rcvd = 1;
-             }
-         }
++            }
++        }
 +
 +        if (!in_order)
 +        {
@@ -451,7 +455,7 @@
      ResetEventCount(0, node);
      do
      {
-@@ -360,15 +645,60 @@
+@@ -360,15 +649,60 @@
              i++;
          }
          DebugVPrint("--->i = %d ts2_count[0] = %d (node %d)\n", i, ts2_count[0], node);
@@ -513,7 +517,7 @@
  // TxL0s()
  // -------------------------------------------------------------------------
  
-@@ -382,7 +712,7 @@
+@@ -382,7 +716,7 @@
      // Inform model that the transmitter is down (and thus queue their data)
      SetTxDisabled(node);
  
@@ -522,7 +526,7 @@
      // Shut down the lanes
      VWrite(LINK_STATE, 0xffff, 1, node);
  
-@@ -407,85 +737,301 @@
+@@ -407,85 +741,334 @@
  }
  
  // -------------------------------------------------------------------------
@@ -856,6 +860,39 @@
 +    i       = 0;
 +    more    = 16 + Vary(node);
 +    timeout = RECOVERY_IDLE_TO_US * SYMCLK_TICKS_PER_US(ltssm_cur_gen[node]);
++
++    // openPCIE: Idle data withheld (SetLtssmIdleWithhold()): TS2s as in RcvrCfg,
++    // so the partner's Recovery.Idle times out, the first time to
++    // Recovery.RcvrLock (4.2.6.4.5). Its first TS1 ends it (it may send just
++    // one: our TS2s take it on to RcvrCfg at once). A TS1 without a Link
++    // number (Polling), or none by twice the timeout: the partner went to
++    // Detect, and so do we
++    if (ltssm_idle_withhold[node])
++    {
++        ltssm_idle_withhold[node] = false;
++        ltssm_idle_to_ns[node]    = 0;
++        ResetEventCount(TS1_ID, node);
++        for (i = 0; i < 2 * timeout / TS_TICKS; i++)
++        {
++            SendTsGen(TS2_ID, ENABLE_LANENUMS, ltssm_linknum[node], ltssm_n_fts[node], ltssm_ts_ctl[node], ltssm_rate[node], node);
++            ReadEventCount(TS1_ID, ts1_count, node);
++            if (ts1_count[0])
++            {
++                ts_status = GetTS(0, node);
++                if (ts_status.linknum != PAD)
++                {
++                    ltssm_idle_to_ns[node] = GetLinkTimeNs(node) - ltssm_idle_ns[node];
++                }
++                break;
++            }
++        }
++        ltssm_idle_ns[node] = 0;
++        SetTxEnabled(node);
++        if (!ltssm_disable_disp_state[node]) VPrint("---> Recovery Idle without Idle data: the partner's TS1s %s (node %d)\n",
++                                                    ltssm_idle_to_ns[node] ? "came" : "did not come, to Detect", node);
++        return ltssm_idle_to_ns[node] ? LTSSM_RECOVERY : LTSSM_DETECT;
++    }
++
      ResetEventCount(0, node);
      do
      {
@@ -878,7 +915,7 @@
          SendIdle(1, node);
          ReadEventCount(0, ts2_count, node);
  
-@@ -493,9 +1039,16 @@
+@@ -493,9 +1076,16 @@
          {
              i++;
          }
@@ -897,7 +934,7 @@
      // Exit to L0
      return LTSSM_L0;
  }
-@@ -519,7 +1072,7 @@
+@@ -519,7 +1109,7 @@
      }
  
      // Tx EIOS
@@ -906,7 +943,7 @@
  
      // Shut down the lanes
      VWrite(LINK_STATE, 0xffff, 1, node);
-@@ -584,7 +1137,7 @@
+@@ -584,7 +1174,7 @@
      ResetEventCount(IDL, node);
  
      // Send and Electrical Idle
@@ -915,7 +952,7 @@
  
      // Shut down the lanes
      VWrite(LINK_STATE, 0xffff, 1, node);
-@@ -684,7 +1237,12 @@
+@@ -684,7 +1274,12 @@
  
  static int LinkState (const int ltssm_state, const int target_state, const int link_width, const int gen, const int node)
  {
@@ -929,7 +966,7 @@
  
      switch (ltssm_state) {
      case LTSSM_DETECT:
-@@ -692,11 +1250,11 @@
+@@ -692,11 +1287,11 @@
          break;
  
      case LTSSM_POLLING:
@@ -943,7 +980,7 @@
          break;
  
      case LTSSM_DISABLED:
-@@ -744,10 +1302,14 @@
+@@ -744,10 +1339,14 @@
  {
      int ltssm_state = LTSSM_DETECT;
  
@@ -958,7 +995,7 @@
  }
  
  void InitLink(const int link_width, const int node)
-@@ -756,6 +1318,233 @@
+@@ -756,6 +1355,245 @@
  }
  
  // -------------------------------------------------------------------------
@@ -1159,6 +1196,18 @@
 +uint64_t GetLtssmEiosNs(const int node)
 +{
 +    return ltssm_eios_ns[node];
++}
++
++// openPCIE: the next Recovery.Idle withholds Idle data (TS2s instead), and how
++// long after it began the partner's TS1s came (0: none, it went to Detect)
++void SetLtssmIdleWithhold(const int node)
++{
++    ltssm_idle_withhold[node] = true;
++}
++
++uint64_t GetLtssmIdleToNs(const int node)
++{
++    return ltssm_idle_to_ns[node];
 +}
 +
 +// -------------------------------------------------------------------------

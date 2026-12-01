@@ -234,7 +234,7 @@ enum
     S_FW, S_CFG_RD, S_CFG_WR, S_B2B_WR, S_B2B_RD, S_FILL, S_MIX_WR, S_MIX_RD, S_MULTI_DW, S_PARTIAL_BE, S_AT_4KB,
     S_GAP_NONE, S_GAP_RANDOM, S_BURST, S_OUT_MAX, S_UR_NP, S_UR_P, S_VDM1, S_ERR_CLR, S_ECRC, S_POISON, S_TC_ATTR, S_NAK, S_ACK_HOLD, S_ACK_SLOW, S_BURST_WR, S_BURST_ROUND, S_BAD_LCRC, S_DUP, S_BAD_DLLP,
     S_DROP, S_NULLIFY, S_SEQ_SKIP, S_BAD_ECRC, S_ACK_UNSENT, S_NAK_ACKS, S_REPLAY_NUM, S_BAD_DISP, S_BAD_CODE, S_EP_REQ, S_FC_HOLD,
-    S_SPEED, S_RETRAIN, S_RETRAIN_SPEED, S_ERR_EN, S_MALFORMED, S_OVERFLOW, S_SOAK_RD, S_SOAK_WR,
+    S_SPEED, S_RETRAIN, S_RETRAIN_SPEED, S_ERR_EN, S_MALFORMED, S_OVERFLOW, S_SOAK_RD, S_SOAK_WR, S_IDLE_TO,
     S_NUM
 };
 
@@ -252,7 +252,7 @@ static const char *stim_name[S_NUM] =
     "UpdateFCs held (credit starvation)", "speed changes, reads outstanding",
     "Recovery at a random point", "... with a speed change", "error Messages enabled (Device Control)",
     "writes over Max_Payload_Size (Malformed)", "posted writes lost to an overflow",
-    "soak: reads", "soak: writes",
+    "soak: reads", "soak: writes", "Recovery.Idle without Idle data (IDLE_TO=1)",
 };
 
 static unsigned stim[S_NUM];
@@ -1605,6 +1605,44 @@ static void Retrain(pcieModelClass *pcie)
 }
 
 //-------------------------------------------------------------
+// IdleTimeout()
+//
+// make IDLE_TO=1 (A7RC_IDLE_TO, read at run time; off by default: 2-4 ms of
+// link time): a Recovery in which the RC sends TS2s in Recovery.Idle, no Idle
+// data. The endpoint's Recovery.Idle times out after 2 ms, the first time
+// to Recovery.RcvrLock, not Detect (4.2.6.4.5, PL.IDLE-TO); the link
+// retrains from there and the reads complete (TL.CPL-ALL).
+//-------------------------------------------------------------
+
+static void IdleTimeout(pcieModelClass *pcie)
+{
+    const char *env = getenv("A7RC_IDLE_TO");
+    if (!env || strtol(env, NULL, 10) == 0)
+    {
+        return;
+    }
+    // First the error Messages owed (TL.ERR-MSG): 2 ms of Recovery would hold them past their limit
+    uint64_t from_ns = GetLinkTimeNs(rc_node);
+    while (ChkErrMsgPending() && GetLinkTimeNs(rc_node) < from_ns + 145000)
+    {
+        LinkIdle(1, rc_node);
+    }
+    int tags[2];
+    FaultMark("the RC withholds Idle data in Recovery.Idle, 2 read(s) outstanding");
+    for (int i = 0; i < 2; i++)
+    {
+        tags[i] = FreeTag();
+        pcie->memRead(bar_base[0] + 0x10, 4, tags[i], FW_REQUESTER_ID, SEND);
+    }
+    SetLtssmIdleWithhold(rc_node);
+    RetrainLink(rc_node);
+    LinkIdle(1, rc_node);                       // the Recovery, to its Idle timeout and back
+    ChkIdleTimeout(GetLtssmIdleToNs(rc_node));
+    stim[S_IDLE_TO]++;
+    WaitTags(tags, 2, "the Recovery.Idle timeout");
+}
+
+//-------------------------------------------------------------
 // Mix()
 //
 // The tester (not A7RC=1): the BARs filled, then mix_count memory writes and reads at random to the
@@ -2047,6 +2085,7 @@ extern "C" void VUserMain2(int node)
 #ifndef A7RC_NO_DMA                      // another project's endpoint without DMA
         Dma(pcie);
 #endif
+        IdleTimeout(pcie);               // make IDLE_TO=1; off by default
         Speed(pcie);
         Retrain(pcie);
         Overflow(pcie);                  // last: the credits are not defined after it

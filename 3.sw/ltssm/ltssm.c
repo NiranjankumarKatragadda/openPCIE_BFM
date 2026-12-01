@@ -199,6 +199,10 @@ static uint64_t ltssm_idle_ns        [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] =
 // began; 0 since Detect or Configuration (GetLtssmLastIdleNs(), GetLtssmRecoveryNs())
 static uint64_t ltssm_last_idle_ns   [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = 0};
 static uint64_t ltssm_rec_ns         [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = 0};
+// The next Recovery.Idle sends TS2s, no Idle data (SetLtssmIdleWithhold()), and
+// how long after it began the partner's TS1s came, 0 if none (GetLtssmIdleToNs())
+static bool     ltssm_idle_withhold  [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = false};
+static uint64_t ltssm_idle_to_ns     [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = 0};
 
 // Link time (openPCIE): ns up to the symbol clock tick ltssm_time_tick, for
 // GetLinkTimeNs(). A tick is 4 ns at Gen1, 2 ns at Gen2
@@ -1013,6 +1017,39 @@ static int Recovery (const int gen, const int target_state, const int node)
     i       = 0;
     more    = 16 + Vary(node);
     timeout = RECOVERY_IDLE_TO_US * SYMCLK_TICKS_PER_US(ltssm_cur_gen[node]);
+
+    // openPCIE: Idle data withheld (SetLtssmIdleWithhold()): TS2s as in RcvrCfg,
+    // so the partner's Recovery.Idle times out, the first time to
+    // Recovery.RcvrLock (4.2.6.4.5). Its first TS1 ends it (it may send just
+    // one: our TS2s take it on to RcvrCfg at once). A TS1 without a Link
+    // number (Polling), or none by twice the timeout: the partner went to
+    // Detect, and so do we
+    if (ltssm_idle_withhold[node])
+    {
+        ltssm_idle_withhold[node] = false;
+        ltssm_idle_to_ns[node]    = 0;
+        ResetEventCount(TS1_ID, node);
+        for (i = 0; i < 2 * timeout / TS_TICKS; i++)
+        {
+            SendTsGen(TS2_ID, ENABLE_LANENUMS, ltssm_linknum[node], ltssm_n_fts[node], ltssm_ts_ctl[node], ltssm_rate[node], node);
+            ReadEventCount(TS1_ID, ts1_count, node);
+            if (ts1_count[0])
+            {
+                ts_status = GetTS(0, node);
+                if (ts_status.linknum != PAD)
+                {
+                    ltssm_idle_to_ns[node] = GetLinkTimeNs(node) - ltssm_idle_ns[node];
+                }
+                break;
+            }
+        }
+        ltssm_idle_ns[node] = 0;
+        SetTxEnabled(node);
+        if (!ltssm_disable_disp_state[node]) VPrint("---> Recovery Idle without Idle data: the partner's TS1s %s (node %d)\n",
+                                                    ltssm_idle_to_ns[node] ? "came" : "did not come, to Detect", node);
+        return ltssm_idle_to_ns[node] ? LTSSM_RECOVERY : LTSSM_DETECT;
+    }
+
     ResetEventCount(0, node);
     do
     {
@@ -1515,6 +1552,18 @@ uint64_t GetLtssmRecoveryNs(const int node)
 uint64_t GetLtssmEiosNs(const int node)
 {
     return ltssm_eios_ns[node];
+}
+
+// openPCIE: the next Recovery.Idle withholds Idle data (TS2s instead), and how
+// long after it began the partner's TS1s came (0: none, it went to Detect)
+void SetLtssmIdleWithhold(const int node)
+{
+    ltssm_idle_withhold[node] = true;
+}
+
+uint64_t GetLtssmIdleToNs(const int node)
+{
+    return ltssm_idle_to_ns[node];
 }
 
 // -------------------------------------------------------------------------

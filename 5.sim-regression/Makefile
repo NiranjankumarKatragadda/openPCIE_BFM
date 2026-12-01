@@ -35,11 +35,14 @@
 #        MIX=1000 ends at 890 us; above MIX=3000 raise RUN_US
 # SOAK   the tester's read soak: N 1-DW reads at the highest rate, all 32
 #        tags busy (default 0, off), read at run time; raise RUN_US to fit
+# IDLE_TO 1: a Recovery whose Recovery.Idle has no Idle data from the RC: the
+#        endpoint must time out to Recovery.RcvrLock (PL.IDLE-TO); 2-4 ms more,
+#        RUN_US 6000 (default 0, off), read at run time
 # BURST  the tester's posted burst: N 1-DW writes back to back (default 64;
 #        0 skips it), read at run time
 # BURST_ROUNDS  R rounds of the burst, each read back (default 1)
 # ACK    the RC's Ack delay, symbol times (default: the profile's, 92 at x1)
-# RUN_US time limit in us (default 2000)
+# RUN_US time limit in us (default 2000; 6000 with IDLE_TO=1)
 # SEEDS  make regress: seeds 1 to SEEDS (default 10), REGRESS_JOBS at a time
 #        (default 4), by ../4.build/regress.sh; Verilator or Icarus
 # WAVES  1: make run also writes the waveform, work/waves/<SIM>.<config>.fst,
@@ -61,6 +64,7 @@ A7RC   ?= 0
 SEED   ?= 1
 MIX    ?= 64
 SOAK   ?= 0
+IDLE_TO ?= 0
 BURST  ?= 64
 export A7RC_BURST = $(BURST)
 BURST_ROUNDS ?= 1
@@ -69,7 +73,7 @@ ACK    ?=
 START_US ?=
 export A7RC_START_US = $(START_US)
 export A7RC_ACK_TICKS = $(ACK)
-RUN_US ?= 2000
+RUN_US ?= $(if $(filter 1,$(IDLE_TO)),6000,2000)
 WAVES  ?= 0
 IFACE  ?= pipe
 PPM    ?= 0
@@ -292,7 +296,7 @@ all: $(SIMEXE)
 # exit code is 0 only on RC MODEL RESULT: PASS (xsim exits 0 after $fatal)
 run: all
 	@cp -f $(CURDIR)/hex/ContDisps.hex $(OBJDIR)/hex/
-	@cd $(OBJDIR) && rm -f tb.fst tb.vcd && A7RC_SEED=$(SEED) A7RC_MIX=$(MIX) A7RC_SOAK=$(SOAK) $(SIM_CMD) 2>&1 | tee run.log; \
+	@cd $(OBJDIR) && rm -f tb.fst tb.vcd && A7RC_SEED=$(SEED) A7RC_MIX=$(MIX) A7RC_SOAK=$(SOAK) A7RC_IDLE_TO=$(IDLE_TO) $(SIM_CMD) 2>&1 | tee run.log; \
 	r=0; grep -a -q 'RC MODEL RESULT: PASS' run.log || r=1; \
 	if [ -n "$(WAVES_ON)" ]; then \
 	  mkdir -p $(WORK)/waves; \
@@ -328,7 +332,7 @@ lint:
 # must fail the rule it breaks. x1, at the PIPE, without a PHY
 MUTANT_JOBS ?= 3
 mutants:
-	@$(PYTHON) $(BFM)/4.build/mutants.py --jobs $(MUTANT_JOBS) --out work/mutants --need gen2= -- run SIM=$(SIM)
+	@$(PYTHON) $(BFM)/4.build/mutants.py --jobs $(MUTANT_JOBS) --out work/mutants --need gen2= --need idle-to=IDLE_TO=1 -- run SIM=$(SIM)
 
 sanity:
 	@bash run-sanity.sh

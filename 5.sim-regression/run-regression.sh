@@ -20,7 +20,7 @@ LOG=work/logs/regression
 mkdir -p $LOG
 fails=0
 
-SIMS="verilator icarus xsim janushdl"
+SIMS=${SIMS:-"verilator icarus xsim"}   # JanusHDL on request (SIMS="... janushdl"): too slow for every regression
 declare -A CONFIGS=(          # name: make variables
     [default]=""
     [x1]="WRAP=x1"
@@ -86,6 +86,20 @@ make --no-print-directory run SIM=verilator IFACE=serial PPM=300 MIX=1000 BURST=
 r=$(grep -a -m1 'RC MODEL RESULT\|time limit' $LOG/load.log)
 case "$r" in *"RESULT: PASS"*) ok=1;; *) ok=0;; esac
 report load $((SECONDS - t0)) $ok "IFACE=serial PPM=300 MIX=1000 BURST=2400" "${r:-no result}"
+
+# Read soak (make SOAK=N): 2000 reads with Recoveries; seed 1 caught issue 85 (an Ack lost past sequence 2047)
+t0=$SECONDS
+make --no-print-directory run SIM=verilator "$@" SOAK=2000 SEED=1 > $LOG/soak.log 2>&1
+r=$(grep -a -m1 'RC MODEL RESULT\|time limit' $LOG/soak.log)
+case "$r" in *"RESULT: PASS"*) ok=1;; *) ok=0;; esac
+report soak $((SECONDS - t0)) $ok "SOAK=2000 SEED=1" "${r:-no result}"
+
+# Recovery.Idle without Idle data (make IDLE_TO=1): the endpoint times out to Recovery.RcvrLock (PL.IDLE-TO)
+t0=$SECONDS
+make --no-print-directory run SIM=verilator "$@" IDLE_TO=1 > $LOG/idle-to.log 2>&1
+r=$(grep -a -m1 'RC MODEL RESULT\|time limit' $LOG/idle-to.log)
+case "$r" in *"RESULT: PASS"*) ok=1;; *) ok=0;; esac
+report idle-to $((SECONDS - t0)) $ok "IDLE_TO=1" "${r:-no result}"
 
 # The checker against broken endpoints (../4.build/mutants.py)
 t0=$SECONDS
