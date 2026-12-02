@@ -62,6 +62,8 @@ void ChkIdleTimeout(const uint64_t ns);             // Recovery.Idle without Idl
 #define CHK_FAULT_OVERFLOW   0x40000                // the RC's next posted writes ignore the credits (until ChkOverflow())
 void ChkOverflow(const unsigned lost);              // ... and that many of them were lost: a Receiver Overflow
 bool ChkEpPostCredits(unsigned *hdr, unsigned *data);   // the endpoint's InitFC1-P (0: infinite), once seen
+void ChkMsiExpect(const uint32_t addr);             // from now, the endpoint writes a marker to 'addr' before each MSI (TL.MSI)
+unsigned ChkMsiSeen(void);                          // MSIs seen: writes to the programmed Message Address
 bool ChkErrMsgPending(void);                        // an error Message still owed (TL.ERR-MSG)
 void ChkEpDma(unsigned *reqs, unsigned *np_left);   // the endpoint's requests seen, and those not yet completed
 int  ChkOutstanding(void);                          // requests still waiting for a Completion

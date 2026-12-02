@@ -58,6 +58,7 @@
 extern "C" {
 #include "ltssm.h"
 #include "ep_dma.h"
+#include "ep_msi.h"                    // the MSI doorbell
 #include "ep_err_msg.h"                // the error Messages (TL.ERR-MSG)
 #ifdef HM_PROBE
 #include "hm_probe.h"
@@ -515,6 +516,7 @@ extern "C" void VUserMain1(int node)
         EpErrMsg(pcie, node);
 #ifndef SIM_SWITCHED
         EpDma(pcie, node, LinkIdle);
+        EpMsi(pcie, node);
 #endif
 #ifdef HM_PROBE
         HmProbe(pcie, node);

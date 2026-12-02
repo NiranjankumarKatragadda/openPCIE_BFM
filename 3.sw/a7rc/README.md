@@ -1,6 +1,6 @@
 # openPCIE_BFM: the Artix-7 RC model
 
-The Artix-7 RC model: pcieVHost set up as the AMD `PCIE_2_1` root port, with the drivers in [`3.sw/a7rc/VUserMain2.cpp`](VUserMain2.cpp) and the checker in [`3.sw/a7rc/a7rc_check.cpp`](a7rc_check.cpp). It trains the link as the hard macro does, runs the RC firmware's requests and judges every TLP and DLLP against 62 rules.
+The Artix-7 RC model: pcieVHost set up as the AMD `PCIE_2_1` root port, with the drivers in [`3.sw/a7rc/VUserMain2.cpp`](VUserMain2.cpp) and the checker in [`3.sw/a7rc/a7rc_check.cpp`](a7rc_check.cpp). It trains the link as the hard macro does, runs the RC firmware's requests and judges every TLP and DLLP against 64 rules.
 
 ## The Artix-7 RC model
 
@@ -35,7 +35,7 @@ The model drives the endpoint and judges what comes back, which no open-source p
 | Driver | Mode | What it sends | Status |
 |---|---|---|---|
 | Lab RC sequence | both | link training with the Artix-7 TS counts and timing, FC init, then the RC firmware: ID read, BAR sizing and placement, Command, a write and a read at BAR0, with its think times | done |
-| `CfgSweep()` | tester | every DW of 00h-FFh and the extended capability chain; all ones to read-only registers, ones to the RW1C status bits, each read back; a read of function 1 | done |
+| `CfgSweep()` | tester | every DW of 00h-FFh and the extended capability chain; all ones to read-only registers (in the MSI Capability its read-only bits and Message Address), ones to the RW1C status bits, each read back; a read of function 1 | done |
 | `Stress()` | tester | 8 writes and 8 reads to BAR0 back to back (the spec sets no gap; only flow control limits the sender), the data checked | done |
 | `Mix()`: request mix | tester | each BAR filled, then 64 writes and reads at random (`make MIX=N`, read at run time: sustained load, as a hardware BAR test; `MIX=1000` adds about 0.37 ms): 1 byte to MPS (writes) or MRRS (reads), any byte address, so partial Byte Enables; some end at a 4 KB boundary, none crosses one. `TL.ORDER` checks the data | done |
 | `Mix()`: pacing | tester | back to back, a random gap, or a burst of 4-12; random free tags, up to 32 reads outstanding | done |
@@ -53,6 +53,7 @@ The model drives the endpoint and judges what comes back, which no open-source p
 | `Retrain()` | tester | Recovery at 8 random points (`RetrainLink()`, or `ChangeLinkSpeed()` to a random rate when both sides advertise Gen2): 1 to 4 reads and some writes, then a random gap of up to 400 symbol clocks, so the endpoint's Completions and Acks are on the wire, queued or not yet due | done |
 | `Overflow()` | tester | the last stage: twice the endpoint's posted header credits and 16 more posted 1-DW writes, back to back, the RC's credit check off (`SetTxFcIgnore()`; its own flow control stays on); then each read back. One lost is a Receiver Overflow: Fatal Error Detected and ERR_FATAL are owed. The check is optional (2.6.1.2): `A7RC_NO_OVERFLOW_CHECK` for an endpoint without it. An endpoint that drains fast enough loses none and owes nothing. Not with infinite posted header credits | done |
 | `Dma()` | tester | the endpoint's own requests: the RC writes a trigger to Interrupt Line, and the endpoint program ([`ep_dma.h`](ep_dma.h)) writes 48 blocks of 64 bytes to the RC's memory and reads them back, the data compared; the RC holds its UpdateFCs for 10 µs (`HoldFc()`), so the endpoint runs out of posted credits and must wait | done |
+| `Msi()` | tester | the endpoint's MSI: the RC programs the MSI Capability (Message Address FEE00000h, Data, MSI Enable) and rings a doorbell in BAR0 ([`ep_msi.h`](ep_msi.h)): the endpoint writes a marker to the RC's memory, then sends its MSI. One ring, then 20 back to back, after which the RC holds its UpdateFCs for 20 µs (more posted TLPs than the RC's 32 header credits): each MSI must stay behind its marker (`TL.MSI`). Then MSI Enable off and one more ring: no MSI. `-DA7RC_NO_MSI` skips it for an endpoint without the doorbell | done |
 | Credit starvation | tester | late UpdateFCs: done (`Dma()` holds the RC's for 10 us); minimum credits: planned | partly |
 | Training varied | tester | from the seed (`SetLtssmVary()`): up to 8 more TS1/TS2 and idle symbols in Configuration and Recovery than the least, 0 to 2 more EIOS, up to 128 ns more idle in Recovery.Speed | done |
 | Lane polarity | openPCIE: `SIM_POLARITY=1` | both serial lines inverted: each receiver inverts its lane | done |
@@ -73,6 +74,7 @@ The model drives the endpoint and judges what comes back, which no open-source p
 | `TL.REQ-4KB` | 2.2.7 | no request crosses 4 KB |
 | `TL.REQ-BE` | 2.2.5 | First/Last DW Byte Enables legal for the Length |
 | `TL.REQ-BME` | 7.5.1.1 | the endpoint's memory and I/O requests only with Bus Master Enable set |
+| `TL.MSI` | 6.1.4, 2.4.1 | a write to the programmed Message Address is an MSI: only with MSI Enable set; one DW, Byte Enables 1111/0000; Message Data in bits 15:0, 0 above (Multiple Message Enable may change its low bits); a 4 DW header only with a Message Upper Address; in `Msi()` each after the endpoint's write of its marker |
 | `TL.CPL-MATCH` | 2.3.2 | a Completion for an outstanding request: Requester ID, Tag |
 | `TL.CPL-ID` | 2.2.9 | Completer ID: the bus/device captured from the Type 0 CfgWr |
 | `TL.CPL-STATUS` | 2.2.9 | status defined; CRS only for Cfg; data only with SC, for reads |
@@ -108,6 +110,7 @@ The model drives the endpoint and judges what comes back, which no open-source p
 | `CFG.HEADER` | 7.5.1.2 | Header Type 0, Latency Timer 0, Capabilities List 1, Capabilities Pointer >= 40h; reserved bits 0 |
 | `CFG.CAP-LIST` | 7.6 | the capability chain ends, no loop; PM and PCIe Capabilities present |
 | `CFG.PCIE-CAP` | 7.8.2, 7.8.3 | PCIe Capability version 2 (2.1 hardwires 2h; 1 accepted for a 1.x device at 2.5 GT/s), Endpoint, no slot; MPS Supported defined; Role-Based Error Reporting set, as by every function of PCIe 1.1 on |
+| `CFG.MSI-CAP` | 7.7 | MSI Capability, if present: Multiple Message Capable at most 5, MSI Enable and Multiple Message Enable 0 after reset, reserved bits 15:9 0; Message Address bits 1:0 read 0 (all ones written: `CFG.RO`) |
 | `CFG.LINK` | 7.8.6, 7.8.8 | Link Capabilities speed and width defined; Link Status = the trained link |
 | `CFG.EXT-CAPS` | 7.9.1 | the extended capability chain from 100h ends (all 0 if none) |
 | `CFG.BAR` | 7.5.2.1 | a BAR read after all ones: type defined, size mask contiguous |
@@ -128,7 +131,7 @@ The model drives the endpoint and judges what comes back, which no open-source p
 
 The `PL.` rules see the ordered sets on lane 0 of an x1 link (the RC model's), and the RC's LTSSM state, not the endpoint's; `PL.SPEED` judges the speed at each return to L0.
 
-**Results.** Against the pcieVHost endpoint here and the EP model in openCologne-PCIE, all 62 rules pass in both modes, at the PIPE, on the serial line and through the speed changes; in openCologne-PCIE under Verilator and Icarus, and over 100 seeds. The first runs found three deviations in the EP model and a bug in pcieVHost's Configuration Requests ([issues 14 to 16](../../1.upstream/README.md#simulation-issues)). The request mix, the unsupported requests, `-O0`/`-O2` builds with UBSan and valgrind, the odd requests (ECRC, poisoned, TC 1-7), the Data Link faults and independent reviews of the code found forty-six more in pcieVHost: Completions over Max_Payload_Size, Acks and UpdateFCs held behind queued TLPs, accesses refused at a BAR's end or a 4 KB boundary, no RW1C bits, no UR Detected, MRdLk completed by an endpoint, an array one word short, an uninitialised counter in link training, poisoned TLPs taken as good, Completions without the request's TC and attributes, ECRC on by default, no replay timer, no duplicate detection, a Nak with the wrong sequence number, no Data Link Protocol Error, a packet display that rewrote the CRCs it checked, a crash on a packet shorter than its header, SKP Ordered Sets held back by a busy queue or through training, a serial receiver that lost its symbol alignment after electrical idle, no lane polarity inversion, electrical idle hidden at the PIPE, X on the line at start-up, a race one symbol wide between simulators, and Configuration that checked lane 0 only at any width ([issues 17 to 69](../../1.upstream/README.md#simulation-issues), 38, 47, 51, 54, 62, 65 and 66 ours). All are fixed or worked around but one limitation we keep. `TL.CRS` is exercised only with openPCIE's `SIM_FAULT=crs`. The faults and the DMA print what they did: here (seed 1) two Naks from the RC, 27 TLPs sent again in 13 replays, 96 endpoint requests with its posted header credits down to 0.
+**Results.** Against the pcieVHost endpoint here and the EP model in openCologne-PCIE, all 64 rules pass in both modes, at the PIPE, on the serial line and through the speed changes; in openCologne-PCIE under Verilator and Icarus, and over 100 seeds. The first runs found three deviations in the EP model and a bug in pcieVHost's Configuration Requests ([issues 14 to 16](../../1.upstream/README.md#simulation-issues)). The request mix, the unsupported requests, `-O0`/`-O2` builds with UBSan and valgrind, the odd requests (ECRC, poisoned, TC 1-7), the Data Link faults and independent reviews of the code found forty-six more in pcieVHost: Completions over Max_Payload_Size, Acks and UpdateFCs held behind queued TLPs, accesses refused at a BAR's end or a 4 KB boundary, no RW1C bits, no UR Detected, MRdLk completed by an endpoint, an array one word short, an uninitialised counter in link training, poisoned TLPs taken as good, Completions without the request's TC and attributes, ECRC on by default, no replay timer, no duplicate detection, a Nak with the wrong sequence number, no Data Link Protocol Error, a packet display that rewrote the CRCs it checked, a crash on a packet shorter than its header, SKP Ordered Sets held back by a busy queue or through training, a serial receiver that lost its symbol alignment after electrical idle, no lane polarity inversion, electrical idle hidden at the PIPE, X on the line at start-up, a race one symbol wide between simulators, and Configuration that checked lane 0 only at any width ([issues 17 to 69](../../1.upstream/README.md#simulation-issues), 38, 47, 51, 54, 62, 65 and 66 ours). All are fixed or worked around but one limitation we keep. `TL.CRS` is exercised only with openPCIE's `SIM_FAULT=crs`. The faults and the DMA print what they did: here (seed 1) two Naks from the RC, 27 TLPs sent again in 13 replays, 96 endpoint requests with its posted header credits down to 0.
 
 **The checker against broken endpoints.** `make mutants` ([`4.build/mutants.py`](../../4.build/mutants.py)) breaks the endpoint model one way at a time, each in its own copy of the repo, and each run must fail the rule it breaks. Shared by this repo, openPCIE and openCologne-PCIE (`make mutants` in each). The `PL.EIOS` mutants and `pl-skp-recovery` need a Gen2 speed change, `pl-eios-gen1` also openPCIE's `SIM_SPEED_TEST`; elsewhere they print n/a.
 
@@ -146,6 +149,8 @@ The `PL.` rules see the ordered sets on lane 0 of an x1 link (the RC model's), a
 | `dl-dup` | sends a TLP again, with no Nak and no timeout | `DL.REPLAY` |
 | `fc-update` | no UpdateFC for 50000 ticks | `FC.UPDATE-PERIOD` |
 | `tl-err-msg` | sends no error Message | `TL.ERR-MSG` |
+| `tl-msi` | writes the doorbell's marker after its MSI | `TL.MSI` |
+| `tl-msi-en` | sends MSIs with MSI Enable off | `TL.MSI` |
 
 All 12 that apply here fail their rule (2026-11-29), all 9 that apply in openCologne-PCIE (Gen1) and all 14 in openPCIE.
 

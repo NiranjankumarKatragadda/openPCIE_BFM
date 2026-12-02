@@ -148,7 +148,7 @@ enum
     R_CFG_ID, R_CFG_HEADER, R_CFG_CAPS, R_CFG_PCIE_CAP, R_CFG_LINK, R_CFG_EXT_CAPS, R_CFG_BAR, R_CFG_RO,
     R_CFG_RW1C, R_CFG_FN, R_ORDER, R_DLLP_RSVD, R_FC_INIT_MIN, R_FC_CPL_INF, R_FC_RETURN, R_FRAMING,
     R_UR, R_CRS, R_ERR_STATUS, R_REPLAY_ORDER, R_BAD_TLP, R_DUPLICATE, R_REPLAY_NUM, R_REQ_BME, R_ERR_MSG,
-    R_PL_L0_ONLY, R_PL_SPEED, R_PL_TS_FIELDS, R_PL_SKP, R_PL_EIOS, R_PL_IDLE_TO,
+    R_PL_L0_ONLY, R_PL_SPEED, R_PL_TS_FIELDS, R_PL_SKP, R_PL_EIOS, R_PL_IDLE_TO, R_CFG_MSI_CAP, R_TL_MSI,
     R_NUM
 };
 
@@ -225,9 +225,12 @@ static Rule rules[R_NUM] =
     {"PL.SKP",          "4.2.7.1", "SKP Ordered Sets, lane 0: in Polling, Configuration, Recovery (but while the endpoint is electrically idle there) and L0 never more than 1538 + Max_Payload_Size + 28 Symbol Times apart (4.2.7.2); in L0 one per 1180 to 1538 (give or take one per L0 period)"},
     {"PL.EIOS",         "4.2.4.2", "EIOS from the endpoint, lane 0: only in Recovery, on the way to Recovery.Speed (after TS2s with speed_change, at 2.5 GT/s with 5.0 GT/s on both sides; or, at 5.0 GT/s or back from a changed rate, after RcvrLock timed out with TS1 only, 4.2.6.4.1, or in RcvrCfg, after its TS2, once the RC sent EIOS, 4.2.6.4.3); one at 2.5 GT/s, two in a row at 5.0 GT/s; at least 32 TS2s with speed_change before (counted from its first); then electrically idle until the RC is, and for at least 800 ns after the later EIOS, 6 us without speed_change (4.2.6.4.2)"},
     {"PL.IDLE-TO",     "4.2.6.4.5", "Recovery.Idle without Idle data from the RC (make IDLE_TO=1): the endpoint times out after 2 ms (-5 us for its earlier start, +5%) to Recovery.RcvrLock, TS1s, not to Detect: the first timeout since L0 (idle_to_rlock_transitioned)"},
+    {"CFG.MSI-CAP",     "7.7",     "MSI Capability, if present: Multiple Message Capable <= 5, MSI Enable and Multiple Message Enable 0 after reset, reserved bits 15:9 0; Message Address bits 1:0 read 0"},
+    {"TL.MSI",          "6.1.4",   "a write to the programmed Message Address is an MSI: only with MSI Enable set, one DW, Byte Enables 1111/0000, Message Data in bits 15:0 (16 bits 0 above), 4 DW header only with a Message Upper Address; after the endpoint's earlier posted writes (2.4.1, Msi())"},
 };
 
 static int PcieCapDw(void);
+static int MsiCapDw(void);
 
 // ---- State ----------------------------------------------------------------
 
@@ -322,6 +325,19 @@ static int      rc_dup_gen    = 1;
 static bool     ep_bme        = false;
 static unsigned ep_reqs       = 0, ep_np = 0, ep_np_done = 0;
 static uint32_t ep_post_hdr_min = 0xff; // the fewest posted header credits the endpoint had left
+
+// MSI as the RC programmed it (CfgWritten()); the MSIs seen; the markers the
+// tester expects, one before each MSI (ChkMsiExpect()): their address, and
+// the markers and MSIs seen since
+static bool     msi_en        = false;
+static uint32_t msi_mme       = 0;
+static uint64_t msi_addr      = 0;
+static bool     msi_addr_set  = false;
+static uint32_t msi_data      = 0;
+static unsigned msi_seen      = 0;
+static bool     msi_mark_on   = false;
+static uint32_t msi_mark_addr = 0;
+static unsigned msi_mark_n    = 0, msi_mark_msis = 0;
 static bool     rc_pending[4096];
 
 // Flow control, per type (FC_POST, FC_NONPOST, FC_CMPL): what the endpoint
@@ -907,6 +923,8 @@ static void TxRequest(const PktData_t *d)
 // Every new endpoint TLP: its header, and for requests the request rules.
 // 'symbols' is its length to END (after the LCRC), 'lcrc_at' where the header
 // says the LCRC starts
+static void RxEpWrite(const PktData_t *d, const uint64_t addr, const uint32_t len);
+
 static void RxTlpHeader(const PktData_t *d, const uint32_t symbols, const uint32_t lcrc_at)
 {
     ErrMsgDue(Now());
@@ -989,6 +1007,41 @@ static void RxTlpHeader(const PktData_t *d, const uint32_t symbols, const uint32
               "Fmt/Type 0x%02x, address 0x%llx", H(d, 0), (unsigned long long)addr);
         Check(R_REQ_4KB, (addr & 0xffc) + len * 4 <= 4096, "Fmt/Type 0x%02x, address 0x%llx, Length %u DW", H(d, 0),
               (unsigned long long)addr, len);
+        if (type == 0x00 && data)
+        {
+            RxEpWrite(d, addr, len);
+        }
+    }
+}
+
+// An MWr from the endpoint: the tester's marker (Msi()), or an MSI: a write
+// to the programmed Message Address (6.1.4)
+static void RxEpWrite(const PktData_t *d, const uint64_t addr, const uint32_t len)
+{
+    int hdr = TLP_HDR_4DW(d) ? 16 : 12;
+    if (msi_mark_on && addr == msi_mark_addr)
+    {
+        msi_mark_n++;
+    }
+    if (!msi_addr_set || addr != msi_addr)
+    {
+        return;
+    }
+    msi_seen++;
+    uint32_t got = H(d, hdr) | (H(d, hdr + 1) << 8) | (H(d, hdr + 2) << 16) | (H(d, hdr + 3) << 24);
+    uint32_t vec = (1u << msi_mme) - 1;          // the low bits the endpoint may change (Multiple Message Enable)
+    Check(R_TL_MSI, msi_en, "an MSI to 0x%llx with MSI Enable 0", (unsigned long long)addr);
+    Check(R_TL_MSI, len == 1 && GET_TLP_FBE(d) == 0xf && GET_TLP_LBE(d) == 0,
+          "MSI: Length %u DW, First/Last DW BE 0x%x/0x%x", len, GET_TLP_FBE(d), GET_TLP_LBE(d));
+    Check(R_TL_MSI, (got & ~vec) == (msi_data & ~vec), "MSI data 0x%08x, Message Data 0x%04x (Multiple Message Enable %u)",
+          got, msi_data, msi_mme);
+    Check(R_TL_MSI, TLP_HDR_4DW(d) == ((msi_addr >> 32) != 0), "MSI to 0x%llx with a %d DW header",
+          (unsigned long long)addr, hdr / 4);
+    if (msi_mark_on)
+    {
+        msi_mark_msis++;
+        Check(R_TL_MSI, msi_mark_n >= msi_mark_msis, "MSI %u before the endpoint's write of its marker to 0x%08x "
+              "(%u marker(s) seen)", msi_mark_msis, msi_mark_addr, msi_mark_n);
     }
 }
 
@@ -1014,14 +1067,36 @@ static int PcieCapDw(void)
     return -1;
 }
 
+// The MSI Capability's first DW, likewise; -1 if none (an endpoint that
+// generates no interrupts needs none, 6.1.4)
+static int MsiCapDw(void)
+{
+    if (!cfg_seen[0x0d])
+    {
+        return -1;
+    }
+    uint32_t ptr = cfg_first[0x0d] & 0xfc;
+    for (int n = 0; n < 48 && ptr >= 0x40 && cfg_seen[ptr / 4]; n++)
+    {
+        if ((cfg_first[ptr / 4] & 0xff) == 0x05)
+        {
+            return ptr / 4;
+        }
+        ptr = (cfg_first[ptr / 4] >> 8) & 0xfc;
+    }
+    return -1;
+}
+
 // Read-only and RW1C bits per DW (7.5.1, 7.8): the IDs, Class Code,
 // Subsystem IDs and Capabilities Pointer DWs; in Command/Status the reserved
 // bits, Capabilities List, 66 MHz, Fast Back-to-Back, DEVSEL; Latency Timer
-// and Header Type; the PCIe Capabilities, Device and Link Capabilities.
+// and Header Type; the PCIe Capabilities, Device and Link Capabilities; in
+// the MSI Capability its ID and pointer, Multiple Message Capable, 64-bit and
+// Per-Vector Masking Capable, and Message Address bits 1:0 (7.7).
 // RW1C: Status bits 15:11 and 8, Device Status bits 3:0
 static uint32_t CfgRoMask(const int k)
 {
-    int p = PcieCapDw();
+    int p = PcieCapDw(), m = MsiCapDw();
     switch (k)
     {
     case 0x00: case 0x02: case 0x0b: case 0x0d:
@@ -1031,6 +1106,14 @@ static uint32_t CfgRoMask(const int k)
     case 0x03:
         return 0x00ffff00;
     default:
+        if (m >= 0 && k == m)
+        {
+            return 0x018effff;
+        }
+        if (m >= 0 && k == m + 1)
+        {
+            return 0x00000003;
+        }
         return (p >= 0 && (k == p || k == p + 1 || k == p + 3)) ? 0xffffffff : 0;
     }
 }
@@ -1151,6 +1234,30 @@ static void CfgWritten(const Req &r)
     if (k == 1 && (r.be & 1))
     {
         ep_bme = (r.wdata >> 2) & 1;
+    }
+    // MSI: Enable and Multiple Message Enable, the Message Address and Data
+    int m = MsiCapDw();
+    if (m >= 0)
+    {
+        bool b64 = (cfg_first[m] >> 23) & 1;
+        if (k == m && (r.be & 4))
+        {
+            msi_en  = (r.wdata >> 16) & 1;
+            msi_mme = (r.wdata >> 20) & 7;
+        }
+        else if (k == m + 1 && r.be == 0xf)
+        {
+            msi_addr     = (msi_addr & ~0xffffffffull) | (r.wdata & ~3u);
+            msi_addr_set = true;
+        }
+        else if (k == m + 2 && b64 && r.be == 0xf)
+        {
+            msi_addr = (msi_addr & 0xffffffffull) | ((uint64_t)r.wdata << 32);
+        }
+        else if (k == m + (b64 ? 3 : 2) && (r.be & 3) == 3)
+        {
+            msi_data = r.wdata & 0xffff;
+        }
     }
     int pc = PcieCapDw();
     if ((k == 1 && (r.be & 2)) || (pc >= 0 && k == pc + 2 && (r.be & 1)))
@@ -1339,6 +1446,17 @@ static void CfgReport(void)
                           speed <= max_speed && (int)width == chk_width && width <= max_width,
               "Link Capabilities 0x%08x (Gen%u x%u), Link Status 0x%04x (Gen%u x%u), the link Gen%u x%u", lcap, max_speed,
               max_width, lsta, speed, width, cfg_first_speed[p + 4], chk_width);
+    }
+
+    // The MSI Capability, if any: its first reads (reset values), 7.7
+    int m = MsiCapDw();
+    if (m >= 0 && cfg_seen[m + 1])
+    {
+        uint32_t ctl = cfg_first[m] >> 16;
+        Check(R_CFG_MSI_CAP, ((ctl >> 1) & 7) <= 5 && !(ctl & 1) && !((ctl >> 4) & 7) && !(ctl & 0xfe00) &&
+                             !(cfg_first[m + 1] & 3),
+              "Message Control 0x%04x (Multiple Message Capable %u, Enable %u, Multiple Message Enable %u), "
+              "Message Address 0x%08x", ctl, (ctl >> 1) & 7, ctl & 1, (ctl >> 4) & 7, cfg_first[m + 1]);
     }
 
     // The extended capability chain from 100h
@@ -2498,6 +2616,19 @@ void ChkIdleTimeout(const uint64_t ns)
         Check(R_PL_IDLE_TO, ns + CHK_IDLE_TO_EARLY_NS >= CHK_IDLE_TO_NS && ns <= CHK_IDLE_TO_NS + CHK_IDLE_TO_LATE_NS,
               "the endpoint's TS1s %.3f us after Recovery.Idle began: its timeout is 2000 us", ns / 1000.0);
     }
+}
+
+void ChkMsiExpect(const uint32_t addr)
+{
+    msi_mark_on   = true;
+    msi_mark_addr = addr;
+    msi_mark_n    = 0;
+    msi_mark_msis = 0;
+}
+
+unsigned ChkMsiSeen(void)
+{
+    return msi_seen;
 }
 
 void ChkEpDma(unsigned *reqs, unsigned *np_left)

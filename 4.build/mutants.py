@@ -41,8 +41,9 @@ BFM = Path(__file__).resolve().parents[1]
 EXCLUDES = ['.git', 'obj', 'work', 'xsim.dir', 'build_artifacts', '*.fst', '*.vcd']
 TIMEOUT_S = 3600
 
-# Edits: (role, anchor, insert, where). role: 'ep' (the --ep file) or 'ltssm'
-# (the BFM's 3.sw/ltssm/ltssm.c); anchor: a regex that must match one line;
+# Edits: (role, anchor, insert, where). role: 'ep' (the --ep file), 'ltssm'
+# (the BFM's 3.sw/ltssm/ltssm.c) or 'msi' (the BFM's 3.sw/a7rc/ep_msi.h, the
+# endpoint model's MSI doorbell); anchor: a regex that must match one line;
 # where: 'after' that line, 'before' it, or 'replace' the match.
 # The 'ep' anchors are in every endpoint model: link training starts
 # (InitLink or InitLinkGen), flow control is set up (initFc), the idle loop.
@@ -110,6 +111,14 @@ MUTANTS = [
     # Flow control
     ('fc-update', 'FC.UPDATE-PERIOD', None, [
         ('ep', EP_FC, '    HoldFc(50000, node);   // MUTANT: no UpdateFC for 50000 ticks (100 us at Gen2)', 'after')]),
+    # MSI (the endpoint model's doorbell, ep_msi.h)
+    ('tl-msi', 'TL.MSI', None, [
+        ('msi', r'^        pcie->memWrite\(EP_MSI_MARKER, mark, 4, 0, rid, SEND\);$',
+         '        // MUTANT: the marker after the MSI', 'replace'),
+        ('msi', r'^        pcie->memWrite\(addr, msg, 4, 0, rid, SEND\);$',
+         '        pcie->memWrite(EP_MSI_MARKER, mark, 4, 0, rid, SEND);   // MUTANT', 'after')]),
+    ('tl-msi-en', 'TL.MSI', None, [
+        ('msi', re.escape('(ctl & 0x00010000) && '), '/* MUTANT: MSI Enable ignored */ ', 'replace')]),
 ]
 
 
@@ -139,7 +148,8 @@ def run(mutant, cfg):
     subprocess.run(['rsync', '-a', '--delete', '--delete-excluded'] + [f'--exclude={e}' for e in EXCLUDES] +
                    [f'{cfg.root}/', f'{d}/repo/'], check=True)
     sim = d / 'repo' / cfg.sim
-    files = {'ep': sim / cfg.ep, 'ltssm': d / 'repo' / cfg.bfm / '3.sw' / 'ltssm' / 'ltssm.c'}
+    files = {'ep': sim / cfg.ep, 'ltssm': d / 'repo' / cfg.bfm / '3.sw' / 'ltssm' / 'ltssm.c',
+             'msi': d / 'repo' / cfg.bfm / '3.sw' / 'a7rc' / 'ep_msi.h'}
     for role, anchor, insert, where in edits:
         err = edit(files[role], anchor, insert, where)
         if err:

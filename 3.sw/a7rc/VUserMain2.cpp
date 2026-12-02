@@ -55,6 +55,8 @@ extern "C"
 #include "a7rc_check.h"
 #define EP_DMA_CONSTANTS_ONLY
 #include "ep_dma.h"
+#define EP_MSI_CONSTANTS_ONLY
+#include "ep_msi.h"
 
 
 // ---- Artix-7 RC profile -------------------------------------------------
@@ -235,6 +237,7 @@ enum
     S_GAP_NONE, S_GAP_RANDOM, S_BURST, S_OUT_MAX, S_UR_NP, S_UR_P, S_VDM1, S_ERR_CLR, S_ECRC, S_POISON, S_TC_ATTR, S_NAK, S_ACK_HOLD, S_ACK_SLOW, S_BURST_WR, S_BURST_ROUND, S_BAD_LCRC, S_DUP, S_BAD_DLLP,
     S_DROP, S_NULLIFY, S_SEQ_SKIP, S_BAD_ECRC, S_ACK_UNSENT, S_NAK_ACKS, S_REPLAY_NUM, S_BAD_DISP, S_BAD_CODE, S_EP_REQ, S_FC_HOLD,
     S_SPEED, S_RETRAIN, S_RETRAIN_SPEED, S_ERR_EN, S_MALFORMED, S_OVERFLOW, S_SOAK_RD, S_SOAK_WR, S_IDLE_TO,
+    S_MSI,
     S_NUM
 };
 
@@ -253,6 +256,7 @@ static const char *stim_name[S_NUM] =
     "Recovery at a random point", "... with a speed change", "error Messages enabled (Device Control)",
     "writes over Max_Payload_Size (Malformed)", "posted writes lost to an overflow",
     "soak: reads", "soak: writes", "Recovery.Idle without Idle data (IDLE_TO=1)",
+    "MSI doorbells (MSI)",
 };
 
 static unsigned stim[S_NUM];
@@ -681,6 +685,22 @@ static void CfgSweep(pcieModelClass *pcie)
             CfgSweepWr(pcie, ptr, 0xffffffff);
             CfgSweepWr(pcie, ptr + 4, 0xffffffff);
             CfgSweepWr(pcie, ptr + 12, 0xffffffff);
+            break;
+        }
+        ptr = (hdr[ptr / 4] >> 8) & 0xfc;
+    }
+
+    // The MSI Capability: its read-only bits written as ones, MSI Enable and
+    // Multiple Message Enable as read; Message Address all ones (bits 1:0
+    // read 0), then as read (CFG.RO)
+    ptr = hdr[0x0d] & 0xfc;
+    for (int n = 0; n < 48 && ptr >= 0x40; n++)
+    {
+        if ((hdr[ptr / 4] & 0xff) == 0x05)
+        {
+            CfgSweepWr(pcie, ptr, hdr[ptr / 4] | 0x018effff);
+            CfgSweepWr(pcie, ptr + 4, 0xffffffff);
+            CfgSweepWr(pcie, ptr + 4, hdr[ptr / 4 + 1]);
             break;
         }
         ptr = (hdr[ptr / 4] >> 8) & 0xfc;
@@ -1469,6 +1489,116 @@ static void Dma(pcieModelClass *pcie)
     }
 }
 
+//-------------------------------------------------------------
+// Msi()
+//
+// The tester (not A7RC=1): the endpoint's MSI (6.1.4). The RC programs the
+// MSI Capability (Message Address and Data, MSI Enable) and rings the
+// doorbell (ep_msi.h): the endpoint writes a marker to the RC's memory, then
+// sends its MSI. First one ring, the RC waiting for its MSI. Then the RC
+// rings MSI_BURST times back to back and holds its UpdateFCs for 20 us: two
+// posted TLPs each, more than the RC's posted header credits
+// (A7RC_P_HDR_CR), so markers wait in the endpoint for credits, and each MSI
+// must stay behind its marker (2.4.1). Then MSI Enable off and the doorbell
+// once more: no MSI may follow. The checker judges (TL.MSI, CFG.MSI-CAP,
+// TL.REQ-BME); an endpoint without the doorbell builds with -DA7RC_NO_MSI.
+//-------------------------------------------------------------
+
+#define MSI_BURST             20
+#define MSI_WAIT_NS           300000
+#define MSI_MARK(_i)          (0x4d530000u | (_i))
+
+// Rings doorbell slot 'slot' with 'mark', the marker the endpoint writes back
+static void MsiRing(pcieModelClass *pcie, const uint32_t bar0, const unsigned slot, const uint32_t mark)
+{
+    PktData_t buf[4] = {(PktData_t)(mark >> 24), (PktData_t)((mark >> 16) & 0xff), (PktData_t)((mark >> 8) & 0xff),
+                        (PktData_t)(mark & 0xff)};    // big-endian
+    pcie->memWrite(bar0 + EP_MSI_DOORBELL + 4 * (slot % EP_MSI_SLOTS), buf, 4, tx_tag++ & 0x1f, FW_REQUESTER_ID, SEND);
+    stim[S_MSI]++;
+}
+
+static void Msi(pcieModelClass *pcie)
+{
+    // The MSI Capability
+    uint32_t ptr = CfgSweepRd(pcie, 0x34) & 0xfc, ctl = 0;
+    for (int n = 0; n < 48 && ptr >= 0x40; n++)
+    {
+        ctl = CfgSweepRd(pcie, ptr);
+        if ((ctl & 0xff) == 0x05)
+        {
+            break;
+        }
+        ptr = (ctl >> 8) & 0xfc;
+    }
+    if (ptr < 0x40 || (ctl & 0xff) != 0x05)
+    {
+        VPrint("**** ERROR: RC model: no MSI Capability (build with -DA7RC_NO_MSI for an endpoint without MSI)\n");
+        errors++;
+        return;
+    }
+    bool     b64  = (ctl >> 23) & 1;
+    uint32_t bar0 = bar_base[0] ? bar_base[0] : FW_WINDOW_BASE;
+    uint32_t cmd  = CfgSweepRd(pcie, CFG_COMMAND);
+    CfgSweepWr(pcie, CFG_COMMAND, (cmd & 0xffff) | 0x6);   // Memory Space and Bus Master Enable
+    CfgSweepWr(pcie, ptr + 4, EP_MSI_ADDR);
+    if (b64)
+    {
+        CfgSweepWr(pcie, ptr + 8, 0);
+    }
+    CfgSweepWr(pcie, ptr + (b64 ? 12 : 8), EP_MSI_DATA);
+    CfgSweepWr(pcie, ptr, (ctl & ~0x00700000u) | 0x00010000);   // MSI Enable, one vector
+
+    ChkMsiExpect(EP_MSI_MARKER);
+    int tick = (GetLinkSpeed(rc_node) == 2) ? 2 : 4;
+    for (unsigned round = 0; round < 2; round++)
+    {
+        unsigned n    = round ? MSI_BURST : 1;
+        unsigned seen = ChkMsiSeen();
+        for (unsigned i = 0; i < n; i++)
+        {
+            MsiRing(pcie, bar0, i, MSI_MARK(round * 0x100 + i));
+        }
+        // The hold after the rings: the RC's own writes are out before it
+        // starves the endpoint, so the two never wait on each other
+        if (round)
+        {
+            FaultMark("the RC holds its UpdateFCs; MSI doorbells back to back");
+            HoldFc(20000 / tick, rc_node);
+            stim[S_FC_HOLD]++;
+        }
+        uint64_t t0 = GetLinkTimeNs(rc_node);
+        while (ChkMsiSeen() < seen + n && GetLinkTimeNs(rc_node) < t0 + MSI_WAIT_NS)
+        {
+            LinkIdle(100, rc_node);
+        }
+        LinkIdle(1000, rc_node);                   // an MSI too many would come now
+        if (ChkMsiSeen() != seen + n)
+        {
+            VPrint("**** ERROR: RC model: %u doorbell(s), %u MSI(s) within %u us\n", n, ChkMsiSeen() - seen,
+                   MSI_WAIT_NS / 1000);
+            errors++;
+            break;
+        }
+    }
+
+    // MSI Enable off: the doorbell sends nothing (TL.MSI: no write to the
+    // Message Address with MSI Enable 0)
+    CfgSweepWr(pcie, ptr, ctl & ~0x00710000u);
+    unsigned seen = ChkMsiSeen();
+    MsiRing(pcie, bar0, 0, MSI_MARK(0x200));
+    uint64_t t0 = GetLinkTimeNs(rc_node);
+    while (GetLinkTimeNs(rc_node) < t0 + 20000)
+    {
+        LinkIdle(100, rc_node);
+    }
+    if (ChkMsiSeen() != seen)
+    {
+        VPrint("**** ERROR: RC model: an MSI after MSI Enable was cleared\n");
+        errors++;
+    }
+    CfgSweepWr(pcie, CFG_COMMAND, cmd & 0xffff);
+}
+
 // A tag no request has outstanding; with all 32 in use, the link runs on
 // until a Completion frees one
 static int FreeTag(void)
@@ -2084,6 +2214,9 @@ extern "C" void VUserMain2(int node)
         Faults(pcie);
 #ifndef A7RC_NO_DMA                      // another project's endpoint without DMA
         Dma(pcie);
+#endif
+#ifndef A7RC_NO_MSI                      // another project's endpoint without the MSI doorbell
+        Msi(pcie);
 #endif
         IdleTimeout(pcie);               // make IDLE_TO=1; off by default
         Speed(pcie);
