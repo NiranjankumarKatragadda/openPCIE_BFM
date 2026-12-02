@@ -6,20 +6,35 @@
 import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import Lock, RisingEdge
-from cocotb.utils import get_sim_steps
 from cocotbext.pcie.core import RootComplex
-from cocotbext.pcie.core.port import SimPort
+from cocotbext.pcie.core.dllp import Dllp, DllpType
 from cocotbext.pcie.core.tlp import Tlp, TlpType
 from cocotbext.pcie.core.utils import PcieId
 
 
-class TlDllSimPort(SimPort):
+class TlDllLink:
     def __init__(self, dut, rp):
         self.dut = dut
         self.rp = rp
-        super().__init__(fc_init=[[32, 256, 32, 256, 32, 256]] * 8)
+        self.port_delay = 0
         self._rx_lock = Lock()
-        self.rx_handler = self._to_dut
+
+    async def ext_recv(self, pkt):
+        if isinstance(pkt, Dllp):
+            if pkt.type in (
+                DllpType.INIT_FC1_P,
+                DllpType.INIT_FC1_NP,
+                DllpType.INIT_FC1_CPL,
+                DllpType.INIT_FC2_P,
+                DllpType.INIT_FC2_NP,
+                DllpType.INIT_FC2_CPL,
+            ):
+                reply = Dllp(pkt)
+                reply.hdr_fc = 64
+                reply.data_fc = 512
+                await self.rp.downstream_port.ext_recv(reply)
+            return
+        await self._to_dut(pkt)
 
     async def _to_dut(self, pkt):
         async with self._rx_lock:
@@ -68,11 +83,11 @@ async def trn_bar0_responder(dut, mem, dev_id):
             val = int(dut.trn_rd_o.value)
             dw_hi = (val >> 32) & 0xFFFFFFFF
             dw_lo = val & 0xFFFFFFFF
-            buf.extend(dw_hi.to_bytes(4, "little"))
+            buf.extend(dw_hi.to_bytes(4, "big"))
             eof = int(dut.trn_reof_o.value)
             rem = int(dut.trn_rrem_o.value)
             if not eof or rem:
-                buf.extend(dw_lo.to_bytes(4, "little"))
+                buf.extend(dw_lo.to_bytes(4, "big"))
             if eof:
                 tlp = Tlp.unpack(bytes(buf))
                 offset = tlp.address & 0xFFF
@@ -84,9 +99,11 @@ async def trn_bar0_responder(dut, mem, dev_id):
                     payload = bytes(mem[offset : offset + nbytes])
                     cpl = Tlp.create_completion_data_for_tlp(tlp, dev_id)
                     cpl.set_data(payload)
+                    cpl.byte_count = nbytes
+                    cpl.lower_address = tlp.address & 0x7F
                     cpl_raw = cpl.pack()
                     dws = [
-                        int.from_bytes(cpl_raw[4 * k : 4 * k + 4], "little")
+                        int.from_bytes(cpl_raw[4 * k : 4 * k + 4], "big")
                         for k in range(len(cpl_raw) // 4)
                     ]
                     n_beats = (len(dws) + 1) // 2
@@ -137,8 +154,8 @@ async def test_enum_and_bar0_rw(dut):
             dut.fc_valid_i.value = 1
             dut.fc_pkt_type_i.value = pt
             dut.fc_class_i.value = fc_cls
-            dut.fc_hdr_i.value = 32
-            dut.fc_data_i.value = 256
+            dut.fc_hdr_i.value = 64
+            dut.fc_data_i.value = 512
             await RisingEdge(dut.clk)
     dut.dl_state_i.value = 3  # DL_ACTIVE
     dut.fc_valid_i.value = 0
@@ -150,15 +167,14 @@ async def test_enum_and_bar0_rw(dut):
 
     rc = RootComplex()
     rp = rc.make_port()
-    ep_port = TlDllSimPort(dut, rp)
-    rp.downstream_port.connect(ep_port)
-    rp.downstream_port.max_latency_timer_steps = get_sim_steps(1, "us")
-    ep_port.max_latency_timer_steps = get_sim_steps(1, "us")
-    cocotb.start_soon(ep_port.run_dut_tx_monitor())
+    ep_link = TlDllLink(dut, rp)
+    rp.downstream_port.other = ep_link
+    cocotb.start_soon(ep_link.run_dut_tx_monitor())
 
     await rc.enumerate()
     ep = rc.find_device((1, 0, 0))
     assert ep is not None, "Endpoint not discovered during enumeration"
+    await rc.config_write(ep.pcie_id, 0x04, b"\x06\x00\x00\x00")
     bar0 = ep.bar[0] & ~0xF
     assert bar0 != 0, "BAR0 not assigned"
 
