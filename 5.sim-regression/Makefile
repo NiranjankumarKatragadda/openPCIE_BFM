@@ -73,6 +73,11 @@ ACK    ?=
 START_US ?=
 export A7RC_START_US = $(START_US)
 export A7RC_ACK_TICKS = $(ACK)
+
+# MPS: Max_Payload_Size the RC sets, 128 or 256 bytes, at most what the endpoint
+# supports (default: 256 for odd seeds, 128 for even ones)
+MPS ?=
+export A7RC_MPS = $(MPS)
 RUN_US ?= $(if $(filter 1,$(IDLE_TO)),6000,2000)
 WAVES  ?= 0
 IFACE  ?= pipe

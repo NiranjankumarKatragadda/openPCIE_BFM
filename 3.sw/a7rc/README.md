@@ -45,6 +45,7 @@ The model drives the endpoint and judges what comes back, which no open-source p
 | `Burst()` | tester | `BURST` posted 1-DW writes back to back (`make BURST=N`, default 64, 0 skips it; as a hardware write burst), paced only by the endpoint's posted credits, then the span read back (`TL.ORDER`). Its throughput is a probe line | done |
 | `Burst()`: rounds | tester | `make BURST_ROUNDS=R`: R rounds of the burst, each but the last followed by a checked read; a flood as on a hardware test (16 writes × 8 rounds, 64 × 32) | done |
 | Ack delay | tester and literal | `make ACK=N`: the RC Acks N symbol times after a TLP (default the profile's, 92 at x1, 64 at x4), a slower host; past the Ack latency limit (`ACK=1000`) the endpoint must replay | done; issue 70 open on the pcieVHost endpoint |
+| Max_Payload_Size | tester | the RC sets 256 bytes, if the endpoint supports it, for odd seeds, and keeps the default, 128, for even ones; `make MPS=128` or `256` sets it. `Mix()`, the checker's payload limit, the Ack latency and the replay timer's window (Tables 3-4 to 3-7) follow it | done |
 | Start-up offset | tester and literal | the RC stays electrically idle 0 to 100 µs after reset, by seed (none for seed 1), before it trains: the endpoint waits in Detect, as when a host rescans a card already up. `make START_US=N` sets it | done |
 | `Unsupported()` | tester | IO read and write, MRdLk, a read and a write outside the BARs, a Type 1 Configuration Read, Vendor-Defined Messages Type 0 (UR) and Type 1 (dropped silently); Device Status cleared first, then checked after each group: set after a UR, kept by a 0, cleared by a 1, still clear after the Type 1 message; then an ordinary read | done |
 | `Odd()` | tester | a write and a read with ECRC (TD 1); a poisoned write, then its read; a poisoned Configuration Write (UR, Interrupt Line unchanged); the error status; reads with Traffic Class 1-7 and Relaxed Ordering / No Snoop | done |
@@ -67,7 +68,7 @@ The model drives the endpoint and judges what comes back, which no open-source p
 |---|---|---|
 | `TL.FMT-TYPE` | 2.2.1, 1.3.2.2 | Fmt/Type defined; Message routing an endpoint may use; no I/O request from a PCI Express Endpoint (a Legacy Endpoint may) |
 | `TL.RSVD` | 2.2.1 | reserved header bits 0; TH, IDO, AT 0 (not enabled) |
-| `TL.LENGTH` | 2.2.2, 2.2.7 | Length matches the payload; payload <= MPS (128 B), read <= MRRS (512 B) |
+| `TL.LENGTH` | 2.2.2, 2.2.7 | Length matches the payload; payload <= MPS (128 or 256 B, as the RC set it), read <= MRRS (512 B) |
 | `TL.ECRC` | 2.7.1 | no ECRC from the endpoint: without AER its generation is off, also on Completions to requests with ECRC |
 | `TL.POISON` | 2.7.2.2 | EP 1 only on a TLP with data (poisoning data is legal) |
 | `TL.REQ-ID` | 2.2.6.2 | the endpoint's requests carry its captured bus/device |

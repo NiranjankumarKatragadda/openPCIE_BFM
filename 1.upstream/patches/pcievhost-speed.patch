@@ -322,7 +322,7 @@
      this->dlfsr = DEFAULTLFSRVALUE;
 --- a/src/pcie.h
 +++ b/src/pcie.h
-@@ -178,6 +178,26 @@
+@@ -178,6 +178,30 @@
  #define MAX_RAW_PKT_SIZE                  4125
  #define NULLACK                           9999
  
@@ -345,11 +345,15 @@
 +#define REPLAY_TIMER_GEN2                 864
 +#define REPLAY_TIMER_GEN1_X4              219
 +#define REPLAY_TIMER_GEN2_X4              372
++#define REPLAY_TIMER_256_GEN1             1248    // Max_Payload_Size 256
++#define REPLAY_TIMER_256_GEN2             1401
++#define REPLAY_TIMER_256_GEN1_X4          354
++#define REPLAY_TIMER_256_GEN2_X4          507
 +
  #define FC_POST                           0
  #define FC_NONPOST                        1
  #define FC_CMPL                           2
-@@ -331,6 +351,9 @@
+@@ -331,6 +355,9 @@
  }
  
  #define GET_DLLP_SEQ(_PKT) ((((_PKT)[DLLP_SEQ_OFFSET] & LO_NIBBLE_MASK) << 8) | ((_PKT)[DLLP_SEQ_OFFSET+1]))
@@ -359,7 +363,7 @@
  
  #define GET_TLP_TYPE(_PKT)    ((_PKT)[TLP_TYPE_BYTE_OFFSET] & BYTE_MASK)
  #define GET_TLP_LENGTH_RAW(_PKT)  ((((_PKT)[TLP_LENGTH_OFFSET] & 0x3) << 8) | ((_PKT)[TLP_LENGTH_OFFSET+1] & BYTE_MASK))
-@@ -396,6 +419,11 @@
+@@ -396,6 +423,11 @@
  typedef void (*callback_t)(pPkt_t, int, void *);
  typedef void (*os_callback_t)(int, int, pTS_t, void *);
  
@@ -371,7 +375,7 @@
  enum config_e {
      CONFIG_FC_HDR_RATE                         = 0,
      CONFIG_FC_DATA_RATE,
-@@ -556,6 +584,19 @@
+@@ -556,6 +588,19 @@
  EXTERN void       WaitForCompletionN      (const uint32_t count,          const int node);
  EXTERN void       InitialisePcie          (const callback_t    cb_func, void *usrptr, const int node);
  EXTERN void       RegisterOsCallback      (const os_callback_t cb_func, const int node);
@@ -391,7 +395,7 @@
  EXTERN uint32_t   GetCycleCount           (const int node);
  EXTERN void       ConfigurePcie           (const config_t type, const int value, const int node);
  
-@@ -569,6 +610,16 @@
+@@ -569,6 +614,17 @@
  EXTERN void       PcieSeed                (const uint32_t seed, const int node);
  EXTERN void       SetTxEnabled            (const int      node);
  EXTERN void       SetTxDisabled           (const int      node);
@@ -402,6 +406,7 @@
 +EXTERN int        GetFaults               (const int      node);   // openPCIE: the faults armed, not yet fired
 +EXTERN void       SetOsMonitor            (const os_callback_t cb_func, void *usrptr, const int node);
 +EXTERN void       HoldFc                  (const int      ticks, const int node);
++EXTERN void       SetMaxPayload           (const int      bytes, const int node);   // openPCIE: Max_Payload_Size, for a model without a Device Control
 +EXTERN void       SetTxFcIgnore           (const bool     on,    const int node);   // openPCIE: send past the partner's credits
 +EXTERN void       SendDuplicate           (const int      node);
 +EXTERN uint32_t   GetCompleterId          (const int      node);
@@ -449,7 +454,7 @@
  
      // Ordered set and Training sequence reception state
      LinkEventCount_t linkevent;
-@@ -261,6 +286,36 @@
+@@ -261,6 +286,37 @@
      bool             draining_queue;
      bool             tx_disabled;
  
@@ -481,12 +486,13 @@
 +
 +    // openPCIE: no UpdateFC before this cycle (HoldFc())
 +    uint32_t         fc_hold_until;
++    int              max_payload;                 // openPCIE: SetMaxPayload(), bytes; 0: 128, or Device Control's
 +    bool             tx_fc_ignore;                // openPCIE: SetTxFcIgnore(): send past the partner's credits
 +
  } PcieModelState_t, *pPcieModelState_t;
  
  // -------------------------------------------------------------------------
-@@ -287,6 +342,7 @@
+@@ -287,6 +343,7 @@
  void        AddPktToQueue        (const pPcieModelState_t const state, const pPkt_t const packet);
  void        AddPktToQueueDelay   (const pPcieModelState_t const state, const pPkt_t const packet);
  void        ExtractPhyInput      (const pPcieModelState_t const state, const uint32_t* const rawlinkin);
@@ -551,7 +557,7 @@
  // -------------------------------------------------------------------------
  // SendPacket()
  //
-@@ -59,6 +70,184 @@
+@@ -59,6 +70,191 @@
  //
  // -------------------------------------------------------------------------
  
@@ -709,8 +715,15 @@
 +        // value (legal at Gen2 x1: +100%; not at x4, whose table is lower)
 +        bool     a7x1  = TS_SKP_A7RC(node) && this->LinkWidth == 1;
 +        bool     x4    = this->LinkWidth == 4;   // the wrapper's width: the link's, here
-+        uint32_t timer = (GetLinkSpeed(node) == 2) ? (a7x1 ? 2 * REPLAY_TIMER_GEN1 : x4 ? REPLAY_TIMER_GEN2_X4 : REPLAY_TIMER_GEN2)
-+                                                   : (x4 ? REPLAY_TIMER_GEN1_X4 : REPLAY_TIMER_GEN1);
++        bool     gen2  = GetLinkSpeed(node) == 2;
++        // by Max_Payload_Size, 128 or 256: the endpoint's Device Control,
++        // else SetMaxPayload()'s
++        bool     big   = unacked && (this->ur_reg ? ((ReadConfigSpace(this->ur_reg, node) >> 5) & 7) != 0 : this->max_payload > 128);
++        uint32_t gen1t = big ? (x4 ? REPLAY_TIMER_256_GEN1_X4 : REPLAY_TIMER_256_GEN1)
++                             : (x4 ? REPLAY_TIMER_GEN1_X4 : REPLAY_TIMER_GEN1);
++        uint32_t gen2t = big ? (x4 ? REPLAY_TIMER_256_GEN2_X4 : REPLAY_TIMER_256_GEN2)
++                             : (x4 ? REPLAY_TIMER_GEN2_X4 : REPLAY_TIMER_GEN2);
++        uint32_t timer = !gen2 ? gen1t : a7x1 ? 2 * gen1t : gen2t;
 +        if (!unacked)
 +        {
 +            this->replay_running = false;
@@ -736,7 +749,7 @@
  void SendPacket(const int node)
  {
      int lanes = 0, idx = 0;
-@@ -84,40 +273,33 @@
+@@ -84,40 +280,33 @@
  
      this->draining_queue = true;
  
@@ -799,7 +812,7 @@
  
          // If we've ACk/NAKs to send, insert to front of send list
          if (this->nak_to_send_p != NULL && ((GetCycleCount(node) - this->nak_to_send_p->TimeStamp) > usrconf->AckRate))
-@@ -163,13 +345,48 @@
+@@ -163,13 +352,48 @@
      }
  
      // Main output packet loop
@@ -849,7 +862,7 @@
              {
                  sdp_output = (this->send_p->data[idx] == SDP);
              }
-@@ -180,20 +397,111 @@
+@@ -180,20 +404,111 @@
                  LinkOut[lanes] = PAD;
              }
              // If nothing to send (and not padding), output IDLE
@@ -964,7 +977,7 @@
  
              // Last lane
              if (lanes == (this->LinkWidth-1))
-@@ -222,7 +530,22 @@
+@@ -222,7 +537,22 @@
              // At end of packet move to next unless padding
              if (this->send_p)
              {
@@ -988,7 +1001,7 @@
                  {
                      // At the end of the packet output DLLP/TLP to display
                      if (this->send_p->data[0] == SDP)
-@@ -233,16 +556,110 @@
+@@ -233,16 +563,110 @@
                      {
                          DispTl(this, this->send_p, false);
                      }
@@ -1100,7 +1113,7 @@
  
      // If acknowledges disabled, then delete all the packets
      // on the queue---the user code is responsible for retries
-@@ -360,7 +777,7 @@
+@@ -360,7 +784,7 @@
      // any packets on queue (that do have space), or idle if queue empty
      if (!this->usrconf.DisableFc)
      {
@@ -1109,7 +1122,7 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_POST],
                               this->flwcntl.FlowCntlDataCredits[0][FC_POST],
-@@ -482,7 +899,7 @@
+@@ -482,7 +906,7 @@
  
      if (!this->usrconf.DisableFc)
      {
@@ -1118,7 +1131,7 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_NONPOST],
                               this->flwcntl.FlowCntlDataCredits[0][FC_NONPOST],
-@@ -628,6 +1045,8 @@
+@@ -628,6 +1052,8 @@
      SET_CPL_CID(cid, pkt_p);
      SET_CPL_RID(rid, pkt_p);
      SET_CPL_STATUS(status, pkt_p);
@@ -1127,7 +1140,7 @@
      SET_CPL_BYTE_COUNT(status ? 4 : CalcByteCount(rlength, fbe, lbe), pkt_p);
      SET_CPL_LOW_ADDR(status ? 0 : (addr | CalcLoAddr(fbe)) & 0x7f, pkt_p);
      SET_DLLP_SEQ(this->seq, pkt_p);
-@@ -658,7 +1077,7 @@
+@@ -658,7 +1084,7 @@
  
      if (!this->usrconf.DisableFc)
      {
@@ -1136,7 +1149,7 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_CMPL],
                               this->flwcntl.FlowCntlDataCredits[0][FC_CMPL],
-@@ -787,7 +1206,7 @@
+@@ -787,7 +1213,7 @@
  
      if (!this->usrconf.DisableFc)
      {
@@ -1145,7 +1158,7 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_NONPOST],
                               this->flwcntl.FlowCntlDataCredits[0][FC_NONPOST],
-@@ -895,7 +1314,7 @@
+@@ -895,7 +1321,7 @@
  
      if (!this->usrconf.DisableFc)
      {
@@ -1154,7 +1167,7 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_NONPOST],
                               this->flwcntl.FlowCntlDataCredits[0][FC_NONPOST],
-@@ -1012,7 +1431,7 @@
+@@ -1012,7 +1438,7 @@
  
      if (!this->usrconf.DisableFc)
      {
@@ -1163,7 +1176,7 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_NONPOST],
                               this->flwcntl.FlowCntlDataCredits[0][FC_NONPOST],
-@@ -1123,7 +1542,7 @@
+@@ -1123,7 +1549,7 @@
  
      if (!this->usrconf.DisableFc)
      {
@@ -1172,7 +1185,7 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_NONPOST],
                               this->flwcntl.FlowCntlDataCredits[0][FC_NONPOST],
-@@ -1301,7 +1720,7 @@
+@@ -1301,7 +1727,7 @@
  
      if (!this->usrconf.DisableFc)
      {
@@ -1181,7 +1194,7 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_POST],
                               this->flwcntl.FlowCntlDataCredits[0][FC_POST],
-@@ -1374,7 +1793,7 @@
+@@ -1374,7 +1800,7 @@
  
      // If no Ack pending, or requested Ack is higher than current sequence, generate
      // a new packet and set Ack pointer to it
@@ -1190,7 +1203,7 @@
      {
  
          // Free up space for superseded Ack
-@@ -1458,12 +1877,14 @@
+@@ -1458,12 +1884,14 @@
  
      // If no Nak pending, or requested Nak is lowest sequence, generate
      // a new packet and set NAK pointer to it
@@ -1207,7 +1220,7 @@
              CheckFree(this->nak_to_send_p->data);
              CheckFree(this->nak_to_send_p);
          }
-@@ -1571,7 +1992,53 @@
+@@ -1571,7 +1999,53 @@
      packet->Retry = 0;
      packet->ByteCount = 8;
  
@@ -1262,7 +1275,7 @@
  
      if (!queue)
      {
-@@ -1734,7 +2201,7 @@
+@@ -1734,7 +2208,7 @@
          for (lanes = 0; lanes < this->LinkWidth; lanes++)
          {
              LinkOut[sequence][lanes] = (sequence == 0) ? COM : Type;
@@ -1271,7 +1284,7 @@
                                      lanes, this->LinkWidth, node), lanes != this->LinkWidth-1, node);
  
              // When the last OS symbol is being output, display the OS
-@@ -1836,7 +2303,9 @@
+@@ -1836,7 +2310,9 @@
              }
              else if (sequence == TS_DATA_RATE_SEQ)
              {
@@ -1282,7 +1295,7 @@
              }
              else if (sequence == TS_CONTROL_SEQ)
              {
-@@ -1847,7 +2316,7 @@
+@@ -1847,7 +2323,7 @@
                  LinkOut[sequence][lanes] = identifier;
              }
  
@@ -1291,7 +1304,7 @@
                                                             lanes, this->LinkWidth, node), lanes != this->LinkWidth-1, node);
  
              // When the last TS symbol is being output, display the TS
-@@ -1869,6 +2338,14 @@
+@@ -1869,6 +2345,14 @@
      }
  
      this->draining_queue = old_draining_state;
@@ -1306,7 +1319,7 @@
  }
  
  void SendTs (const int identifier, const int lane_num, const int link_num, const int n_fts, const int control, const bool is_gen2, const int node)
-@@ -2050,6 +2527,55 @@
+@@ -2050,6 +2534,55 @@
  }
  
  // -------------------------------------------------------------------------
@@ -1362,7 +1375,7 @@
  // ResetEventCount()
  //
  // Clear count for each lane for give OS/TS type. Returns
-@@ -2491,6 +3017,37 @@
+@@ -2491,6 +3024,37 @@
  }
  
  // -------------------------------------------------------------------------
@@ -1400,7 +1413,7 @@
  // SetTxDisabled()
  //
  // -------------------------------------------------------------------------
-@@ -2511,6 +3068,153 @@
+@@ -2511,6 +3075,166 @@
  }
  
  // -------------------------------------------------------------------------
@@ -1437,6 +1450,19 @@
 +int GetFaults (const int node)
 +{
 +    return this->fault;
++}
++
++// -------------------------------------------------------------------------
++// SetMaxPayload()
++//
++// openPCIE: Max_Payload_Size in bytes, 128 (the default) or 256, for a model
++// with no Device Control of its own, as a Root Complex: its replay timer's
++// limit follows it (Tables 3-4/3-5). An endpoint's follows its Device Control
++// -------------------------------------------------------------------------
++
++void SetMaxPayload (const int bytes, const int node)
++{
++    this->max_payload = bytes;
 +}
 +
 +// -------------------------------------------------------------------------

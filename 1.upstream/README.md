@@ -39,6 +39,7 @@ Functionality upstream pcieVHost does not have, or has and we dropped, all in ou
 | Data Link receive rules | `pcie_utils.c` | NEXT_RCV_SEQ: duplicates Acked and dropped, a gap Naked once (3.5.3.1) |
 | Replay timer, REPLAY_NUM | `pcie.c` | replays without a Nak; a replay without the DLLPs already sent; on REPLAY_NUM's rollover the link retrains (`RetrainLink()`), and the replay waits for it (3.5.2.1): the node's user code must idle in `LinkIdle()`, which runs the retraining |
 | Credit starvation | `HoldFc()`, `pcie.c` (its gate in `pcie_utils.c`) | no UpdateFC for a while: the partner runs out of credits and must wait (2.6.1) |
+| Max_Payload_Size 256 | the replay timer, `pcie.c`; `SetMaxPayload()` for a model without a Device Control, as the RC | the timer's limit by Max_Payload_Size, 128 or 256 (Tables 3-4/3-5); it was 128's always, so a model at 256 replayed too soon |
 | Past the partner's credits | `SetTxFcIgnore()`, `pcie.c`: TLPs sent without waiting for credits, still counted; the receive side's flow control stays on (`CONFIG_DISABLE_FC` stops both) | the tester's `Overflow()`: a partner's Receiver Overflow (2.6.1.2) |
 | CRS after reset | `SetCfgCrs()`, `pcie.c` (its answer in `pcie_utils.c`) | an endpoint answers its first Configuration Requests with CRS, the request not carried out: one seed in four, one or two (2.3.1); the RC retries, `TL.CRS` checks it |
 | Requester ID | `GetCompleterId()`, `pcie.c` | the bus and device captured from Configuration Writes, for a node's own requests (2.2.6.2) |

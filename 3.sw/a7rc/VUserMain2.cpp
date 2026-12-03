@@ -836,6 +836,45 @@ static int DevCtlDw(pcieModelClass *pcie)
     return 0;
 }
 
+// Max_Payload_Size, as a host sets it: the largest both sides take, 256 bytes at
+// most here. make MPS=N (A7RC_MPS, 128 or 256) asks for less; by default the odd
+// seeds ask for 256, the even ones keep Device Control's default, 128
+#define MPS_MAX               256
+
+static uint32_t a7rc_mps      = 128;          // in use, both ways
+static uint32_t a7rc_mps_want = 128;
+
+// The longest replay timer limit, Gen2 x1 (Table 3-5), in symbol times: for waits
+static uint32_t RplSym(void)
+{
+    return (a7rc_mps > 128) ? REPLAY_TIMER_256_GEN2 : REPLAY_TIMER_GEN2;
+}
+
+static void SetMps(pcieModelClass *pcie)
+{
+    int dc = DevCtlDw(pcie);
+    if (!dc || a7rc_mps_want == 128)
+    {
+        return;
+    }
+    uint32_t sup = 128u << (CfgSweepRd(pcie, dc - 4) & 7);        // Device Capabilities
+    uint32_t mps = (sup < a7rc_mps_want) ? sup : a7rc_mps_want;
+    if (mps != 128)
+    {
+        // Device Status comes with it: read once no replay is under way, with
+        // late Acks (make ACK=N), so that the checker can judge it
+        LinkIdle(4 * RplSym() + a7rc_ack_ticks, rc_node);
+        uint32_t v = CfgSweepRd(pcie, dc);
+        CfgSweepWr(pcie, dc, (v & 0x0000ff1f) | (1 << 5));        // Device Status written 0: kept
+        a7rc_mps = mps;
+        ChkMps(mps);
+        SetMaxPayload(mps, rc_node);
+        LinkIdle(4 * RplSym() + a7rc_ack_ticks, rc_node);
+        Check("Max_Payload_Size 256 set", (CfgSweepRd(pcie, dc) >> 5) & 7, 1);
+    }
+    VPrint("===> RC model: Max_Payload_Size %u bytes, the endpoint supports %u (make MPS=N)\n", a7rc_mps, sup);
+}
+
 // Device Control: Correctable, Non-Fatal, Fatal and UR Reporting Enable on,
 // the rest kept; Device Status written 0 (RW1C: kept). The endpoint sends
 // its error Messages from now on (TL.ERR-MSG). Returns its Max_Payload_Size
@@ -1246,13 +1285,13 @@ static void Faults(pcieModelClass *pcie)
     FaultReads(pcie, 4, "a read around a Nak");
     stim[S_NAK]++;
 
-    // Acks held past the replay timer (Gen2 864 symbols): replays
+    // Acks held past the replay timer (Gen2 864 symbols, 1401 at MPS 256): replays
     FaultMark("the RC holds its Acks");
-    pcie->configurePcie(CONFIG_ENABLE_ACK, 3 * REPLAY_TIMER_GEN2);
+    pcie->configurePcie(CONFIG_ENABLE_ACK, 3 * RplSym());
     FaultReads(pcie, 2, "a read with the Acks held");
-    LinkIdle(3 * REPLAY_TIMER_GEN2, rc_node);   // the Completions are in: hold their Acks on
+    LinkIdle(3 * RplSym(), rc_node);   // the Completions are in: hold their Acks on
     pcie->configurePcie(CONFIG_ENABLE_ACK, a7rc_ack_ticks);
-    LinkIdle(4 * REPLAY_TIMER_GEN2, rc_node);
+    LinkIdle(4 * RplSym(), rc_node);
     stim[S_ACK_HOLD]++;
 
     // A bad LCRC on the next request (the replay is good)
@@ -1265,11 +1304,11 @@ static void Faults(pcieModelClass *pcie)
     // A request sent again after its Ack: a duplicate, to Ack and drop
     InjectFault(FAULT_TX_DUP, rc_node);
     FaultReads(pcie, 1, "a read later sent again");
-    LinkIdle(2 * REPLAY_TIMER_GEN2, rc_node);
+    LinkIdle(2 * RplSym(), rc_node);
     FaultMark("the RC sends a TLP again after its Ack");
     ChkFault(FAULT_TX_DUP);
     SendDuplicate(rc_node);
-    LinkIdle(2 * REPLAY_TIMER_GEN2, rc_node);
+    LinkIdle(2 * RplSym(), rc_node);
     stim[S_DUP]++;
 
     // A bad CRC on the next DLLP (an Ack or an UpdateFC)
@@ -1277,7 +1316,7 @@ static void Faults(pcieModelClass *pcie)
     ChkFault(FAULT_TX_BAD_DLLP);
     InjectFault(FAULT_TX_BAD_DLLP, rc_node);
     FaultReads(pcie, 2, "a read around a bad DLLP");
-    LinkIdle(4 * REPLAY_TIMER_GEN2, rc_node);
+    LinkIdle(4 * RplSym(), rc_node);
     stim[S_BAD_DLLP]++;
 
     // The endpoint's next TLP lost, as if its STP or END were hit: no Ack, no
@@ -1330,22 +1369,22 @@ static void Faults(pcieModelClass *pcie)
     // all (DL.REPLAY, DL.REPLAY-ORDER). First an idle gap, so that the
     // endpoint's late TLPs (its ERR_FATAL Message after the Ack above) are
     // out and Acked, and the TLP Naked is the read's Completion
-    LinkIdle(4 * REPLAY_TIMER_GEN2, rc_node);
+    LinkIdle(4 * RplSym(), rc_node);
     FaultMark("the RC Naks the endpoint's next TLP with its own number");
     InjectFault(FAULT_RX_NAK_SAME, rc_node);
     FaultReads(pcie, 1, "a read whose Completion is Naked with its own number");
-    LinkIdle(4 * REPLAY_TIMER_GEN2, rc_node);
+    LinkIdle(4 * RplSym(), rc_node);
     stim[S_NAK_ACKS]++;
 
     // Acks held through four replay timeouts: REPLAY_NUM rolls over, and the
     // endpoint retrains the link before its 4th replay (3.5.2.1,
     // DL.REPLAY-NUM); 10 timers, for a timer up to twice the table's
     FaultMark("the RC holds its Acks through four replays");
-    pcie->configurePcie(CONFIG_ENABLE_ACK, 10 * REPLAY_TIMER_GEN2);
+    pcie->configurePcie(CONFIG_ENABLE_ACK, 10 * RplSym());
     FaultReads(pcie, 1, "a read with the Acks held through a retraining");
-    LinkIdle(10 * REPLAY_TIMER_GEN2, rc_node);
+    LinkIdle(10 * RplSym(), rc_node);
     pcie->configurePcie(CONFIG_ENABLE_ACK, a7rc_ack_ticks);
-    LinkIdle(4 * REPLAY_TIMER_GEN2, rc_node);
+    LinkIdle(4 * RplSym(), rc_node);
     stim[S_REPLAY_NUM]++;
 
 #ifdef SIM_SERIAL
@@ -1432,7 +1471,7 @@ static void Overflow(pcieModelClass *pcie)
         pcie->memWrite(bar_base[0] + 4 * i, buf, 4, 0, FW_REQUESTER_ID, SEND);
     }
     SetTxFcIgnore(false, rc_node);
-    LinkIdle(4 * REPLAY_TIMER_GEN2, rc_node);
+    LinkIdle(4 * RplSym(), rc_node);
     unsigned lost = 0;
     for (uint32_t i = 0; i < n; i++)
     {
@@ -2112,7 +2151,6 @@ static void IdleTimeout(pcieModelClass *pcie)
 #define MIX_COUNT             64              // the default; make MIX=N (A7RC_MIX), read at run time
 #define MIX_MAX_OUT          32              // tags 0-31: Extended Tag Field off
 #define MIX_GAP_MAX_TICKS     500             // up to 2 us at Gen1
-#define MIX_MPS_BYTES         128             // the RC leaves Device Control at its defaults
 #define MIX_MRRS_BYTES        512
 
 static int mix_count = MIX_COUNT;
@@ -2139,10 +2177,10 @@ static void Mix(pcieModelClass *pcie)
     {
         int      b    = bars[k];
         uint32_t span = (bar_size[b] < EP_SCRATCH_BYTES) ? bar_size[b] : EP_SCRATCH_BYTES;
-        for (uint32_t off = 0; off < span; off += MIX_MPS_BYTES)
+        for (uint32_t off = 0; off < span; off += a7rc_mps)
         {
-            PktData_t buf[MIX_MPS_BYTES];
-            uint32_t  len = (span - off < MIX_MPS_BYTES) ? span - off : MIX_MPS_BYTES;
+            PktData_t buf[MPS_MAX];
+            uint32_t  len = (span - off < a7rc_mps) ? span - off : a7rc_mps;
             for (uint32_t i = 0; i < len; i++)
             {
                 buf[i] = Rand(256);
@@ -2173,7 +2211,7 @@ static void Mix(pcieModelClass *pcie)
         int      b    = bars[Rand(nbars)];
         uint32_t span = (bar_size[b] < EP_SCRATCH_BYTES) ? bar_size[b] : EP_SCRATCH_BYTES;
         bool     wr   = burst ? !Rand(4) : Rand(2);
-        uint32_t max  = wr ? MIX_MPS_BYTES : MIX_MRRS_BYTES;
+        uint32_t max  = wr ? a7rc_mps : MIX_MRRS_BYTES;
         max           = (max < span) ? max : span;
         uint32_t len  = 1 + Rand(max);
         uint32_t off  = (!(span & 0xfff) && !Rand(4)) ? span - len : Rand(span - len + 1);
@@ -2227,7 +2265,7 @@ static void Mix(pcieModelClass *pcie)
 
         if (wr)
         {
-            PktData_t buf[MIX_MPS_BYTES];
+            PktData_t buf[MPS_MAX];
             for (uint32_t i = 0; i < len; i++)
             {
                 buf[i] = Rand(256);
@@ -2402,6 +2440,15 @@ extern "C" void VUserMain2(int node)
         VPrint("===> RC model: soak of %d reads (make SOAK=N)\n", soak_count);
     }
 
+    const char *mps_env = getenv("A7RC_MPS");
+    a7rc_mps_want       = (mps_env && *mps_env) ? strtoul(mps_env, NULL, 10) : (seed & 1) ? 256 : 128;
+    if (a7rc_mps_want != 128 && a7rc_mps_want != 256)
+    {
+        VPrint("**** ERROR: RC model: make MPS=%u: 128 or 256\n", a7rc_mps_want);
+        errors++;
+        a7rc_mps_want = 128;
+    }
+
     // Burst()'s length (make BURST=N; 0 skips it)
     const char *burst_env = getenv("A7RC_BURST");
     burst_count           = burst_env ? (int)strtol(burst_env, NULL, 10) : BURST_COUNT;
@@ -2536,6 +2583,7 @@ extern "C" void VUserMain2(int node)
     if (result == RESULT_PASS)
     {
         CfgSweep(pcie);
+        SetMps(pcie);                    // make MPS=N
         Stress(pcie, FW_WINDOW_BASE);    // BAR0, as Firmware() checked
         Mix(pcie);
         Soak(pcie);                      // make SOAK=N; off by default

@@ -77,22 +77,42 @@ void CalcDllpCrc(PktData_t *dllp);
 // The link's width, x1 or x4: the wrapper's lanes (ChkInit())
 static int chk_width = 1;
 
-// Ack latency limit, Max_Payload_Size 128 bytes, in symbol times (3.5.3.1,
-// Tables 3-6/3-7, x1 or x4: no tolerance, unlike the replay timer), plus what
-// the spec has a measurement allow: a TLP already in progress (the largest,
-// CHK_TLP_MAX_SYM, striped over the lanes) and the Ack DLLP itself (8)
-#define CHK_TLP_MAX_SYM       ((152 + chk_width - 1) / chk_width)   // MPS 128: STP, 2 + 16 + 128 + 4, END
-#define CHK_ACK_LAT_GEN1_SYM  ((chk_width == 4 ? 73  : 237) + CHK_TLP_MAX_SYM + 8)
-#define CHK_ACK_LAT_GEN2_SYM  ((chk_width == 4 ? 124 : 288) + CHK_TLP_MAX_SYM + 8)
+// Max_Payload_Size, bytes: 128, Device Control's default, until the tester sets
+// 256 (ChkMps())
+static int chk_mps = 128;
 
-// The replay timer limit, Max_Payload_Size 128 bytes, in symbol times
-// (3.5.2.1, Tables 3-4/3-5, x1 or x4), -0%/+100%: an endpoint may replay a
-// TLP without a Nak once this long has passed since it sent it
-#define CHK_REPLAY_GEN1_SYM   (chk_width == 4 ? 219 : 711)
-#define CHK_REPLAY_GEN2_SYM   (chk_width == 4 ? 372 : 864)
-// Margin for the endpoint's replay: its late bound (twice the timer) allows
-// for the link's round trip and one TLP
-#define CHK_REPLAY_SLACK_NS   (CHK_LINK_RT_NS + CHK_TLP_MAX_SYM * 4)
+void ChkMps(const int bytes)
+{
+    chk_mps = bytes;
+}
+
+// Ack latency limit in symbol times (3.5.3.1, Tables 3-6/3-7: x1 or x4,
+// Max_Payload_Size 128 or 256)
+static int AckTable(const int gen)
+{
+    static const int sym[2][2][2] = {{{237, 288}, {73, 124}}, {{416, 467}, {118, 169}}};   // [256][x4][Gen2]
+    return sym[chk_mps == 256][chk_width == 4][gen == 2];
+}
+
+// The limit has no tolerance, unlike the replay timer, plus what the spec has a
+// measurement allow: a TLP already in progress (the largest, CHK_TLP_MAX_SYM,
+// striped over the lanes) and the Ack DLLP itself (8)
+#define CHK_TLP_MAX_SYM       ((24 + chk_mps + chk_width - 1) / chk_width)   // STP, 2 + 16 + MPS + 4, END
+#define CHK_ACK_LAT_GEN1_SYM  (AckTable(1) + CHK_TLP_MAX_SYM + 8)
+#define CHK_ACK_LAT_GEN2_SYM  (AckTable(2) + CHK_TLP_MAX_SYM + 8)
+
+// The replay timer limit in symbol times (3.5.2.1, Tables 3-4/3-5: three times
+// the Ack latency limit), -0%/+100%: an endpoint may replay a TLP without a Nak
+// once this long has passed since it sent it
+#define CHK_REPLAY_GEN1_SYM   (3 * AckTable(1))
+#define CHK_REPLAY_GEN2_SYM   (3 * AckTable(2))
+// The endpoint's own pipeline: an Ack or Nak through its receiver, and a TLP
+// through its transmitter (an FPGA's PIPE clock is slow: 12 clocks of 32 ns)
+#define CHK_EP_PIPE_NS        400
+// Margin for the endpoint's replay: its late bound (twice the timer) allows for
+// the link's round trip, that pipeline, and two TLPs, as a replay is timed at
+// its END: the one in progress when the timer runs out, and the replayed one
+#define CHK_REPLAY_SLACK_NS   (CHK_LINK_RT_NS + CHK_EP_PIPE_NS + 2 * CHK_TLP_MAX_SYM * 4)
 
 // The Ack latency limit in ns, for a TLP sent at Gen 'tx' and Acked at Gen 'now'
 #define CHK_ACK_LIMIT_NS(tx, now) ((((tx) == 2 && (now) == 2) ? CHK_ACK_LAT_GEN2_SYM * 2 : CHK_ACK_LAT_GEN1_SYM * 4) + CHK_LINK_RT_NS)
@@ -109,10 +129,9 @@ static int chk_width = 1;
 // UpdateFC for each finite type at least every 30 us, -0%/+50% (2.6.1.2)
 #define CHK_UPDATEFC_NS       45000
 
-// The RC model leaves Device Control at its defaults: Max_Payload_Size 128
-// bytes, Max_Read_Request_Size 512 bytes (7.8.4). An endpoint completer
-// splits reads on 128 bytes (2.3.1.1: the RCB of all but a Root Complex)
-#define CHK_MPS_BYTES         128
+// The RC model leaves Max_Read_Request_Size at its default, 512 bytes (7.8.4).
+// An endpoint completer splits reads on 128 bytes (2.3.1.1: the RCB of all but
+// a Root Complex)
 #define CHK_MRRS_BYTES        512
 #define CHK_RCB_BYTES         128
 
@@ -120,7 +139,7 @@ static int chk_width = 1;
 #define CHK_PRINT_MAX         10        // violations printed per rule
 #define CHK_SKP_MIN_SYM       1180      // SKP Ordered Set interval (4.2.7.1), on average
 #define CHK_SKP_MAX_SYM       1538
-#define CHK_SKP_GAP_SYM       (CHK_SKP_MAX_SYM + CHK_MPS_BYTES + 28)   // the longest gap a receiver takes (4.2.7.2)
+#define CHK_SKP_GAP_SYM       (CHK_SKP_MAX_SYM + chk_mps + 28)   // the longest gap a receiver takes (4.2.7.2)
 #define CHK_SKP_REC_SYM       (CHK_SKP_MAX_SYM + 32)   // ... an SKP due in Recovery: no packet there, the next TS boundary (4.2.7.1)
 #define CHK_LTSSM_DETECT      0         // GetLtssmState() (ltssm.c)
 #define CHK_LTSSM_POLLING     1
@@ -948,7 +967,7 @@ static void RxTlpHeader(const PktData_t *d, const uint32_t symbols, const uint32
     Check(R_RSVD, (H(d, 1) & 0x8f) == 0 && (H(d, 2) & 0x0c) == 0,
           "Fmt/Type 0x%02x: DW0 bytes 1-2 0x%02x%02x (reserved, IDO, TH, AT)", H(d, 0), H(d, 1), H(d, 2));
 
-    Check(R_LENGTH, symbols == lcrc_at + 5 && (!data || len * 4 <= CHK_MPS_BYTES) &&
+    Check(R_LENGTH, symbols == lcrc_at + 5 && (!data || len * 4 <= chk_mps) &&
                     !((type == 0x00 || type == 0x01) && !data && len * 4 > CHK_MRRS_BYTES),
           "Fmt/Type 0x%02x, Length %u DW, %u symbols to END (header: %u)", H(d, 0), data ? len : 0, symbols,
           lcrc_at + 5);
@@ -1806,7 +1825,7 @@ static void RxTlp(const pPkt_t pkt, const int edb)
         uint64_t sym   = (GetLinkSpeed(chk_node) == 2) ? 2 : 4;
         bool     soon  = ep_last_rpl >= 0 && L0Now() - ep_tx_ns[ep_last_rpl] <= CHK_LINK_RT_NS + 2 * CHK_TLP_MAX_SYM * sym;
         bool     go_on = soon && (seq == next || (NotBehind(seq, next, 4096) && NotBehind((ep_acked + 1) & 0xfff, seq, 4096)));
-        bool     fresh = L0Now() - ep_ack_ns <= CHK_LINK_RT_NS + CHK_TLP_MAX_SYM * sym;
+        bool     fresh = L0Now() - ep_ack_ns <= CHK_LINK_RT_NS + CHK_EP_PIPE_NS + CHK_TLP_MAX_SYM * sym;
         int      from  = fresh ? (ep_acked_prev + 1) & 0xfff : (ep_acked + 1) & 0xfff;
         if (!go_on)
         {
@@ -1897,7 +1916,7 @@ static void TxPkt(const pPkt_t pkt)
     uint32_t t = H(d, 0) & 0x1f, n = GET_TLP_LENGTH(d) ? GET_TLP_LENGTH(d) : 1024;
     bool malformed = (rc_fault_arm & CHK_FAULT_MALFORMED) && (H(d, 0) & TL_TYPE_WRITE);   // over MPS on purpose
     if (pkt->seq != DLLP_SEQ_ID && (t == 0x00 || t == 0x01) && !malformed &&
-        (((H(d, 0) & TL_TYPE_WRITE) ? n * 4 > CHK_MPS_BYTES : n * 4 > CHK_MRRS_BYTES) ||
+        (((H(d, 0) & TL_TYPE_WRITE) ? n * 4 > chk_mps : n * 4 > CHK_MRRS_BYTES) ||
          (GET_TLP_ADDRESS(d) & 0xffc) + n * 4 > 4096))
     {
         VPrint("**** ERROR: RC model self-check at %.3f us: its TLP %d, Fmt/Type 0x%02x, %u DW at 0x%llx: over MPS/MRRS or across 4 KB\n",

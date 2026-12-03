@@ -42,6 +42,9 @@
 // Starts checking the link of the model at 'node'; call after initialisePcie()
 void ChkInit(const int node);
 
+// Max_Payload_Size from now on, 128 or 256 bytes: the RC has set it in the endpoint's Device Control
+void ChkMps(const int bytes);
+
 // Prints the rule table; returns the number of violations
 int  ChkReport(void);
 
