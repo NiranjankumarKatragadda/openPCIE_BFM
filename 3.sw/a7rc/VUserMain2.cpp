@@ -237,7 +237,7 @@ enum
     S_GAP_NONE, S_GAP_RANDOM, S_BURST, S_OUT_MAX, S_UR_NP, S_UR_P, S_VDM1, S_ERR_CLR, S_ECRC, S_POISON, S_TC_ATTR, S_NAK, S_ACK_HOLD, S_ACK_SLOW, S_BURST_WR, S_BURST_ROUND, S_BAD_LCRC, S_DUP, S_BAD_DLLP,
     S_DROP, S_NULLIFY, S_SEQ_SKIP, S_BAD_ECRC, S_ACK_UNSENT, S_NAK_ACKS, S_REPLAY_NUM, S_BAD_DISP, S_BAD_CODE, S_EP_REQ, S_FC_HOLD,
     S_SPEED, S_RETRAIN, S_RETRAIN_SPEED, S_ERR_EN, S_MALFORMED, S_OVERFLOW, S_SOAK_RD, S_SOAK_WR, S_IDLE_TO,
-    S_MSI,
+    S_MSI, S_LITEPCIE,
     S_NUM
 };
 
@@ -256,7 +256,7 @@ static const char *stim_name[S_NUM] =
     "Recovery at a random point", "... with a speed change", "error Messages enabled (Device Control)",
     "writes over Max_Payload_Size (Malformed)", "posted writes lost to an overflow",
     "soak: reads", "soak: writes", "Recovery.Idle without Idle data (IDLE_TO=1)",
-    "MSI doorbells (MSI)",
+    "MSI doorbells (MSI)", "LitePCIe DMA buffers, each way",
 };
 
 static unsigned stim[S_NUM];
@@ -1599,6 +1599,331 @@ static void Msi(pcieModelClass *pcie)
     CfgSweepWr(pcie, CFG_COMMAND, cmd & 0xffff);
 }
 
+#ifdef EP_LITEPCIE_CSR
+//-------------------------------------------------------------
+// LitePcie()
+//
+// The tester (not A7RC=1), for an endpoint with LitePCIe's DMA
+// (EP_LITEPCIE_CSR in its usercode, litepcie_host.h): what LitePCIe's Linux
+// driver and litepcie_util dma_test do, on the RC's memory.
+//   - Probe: ctrl reset, the identifier, scratch; the PHY registers against
+//     the Command register, MSI Enable and Device Control.
+//   - Prog mode, Writer IRQs only: LP_BUFS buffers through Reader, loopback
+//     and Writer, an IRQ every LP_PER_IRQ. At its n-th MSI the first
+//     n * LP_PER_IRQ RX buffers must be in memory (2.4.1: the MSI after the
+//     data); after each loop status read, every buffer it counts (a
+//     Completion does not pass the posted writes before it).
+//   - Loop mode, both IRQs, as dma_test: the driver's start, its interrupt
+//     handler (vector, loop status, clear), LP_LOOPS passes, its stop. Then
+//     every RX buffer equals its TX buffer.
+//-------------------------------------------------------------
+
+#include "litepcie_host.h"
+
+#define LP_BUFS               8             // descriptors a table (dma_test: 256)
+#define LP_BUF_BYTES          512           // (dma_test: 8192)
+#define LP_PER_IRQ            2             // an IRQ every LP_PER_IRQ buffers (dma_test: 32)
+#define LP_LOOPS              3             // Loop mode passes, each way
+#define LP_TX_BASE            0x01000000u   // the RC's memory: the Reader's buffers
+#define LP_RX_BASE            0x02000000u   // the Writer's
+#define LP_POISON             0xdeadbeefu
+#define LP_WAIT_NS            1000000
+
+static uint32_t lp_csr = 0;                 // BAR0 + EP_LITEPCIE_CSR
+
+static uint32_t LpRd(pcieModelClass *pcie, const uint32_t off)
+{
+    uint32_t v = 0;
+    Request(pcie, TL_MRD32, lp_csr + off, 0, &v, 0, "LitePCIe register read");
+    return __builtin_bswap32(v);            // readl(): little-endian
+}
+
+static void LpWr(pcieModelClass *pcie, const uint32_t off, const uint32_t v)
+{
+    PktData_t buf[4] = {(PktData_t)(v & 0xff), (PktData_t)((v >> 8) & 0xff), (PktData_t)((v >> 16) & 0xff),
+                        (PktData_t)(v >> 24)};                       // writel(): little-endian
+    pcie->memWrite(lp_csr + off, buf, 4, tx_tag++ & 0x1f, FW_REQUESTER_ID, SEND);
+}
+
+static uint32_t LpPattern(const unsigned phase, const unsigned b, const unsigned w)
+{
+    return 0xa0000000u | (phase << 24) | (b << 16) | w;
+}
+
+static void LpFill(pcieModelClass *pcie, const unsigned phase)
+{
+    for (unsigned b = 0; b < LP_BUFS; b++)
+    {
+        for (unsigned w = 0; w < LP_BUF_BYTES / 4; w++)
+        {
+            pcie->writeRamWord(LP_TX_BASE + b * LP_BUF_BYTES + 4 * w, LpPattern(phase, b, w), 1);
+            pcie->writeRamWord(LP_RX_BASE + b * LP_BUF_BYTES + 4 * w, LP_POISON, 1);
+        }
+    }
+}
+
+// RX buffers 0.. in memory, as the Reader read them
+static unsigned LpRxDone(pcieModelClass *pcie, const unsigned phase)
+{
+    unsigned b = 0;
+    for (; b < LP_BUFS; b++)
+    {
+        for (unsigned w = 0; w < LP_BUF_BYTES / 4; w++)
+        {
+            if (pcie->readRamWord(LP_RX_BASE + b * LP_BUF_BYTES + 4 * w, 1) != LpPattern(phase, b, w))
+            {
+                return b;
+            }
+        }
+    }
+    return b;
+}
+
+// The driver's start of one engine (4.2 of the port spec): disable, table
+// reset, Prog mode, the descriptors, then Loop mode if 'loop', enable
+static void LpStart(pcieModelClass *pcie, const uint32_t eng, const uint32_t base, const bool loop, const bool irqs)
+{
+    const uint32_t b = LP_DMA0 + eng;
+    LpWr(pcie, b + LP_DMA_ENABLE, 0);
+    LpWr(pcie, b + LP_DMA_FLUSH, 1);
+    LpWr(pcie, b + LP_DMA_LOOP_PROG_N, 0);
+    for (unsigned i = 0; i < LP_BUFS; i++)
+    {
+        bool irq = irqs && (i % LP_PER_IRQ) == LP_PER_IRQ - 1;
+        LpWr(pcie, b + LP_DMA_TABLE_VALUE_HI, LP_DMA_LAST_DISABLE | (irq ? 0 : LP_DMA_IRQ_DISABLE) | LP_BUF_BYTES);
+        LpWr(pcie, b + LP_DMA_TABLE_VALUE_LO, base + i * LP_BUF_BYTES);
+        LpWr(pcie, b + LP_DMA_TABLE_WE, 0);
+    }
+    LpWr(pcie, b + LP_DMA_LOOP_PROG_N, loop ? 1 : 0);
+    LpWr(pcie, b + LP_DMA_ENABLE, 1);
+}
+
+// The driver's stop (4.4)
+static void LpStop(pcieModelClass *pcie, const uint32_t eng)
+{
+    const uint32_t b = LP_DMA0 + eng;
+    LpWr(pcie, b + LP_DMA_LOOP_PROG_N, 0);
+    LpWr(pcie, b + LP_DMA_FLUSH, 1);
+    LinkIdle(1000, rc_node);
+    LpWr(pcie, b + LP_DMA_ENABLE, 0);
+    LpWr(pcie, b + LP_DMA_FLUSH, 1);
+}
+
+// Buffers done, from a loop status. Loop mode: (count * table + index) + 1,
+// as the driver counts (the first one retired gives 0, 0). Prog mode: the
+// index counts every one retired
+static unsigned LpCount(const uint32_t ls)
+{
+    return (ls >> 16) * LP_BUFS + (ls & 0xffff) + 1;
+}
+
+static unsigned LpProgCount(const uint32_t ls)
+{
+    return (ls >> 16) * 0x10000u + (ls & 0xffff);
+}
+
+static void LitePcie(pcieModelClass *pcie)
+{
+    lp_csr = (bar_base[0] ? bar_base[0] : FW_WINDOW_BASE) + EP_LITEPCIE_CSR;
+    uint32_t cmd = CfgSweepRd(pcie, CFG_COMMAND);
+    CfgSweepWr(pcie, CFG_COMMAND, (cmd & 0xffff) | 0x6);   // Memory Space and Bus Master Enable
+
+    // ---- Probe ----
+    LpWr(pcie, LP_CTRL_RESET, 1);
+    LinkIdle(1000, rc_node);
+    char id[257];
+    unsigned n = 0;
+    for (; n < 256; n++)
+    {
+        id[n] = (char)(LpRd(pcie, LP_IDENTIFIER + 4 * n) & 0xff);
+        if (id[n] == 0)
+        {
+            break;
+        }
+    }
+    id[n] = 0;
+    VPrint("===> LitePCIe: identifier \"%s\"\n", id);
+    if (n == 0 || n == 256)
+    {
+        VPrint("**** ERROR: RC model: LitePCIe identifier: %s\n", n ? "no NUL in 256 bytes" : "empty");
+        errors++;
+    }
+    Check("LitePCIe scratch", LpRd(pcie, LP_CTRL_SCRATCH), LP_SCRATCH_RESET);
+    LpWr(pcie, LP_CTRL_SCRATCH, 0x5a5aa5a5u);
+    Check("LitePCIe scratch written", LpRd(pcie, LP_CTRL_SCRATCH), 0x5a5aa5a5u);
+
+    // MSI, as Msi() programs it; no markers here
+    uint32_t ptr = CfgSweepRd(pcie, 0x34) & 0xfc, ctl = 0;
+    for (int k = 0; k < 48 && ptr >= 0x40; k++)
+    {
+        ctl = CfgSweepRd(pcie, ptr);
+        if ((ctl & 0xff) == 0x05)
+        {
+            break;
+        }
+        ptr = (ctl >> 8) & 0xfc;
+    }
+    if (ptr < 0x40 || (ctl & 0xff) != 0x05)
+    {
+        VPrint("**** ERROR: RC model: LitePCIe: no MSI Capability\n");
+        errors++;
+        return;
+    }
+    bool b64 = (ctl >> 23) & 1;
+    CfgSweepWr(pcie, ptr + 4, EP_MSI_ADDR);
+    if (b64)
+    {
+        CfgSweepWr(pcie, ptr + 8, 0);
+    }
+    CfgSweepWr(pcie, ptr + (b64 ? 12 : 8), EP_MSI_DATA);
+    CfgSweepWr(pcie, ptr, (ctl & ~0x00700000u) | 0x00010000);
+    ChkMsiExpect(0);
+
+    // The PHY registers: link up, MSI and Bus Master Enable, MRRS and MPS at
+    // most what Device Control allows
+    uint32_t pc = CfgSweepRd(pcie, 0x34) & 0xfc, pcd = 0;
+    for (int k = 0; k < 48 && pc >= 0x40; k++)
+    {
+        pcd = CfgSweepRd(pcie, pc);
+        if ((pcd & 0xff) == 0x10)
+        {
+            break;
+        }
+        pc = (pcd >> 8) & 0xfc;
+    }
+    uint32_t dc   = (pc >= 0x40) ? CfgSweepRd(pcie, pc + 8) : 0;
+    uint32_t mps  = LpRd(pcie, LP_PHY_MAX_PAYLOAD), mrrs = LpRd(pcie, LP_PHY_MAX_REQUEST);
+    Check("LitePCIe link status [0]", LpRd(pcie, LP_PHY_LINK_STATUS) & 1, 1);
+    Check("LitePCIe MSI enable", LpRd(pcie, LP_PHY_MSI_ENABLE) & 1, 1);
+    Check("LitePCIe bus master enable", LpRd(pcie, LP_PHY_BUS_MASTER) & 1, 1);
+    if (mps < 128 || (mps & (mps - 1)) || mps > (128u << ((dc >> 5) & 7)) ||
+        mrrs < 128 || (mrrs & (mrrs - 1)) || mrrs > (128u << ((dc >> 12) & 7)))
+    {
+        VPrint("**** ERROR: RC model: LitePCIe MPS %u, MRRS %u bytes; Device Control 0x%04x\n", mps, mrrs, dc & 0xffff);
+        errors++;
+    }
+    VPrint("===> LitePCIe: MPS %u, MRRS %u bytes\n", mps, mrrs);
+    LpWr(pcie, LP_DMA0 + LP_DMA_LOOPBACK, 1);
+
+    // ---- Prog mode: the MSI after its data ----
+    LpFill(pcie, 1);
+    LpWr(pcie, LP_MSI_ENABLE, 1u << LP_WRITER_IRQ);
+    LpStart(pcie, LP_DMA_WRITER, LP_RX_BASE, false, true);
+    LpStart(pcie, LP_DMA_READER, LP_TX_BASE, false, false);
+    unsigned msis = 0, seen = ChkMsiSeen(), done = 0, w_cnt = 0;
+    uint64_t t0 = GetLinkTimeNs(rc_node);
+    while (w_cnt < LP_BUFS && GetLinkTimeNs(rc_node) < t0 + LP_WAIT_NS)
+    {
+        LinkIdle(10, rc_node);
+        if (ChkMsiSeen() == seen + msis)
+        {
+            continue;
+        }
+        msis = ChkMsiSeen() - seen;
+        done = LpRxDone(pcie, 1);
+        unsigned need = msis * LP_PER_IRQ;
+        if (done < ((need < LP_BUFS) ? need : LP_BUFS))
+        {
+            VPrint("**** ERROR: RC model: LitePCIe: MSI %u with %u RX buffer(s) in memory, %u expected\n", msis, done,
+                   need);
+            errors++;
+        }
+        uint32_t v = LpRd(pcie, LP_MSI_VECTOR);
+        if (v & (1u << LP_WRITER_IRQ))
+        {
+            w_cnt = LpProgCount(LpRd(pcie, LP_DMA0 + LP_DMA_WRITER + LP_DMA_LOOP_STATUS));
+            done  = LpRxDone(pcie, 1);
+            if (done < w_cnt)
+            {
+                VPrint("**** ERROR: RC model: LitePCIe: loop status says %u buffer(s), %u in memory\n", w_cnt, done);
+                errors++;
+            }
+        }
+        LpWr(pcie, LP_MSI_CLEAR, v);
+    }
+    Check("LitePCIe Prog mode: RX buffers", LpRxDone(pcie, 1), LP_BUFS);
+    Check("LitePCIe Prog mode: Reader loop status", LpProgCount(LpRd(pcie, LP_DMA0 + LP_DMA_READER + LP_DMA_LOOP_STATUS)),
+          LP_BUFS);
+    if (msis == 0 || msis > LP_BUFS / LP_PER_IRQ)
+    {
+        VPrint("**** ERROR: RC model: LitePCIe Prog mode: %u MSI(s), 1 to %u expected\n", msis, LP_BUFS / LP_PER_IRQ);
+        errors++;
+    }
+    VPrint("===> LitePCIe: Prog mode, %u buffers of %u bytes, %u MSI(s)\n", LP_BUFS, LP_BUF_BYTES, msis);
+    LpStop(pcie, LP_DMA_WRITER);
+    LpStop(pcie, LP_DMA_READER);
+    stim[S_LITEPCIE] += LP_BUFS;
+
+    // ---- Loop mode, as dma_test ----
+    LpFill(pcie, 2);
+    LpStart(pcie, LP_DMA_WRITER, LP_RX_BASE, true, true);
+    LpWr(pcie, LP_MSI_ENABLE, LpRd(pcie, LP_MSI_ENABLE) | (1u << LP_WRITER_IRQ));
+    LpStart(pcie, LP_DMA_READER, LP_TX_BASE, true, true);
+    LpWr(pcie, LP_MSI_ENABLE, LpRd(pcie, LP_MSI_ENABLE) | (1u << LP_READER_IRQ));
+    unsigned r_hw = 0, w_hw = 0, r_msi = 0, w_msi = 0;
+    msis = 0;
+    seen = ChkMsiSeen();
+    t0   = GetLinkTimeNs(rc_node);
+    while ((r_hw < LP_LOOPS * LP_BUFS || w_hw < LP_LOOPS * LP_BUFS) && GetLinkTimeNs(rc_node) < t0 + LP_WAIT_NS)
+    {
+        LinkIdle(10, rc_node);
+        if (ChkMsiSeen() == seen + msis)
+        {
+            continue;
+        }
+        msis = ChkMsiSeen() - seen;
+        uint32_t v = LpRd(pcie, LP_MSI_VECTOR) & LpRd(pcie, LP_MSI_ENABLE);    // the interrupt handler
+        if (v & (1u << LP_READER_IRQ))
+        {
+            unsigned c = LpCount(LpRd(pcie, LP_DMA0 + LP_DMA_READER + LP_DMA_LOOP_STATUS));
+            if (c < r_hw)
+            {
+                VPrint("**** ERROR: RC model: LitePCIe Reader count back from %u to %u\n", r_hw, c);
+                errors++;
+            }
+            r_hw = c;
+            r_msi++;
+        }
+        if (v & (1u << LP_WRITER_IRQ))
+        {
+            unsigned c = LpCount(LpRd(pcie, LP_DMA0 + LP_DMA_WRITER + LP_DMA_LOOP_STATUS));
+            if (c < w_hw)
+            {
+                VPrint("**** ERROR: RC model: LitePCIe Writer count back from %u to %u\n", w_hw, c);
+                errors++;
+            }
+            w_hw = c;
+            w_msi++;
+        }
+        LpWr(pcie, LP_MSI_CLEAR, v);
+    }
+    if (r_hw < LP_LOOPS * LP_BUFS || w_hw < LP_LOOPS * LP_BUFS || r_msi == 0 || w_msi == 0)
+    {
+        VPrint("===> LitePCIe: Reader enable 0x%x status 0x%08x level %u, Writer enable 0x%x status 0x%08x level %u, "
+               "MSI enable 0x%x vector 0x%x, %u RX buffers\n",
+               LpRd(pcie, LP_DMA0 + LP_DMA_READER + LP_DMA_ENABLE), LpRd(pcie, LP_DMA0 + LP_DMA_READER + LP_DMA_LOOP_STATUS),
+               LpRd(pcie, LP_DMA0 + LP_DMA_READER + LP_DMA_LEVEL), LpRd(pcie, LP_DMA0 + LP_DMA_WRITER + LP_DMA_ENABLE),
+               LpRd(pcie, LP_DMA0 + LP_DMA_WRITER + LP_DMA_LOOP_STATUS), LpRd(pcie, LP_DMA0 + LP_DMA_WRITER + LP_DMA_LEVEL),
+               LpRd(pcie, LP_MSI_ENABLE), LpRd(pcie, LP_MSI_VECTOR), LpRxDone(pcie, 2));
+        VPrint("**** ERROR: RC model: LitePCIe Loop mode: Reader %u, Writer %u buffers (%u expected), %u/%u IRQs\n",
+               r_hw, w_hw, LP_LOOPS * LP_BUFS, r_msi, w_msi);
+        errors++;
+    }
+    LpWr(pcie, LP_MSI_ENABLE, 0);
+    LpStop(pcie, LP_DMA_WRITER);
+    LpStop(pcie, LP_DMA_READER);
+    LinkIdle(5000, rc_node);
+    Check("LitePCIe Loop mode: RX buffers", LpRxDone(pcie, 2), LP_BUFS);
+    VPrint("===> LitePCIe: Loop mode, Reader %u, Writer %u buffers, %u MSI(s) (Reader %u, Writer %u)\n", r_hw, w_hw,
+           msis, r_msi, w_msi);
+    stim[S_LITEPCIE] += w_hw;
+
+    LpWr(pcie, LP_DMA0 + LP_DMA_LOOPBACK, 0);
+    CfgSweepWr(pcie, ptr, ctl & ~0x00710000u);    // MSI Enable off
+    CfgSweepWr(pcie, CFG_COMMAND, cmd & 0xffff);
+}
+#endif
+
 // A tag no request has outstanding; with all 32 in use, the link runs on
 // until a Completion frees one
 static int FreeTag(void)
@@ -2217,6 +2542,9 @@ extern "C" void VUserMain2(int node)
 #endif
 #ifndef A7RC_NO_MSI                      // another project's endpoint without the MSI doorbell
         Msi(pcie);
+#endif
+#ifdef EP_LITEPCIE_CSR                   // an endpoint with LitePCIe's DMA (usercode)
+        LitePcie(pcie);
 #endif
         IdleTimeout(pcie);               // make IDLE_TO=1; off by default
         Speed(pcie);

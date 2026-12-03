@@ -2620,7 +2620,7 @@ void ChkIdleTimeout(const uint64_t ns)
 
 void ChkMsiExpect(const uint32_t addr)
 {
-    msi_mark_on   = true;
+    msi_mark_on   = (addr != 0);
     msi_mark_addr = addr;
     msi_mark_n    = 0;
     msi_mark_msis = 0;
