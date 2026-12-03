@@ -2243,10 +2243,18 @@ static void Mix(pcieModelClass *pcie)
     }
 
     // every read completed, also those still queued for credits at the loop's end
+    // (the wait starts again with each Completion: an endpoint that serves them
+    // in firmware needs milliseconds for all 32)
     uint64_t sent_ns = GetLinkTimeNs(rc_node);
+    int      left    = nbusy();
     while (nbusy() && GetLinkTimeNs(rc_node) < sent_ns + FW_CPL_TIMEOUT_NS)
     {
         LinkIdle(1, rc_node);
+        if (nbusy() != left)
+        {
+            left    = nbusy();
+            sent_ns = GetLinkTimeNs(rc_node);
+        }
     }
     if (nbusy())
     {
