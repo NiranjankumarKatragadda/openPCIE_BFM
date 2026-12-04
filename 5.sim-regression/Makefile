@@ -41,6 +41,9 @@
 # LOCK_TO 1: a disturbed link: a Recovery in which the RC never sends 8 good TS1
 #        in a row; after 24 ms the endpoint must go from Recovery.RcvrLock to
 #        Configuration, LinkUp held; RUN_US 30000 (default 0, off), read at run time
+# NO_SKP 1: the RC sends no SKP Ordered Set in L0; after 128 us the endpoint
+#        must go to Recovery by itself. Optional in the spec, and the endpoint
+#        here does not, so it fails (default 0, off), read at run time
 # BURST  the tester's posted burst: N 1-DW writes back to back (default 64;
 #        0 skips it), read at run time
 # BURST_ROUNDS  R rounds of the burst, each read back (default 1)
@@ -70,6 +73,8 @@ SOAK   ?= 0
 IDLE_TO ?= 0
 LOCK_TO ?= 0
 export A7RC_LOCK_TO = $(LOCK_TO)
+NO_SKP ?= 0
+export A7RC_NO_SKP = $(NO_SKP)
 BURST  ?= 64
 export A7RC_BURST = $(BURST)
 BURST_ROUNDS ?= 1

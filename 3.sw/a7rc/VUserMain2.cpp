@@ -237,7 +237,7 @@ enum
     S_GAP_NONE, S_GAP_RANDOM, S_BURST, S_OUT_MAX, S_UR_NP, S_UR_P, S_VDM1, S_ERR_CLR, S_ECRC, S_POISON, S_TC_ATTR, S_NAK, S_ACK_HOLD, S_ACK_SLOW, S_BURST_WR, S_BURST_ROUND, S_BAD_LCRC, S_DUP, S_BAD_DLLP,
     S_DROP, S_NULLIFY, S_SEQ_SKIP, S_BAD_ECRC, S_ACK_UNSENT, S_NAK_ACKS, S_REPLAY_NUM, S_BAD_DISP, S_BAD_CODE, S_EP_REQ, S_FC_HOLD,
     S_SPEED, S_RETRAIN, S_RETRAIN_SPEED, S_ERR_EN, S_MALFORMED, S_OVERFLOW, S_SOAK_RD, S_SOAK_WR, S_STREAM_WR, S_STREAM_RD, S_STREAM_HOLD, S_IDLE_TO,
-    S_MSI, S_LITEPCIE, S_LINK_CNT, S_LOCK_TO,
+    S_MSI, S_LITEPCIE, S_LINK_CNT, S_LOCK_TO, S_NO_SKP,
     S_NUM
 };
 
@@ -256,7 +256,7 @@ static const char *stim_name[S_NUM] =
     "Recovery at a random point", "... with a speed change", "error Messages enabled (Device Control)",
     "writes over Max_Payload_Size (Malformed)", "posted writes lost to an overflow",
     "soak: reads", "soak: writes", "stream: writes", "stream: reads", "stream: reads, the Acks held", "Recovery.Idle without Idle data (IDLE_TO=1)",
-    "MSI doorbells (MSI)", "LitePCIe DMA buffers, each way", "link counters compared", "Recovery.RcvrLock disturbed for 24 ms (LOCK_TO=1)",
+    "MSI doorbells (MSI)", "LitePCIe DMA buffers, each way", "link counters compared", "Recovery.RcvrLock disturbed for 24 ms (LOCK_TO=1)", "SKP Ordered Sets stopped (NO_SKP=1)",
 };
 
 static unsigned stim[S_NUM];
@@ -2268,6 +2268,60 @@ static void LockTimeout(pcieModelClass *pcie)
 }
 
 //-------------------------------------------------------------
+// NoSkp()
+//
+// make NO_SKP=1 (A7RC_NO_SKP, read at run time; off by default: an endpoint
+// need not do it): the RC sends no SKP Ordered Set in L0, as if its signal had
+// gone bad. After 128 us the endpoint may infer Electrical Idle (Table 4-6) and
+// go to Recovery by itself (4.2.6.5); here it must. The link then works again
+//-------------------------------------------------------------
+
+#define NO_SKP_MIN_NS   121000          // 128 us, less the time since the last one
+#define NO_SKP_MAX_NS   145000
+#define NO_SKP_GIVE_UP  300000
+
+static void NoSkp(pcieModelClass *pcie)
+{
+    const char *env = getenv("A7RC_NO_SKP");
+    if (!env || strtol(env, NULL, 10) == 0)
+    {
+        return;
+    }
+    FaultMark("the RC sends no SKP Ordered Set");
+    pcie->configurePcie(CONFIG_DISABLE_SKIPS, 0);
+    uint64_t from_ns = GetLinkTimeNs(rc_node);
+    uint64_t rec_ns  = GetLinkRecoveryNs(rc_node);
+    while (GetLinkRecoveryNs(rc_node) == rec_ns && GetLinkTimeNs(rc_node) < from_ns + NO_SKP_GIVE_UP)
+    {
+        LinkIdle(1, rc_node);
+    }
+    uint64_t took = GetLinkTimeNs(rc_node) - from_ns - (GetLinkRecoveryNs(rc_node) - rec_ns);
+    pcie->configurePcie(CONFIG_ENABLE_SKIPS, A7RC_SKP_INTERVAL);
+    if (GetLinkRecoveryNs(rc_node) == rec_ns)
+    {
+        VPrint("**** ERROR: RC model: no SKP Ordered Set for %.0f us, and the endpoint stays in L0\n", took / 1e3);
+        errors++;
+    }
+    else
+    {
+        VPrint("===> RC model: the endpoint went to Recovery %.1f us after the RC's last SKP Ordered Sets\n", took / 1e3);
+        if (took < NO_SKP_MIN_NS || took > NO_SKP_MAX_NS)
+        {
+            VPrint("**** ERROR: RC model: 128 us expected (4.2.6.5, Table 4-6)\n");
+            errors++;
+        }
+    }
+    stim[S_NO_SKP]++;
+    int tags[2];
+    for (int i = 0; i < 2; i++)
+    {
+        tags[i] = FreeTag();
+        pcie->memRead(bar_base[0] + 0x10, 4, tags[i], FW_REQUESTER_ID, SEND);
+    }
+    WaitTags(tags, 2, "the Recovery without SKP Ordered Sets");
+}
+
+//-------------------------------------------------------------
 // Mix()
 //
 // The tester (not A7RC=1): the BARs filled, then mix_count memory writes and reads at random to the
@@ -2898,6 +2952,7 @@ extern "C" void VUserMain2(int node)
 #endif
         IdleTimeout(pcie);               // make IDLE_TO=1; off by default
         LockTimeout(pcie);               // make LOCK_TO=1; off by default
+        NoSkp(pcie);                     // make NO_SKP=1; off by default
         Speed(pcie);
         Retrain(pcie);
 #ifdef EP_LINK_COUNTERS                  // an endpoint with our link counters (a7rc_ep.h)
