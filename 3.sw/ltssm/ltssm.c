@@ -203,6 +203,13 @@ static uint64_t ltssm_rec_ns         [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] =
 // how long after it began the partner's TS1s came, 0 if none (GetLtssmIdleToNs())
 static bool     ltssm_idle_withhold  [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = false};
 static uint64_t ltssm_idle_to_ns     [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = 0};
+// The next Recovery.RcvrLock never sends 4 good TS1 in a row, so that a partner
+// that misses a bad one (next to an SKP Ordered Set, say) still gets no 8
+// (SetLtssmLockBreak()), and how long after it began the partner's TS1s had no
+// Link number, 0 if never (GetLtssmLockToNs())
+#define LOCK_BREAK_TS1               4
+static bool     ltssm_lock_break     [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = false};
+static uint64_t ltssm_lock_to_ns     [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = 0};
 
 // Link time (openPCIE): ns up to the symbol clock tick ltssm_time_tick, for
 // GetLinkTimeNs(). A tick is 4 ns at Gen1, 2 ns at Gen2
@@ -663,6 +670,7 @@ static int Configuration(const int active_lanes, const int gen, const int target
 
     if (!ltssm_disable_disp_state[node]) VPrint("---> Configuration exit to L0 (node %d)\n", node);
     ltssm_idle_to_rlock[node] = false;
+    SetTxEnabled(node);     // openPCIE: held since a Recovery that came this way
 
     // L0: clear the TS counts LinkIdle() watches
     ResetEventCount(TS1_ID, node);
@@ -786,7 +794,7 @@ static int Recovery (const int gen, const int target_state, const int node)
 
     const bool rc    = (ltssm_profile[node] == LTSSM_PROFILE_ARTIX7_RC);
     int  sc_count, idle_ns;
-    bool sc, locked, to_speed;
+    bool sc, locked, to_speed, seen = false;
     int  more = 0;
     uint64_t entry_ns = GetLinkTimeNs(node);
     bool     told     = false;
@@ -798,6 +806,44 @@ static int Recovery (const int gen, const int target_state, const int node)
     SetTxDisabled(node);
 
     ltssm_rec_ns[node] = GetLinkTimeNs(node);
+
+    // openPCIE: a disturbed link (SetLtssmLockBreak()): every LOCK_BREAK_TS1th
+    // TS1 has a wrong Link number, so the partner never gets its 8 in a row. Its
+    // RcvrLock times out after 24 ms, and as it got good ones, to Configuration,
+    // not Detect (4.2.6.4.1): it sends TS1 with PAD. We go there too; LinkUp
+    // holds, so the link is as it was. None by twice the timeout: to Detect
+    if (ltssm_lock_break[node])
+    {
+        ltssm_lock_break[node] = false;
+        ltssm_lock_to_ns[node] = 0;
+        timeout = RECOVERY_RCVRLOCK_TO_US * SYMCLK_TICKS_PER_US(ltssm_cur_gen[node]) / TS_TICKS;
+        if (!ltssm_disable_disp_state[node]) VPrint("---> Recovery Lock, the TS1s broken (node %d)\n", node);
+        ResetEventCount(TS1_ID, node);
+        for (i = 0; i < 2 * timeout && !ltssm_lock_to_ns[node]; i++)
+        {
+            SendTsGen(TS1_ID, ENABLE_LANENUMS, ltssm_linknum[node] ^ (i % LOCK_BREAK_TS1 == LOCK_BREAK_TS1 - 1), ltssm_n_fts[node],
+                      ltssm_ts_ctl[node], ltssm_rate[node], node);
+            ReadEventCount(TS1_ID, ts1_count, node);
+            if (ts1_count[0])
+            {
+                ts_status = GetTS(0, node);
+                if (ts_status.linknum == PAD)
+                {
+                    ltssm_lock_to_ns[node] = GetLinkTimeNs(node) - ltssm_rec_ns[node];
+                }
+                ResetEventCount(TS1_ID, node);
+            }
+        }
+        if (!ltssm_disable_disp_state[node]) VPrint("---> Recovery Lock, the TS1s broken: the partner %s (node %d)\n",
+                                                    ltssm_lock_to_ns[node] ? "sends PAD, to Configuration" : "stayed, to Detect", node);
+        if (ltssm_lock_to_ns[node])
+        {
+            return LTSSM_CONFIG;        // TLPs and DLLPs held until L0
+        }
+        SetTxEnabled(node);
+        return LTSSM_DETECT;
+    }
+
     while (state != RECOVERY_IDLE)
     {
         switch (state)
@@ -814,6 +860,7 @@ static int Recovery (const int gen, const int target_state, const int node)
             tx_count = 0;
             sc_count = 0;
             locked   = false;
+            seen     = false;
             timeout  = RECOVERY_RCVRLOCK_TO_US * SYMCLK_TICKS_PER_US(ltssm_cur_gen[node]) / TS_TICKS;
 
             for (i = 0; !locked && i < timeout; i++)
@@ -832,7 +879,10 @@ static int Recovery (const int gen, const int target_state, const int node)
                 {
                     ts_status = GetTS(0, node);
                     directed |= (ts_status.datarate & TS_DATA_RATE_CHANGE_SPEED) != 0;
-                    rx_count  = (((ts_status.datarate & TS_DATA_RATE_CHANGE_SPEED) != 0) == directed) ? rx_count + ts1_count[0] + ts2_count[0] : 0;
+                    // openPCIE: the Link number must be ours (4.2.6.4.1); upstream did not look
+                    bool match = (ts_status.linknum == ltssm_linknum[node]);
+                    seen     |= match;
+                    rx_count  = (match && ((ts_status.datarate & TS_DATA_RATE_CHANGE_SPEED) != 0) == directed) ? rx_count + ts1_count[0] + ts2_count[0] : 0;
                     ResetEventCount(TS1_ID, node);
                     ResetEventCount(TS2_ID, node);
                 }
@@ -854,6 +904,13 @@ static int Recovery (const int gen, const int target_state, const int node)
                 idle_us  = RECOVERY_SPEED_FAIL_IDLE_US;
                 changed  = false;
                 state    = RECOVERY_SPEED;
+            }
+            // openPCIE: to Configuration if a TS had our numbers, LinkUp held
+            // (4.2.6.4.1); upstream always went to Detect
+            else if (seen)
+            {
+                if (!ltssm_disable_disp_state[node]) VPrint("---> Recovery Lock timed out: to Configuration (node %d)\n", node);
+                return LTSSM_CONFIG;    // TLPs and DLLPs held until L0
             }
             else
             {
@@ -1564,6 +1621,18 @@ void SetLtssmIdleWithhold(const int node)
 uint64_t GetLtssmIdleToNs(const int node)
 {
     return ltssm_idle_to_ns[node];
+}
+
+// openPCIE: the next Recovery.RcvrLock never sends 8 good TS1 in a row, and how
+// long after it began the partner went to Configuration (0: never)
+void SetLtssmLockBreak(const int node)
+{
+    ltssm_lock_break[node] = true;
+}
+
+uint64_t GetLtssmLockToNs(const int node)
+{
+    return ltssm_lock_to_ns[node];
 }
 
 // -------------------------------------------------------------------------

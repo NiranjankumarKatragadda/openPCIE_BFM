@@ -240,7 +240,7 @@ static Rule rules[R_NUM] =
     {"TL.ERR-MSG",      "6.2.5",   "Figure 6-2 (no AER): ERR_COR only with Correctable Error Reporting Enable, ERR_NONFATAL and ERR_FATAL only with theirs or SERR# Enable; and one within 100 us of each error the RC caused while it was on (a posted UR also needs UR Reporting Enable or SERR#)"},
     {"PL.L0-ONLY",      "4.2.6.4", "no TLP or DLLP from the endpoint's first TS1/TS2 of a training or Recovery until it can be in L0: the RC back in L0, or 16 symbol times and a DLLP after the RC began Configuration.Idle or Recovery.Idle"},
     {"PL.SPEED",        "4.2.6.4.3", "a speed change up only in a Recovery whose TS2s from the endpoint carried speed_change, to a rate they advertised (down to 2.5 GT/s: also the fallback, 4.2.6.4.2)"},
-    {"PL.TS-FIELDS",    "4.2.4.1", "TS1/TS2: Data Rate bit 1 set, bits 0, 3-5 0, speed_change not in Polling or Configuration, the same rates there; Training Control 0 but Disable Scrambling (bits 5-7 reserved; the RC directs no Hot Reset, Disable, Loopback or Compliance Receive); after Configuration, the Link and Lane Numbers it set"},
+    {"PL.TS-FIELDS",    "4.2.4.1", "TS1/TS2: Data Rate bit 1 set, bits 0, 3-5 0, speed_change not in Polling or Configuration, the same rates there; Training Control 0 but Disable Scrambling (bits 5-7 reserved; the RC directs no Hot Reset, Disable, Loopback or Compliance Receive); after Configuration, the Link and Lane Numbers it set, or PAD once Recovery.RcvrLock may have timed out to Configuration (24 ms)"},
     {"PL.SKP",          "4.2.7.1", "SKP Ordered Sets, lane 0: in Polling, Configuration, Recovery (but while the endpoint is electrically idle there) and L0 never more than 1538 + Max_Payload_Size + 28 Symbol Times apart (4.2.7.2); in L0 one per 1180 to 1538 (give or take one per L0 period)"},
     {"PL.EIOS",         "4.2.4.2", "EIOS from the endpoint, lane 0: only in Recovery, on the way to Recovery.Speed (after TS2s with speed_change, at 2.5 GT/s with 5.0 GT/s on both sides; or, at 5.0 GT/s or back from a changed rate, after RcvrLock timed out with TS1 only, 4.2.6.4.1, or in RcvrCfg, after its TS2, once the RC sent EIOS, 4.2.6.4.3); one at 2.5 GT/s, two in a row at 5.0 GT/s; at least 32 TS2s with speed_change before (counted from its first); then electrically idle until the RC is, and for at least 800 ns after the later EIOS, 6 us without speed_change (4.2.6.4.2)"},
     {"PL.IDLE-TO",     "4.2.6.4.5", "Recovery.Idle without Idle data from the RC (make IDLE_TO=1): the endpoint times out after 2 ms (-5 us for its earlier start, +5%) to Recovery.RcvrLock, TS1s, not to Detect: the first timeout since L0 (idle_to_rlock_transitioned)"},
@@ -2329,7 +2329,12 @@ static void OsMonitor(int type, int lane, pTS_t ts, void *usrptr)
         }
         else if (pl_cfg_set && !train)
         {
-            Check(R_PL_TS_FIELDS, ts->linknum == pl_cfg_link[lane] && ts->lanenum == pl_cfg_lane[lane],
+            // Or PAD for both: its Recovery.RcvrLock timed out to Configuration,
+            // at 2.5 GT/s, with the RC still in Recovery (4.2.6.4.1)
+            uint64_t rec    = GetLtssmRecoveryNs(chk_node);
+            bool     to_cfg = type == TS1_ID && ts->linknum == CHK_PAD && ts->lanenum == CHK_PAD && GetLinkSpeed(chk_node) == 1 &&
+                              st == CHK_LTSSM_RECOVERY && rec && GetLinkTimeNs(chk_node) - rec >= CHK_RCVRLOCK_NS;
+            Check(R_PL_TS_FIELDS, to_cfg || (ts->linknum == pl_cfg_link[lane] && ts->lanenum == pl_cfg_lane[lane]),
                   "TS%d on lane %d after Configuration: Link 0x%x, Lane 0x%x; set 0x%x, 0x%x", type == TS1_ID ? 1 : 2,
                   lane, ts->linknum, ts->lanenum, pl_cfg_link[lane], pl_cfg_lane[lane]);
         }

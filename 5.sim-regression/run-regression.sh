@@ -101,6 +101,13 @@ r=$(grep -a -m1 'RC MODEL RESULT\|time limit' $LOG/idle-to.log)
 case "$r" in *"RESULT: PASS"*) ok=1;; *) ok=0;; esac
 report idle-to $((SECONDS - t0)) $ok "IDLE_TO=1" "${r:-no result}"
 
+# A disturbed link (make LOCK_TO=1 GEN=1): the endpoint's Recovery.RcvrLock times out to Configuration, LinkUp held
+t0=$SECONDS
+make --no-print-directory run SIM=verilator GEN=1 "$@" LOCK_TO=1 > $LOG/lock-to.log 2>&1
+r=$(grep -a -m1 'RC MODEL RESULT\|time limit' $LOG/lock-to.log)
+case "$r" in *"RESULT: PASS"*) ok=1;; *) ok=0;; esac
+report lock-to $((SECONDS - t0)) $ok "GEN=1 LOCK_TO=1" "${r:-no result}"
+
 # The checker against broken endpoints (../4.build/mutants.py)
 t0=$SECONDS
 make --no-print-directory mutants SIM=verilator MUTANT_JOBS=6 > $LOG/mutants.log 2>&1 && ok=1 || ok=0

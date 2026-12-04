@@ -95,6 +95,8 @@ EXTERN uint64_t GetLtssmLastIdleNs(const int node);  // ... the last of them beg
 EXTERN uint64_t GetLtssmRecoveryNs(const int node);  // the Recovery after it began, else 0
 EXTERN void SetLtssmIdleWithhold (const int node);   // the next Recovery.Idle: TS2s, no Idle data
 EXTERN uint64_t GetLtssmIdleToNs (const int node);   // ... the partner's TS1s, so long after it began (0: none)
+EXTERN void SetLtssmLockBreak    (const int node);   // the next Recovery.RcvrLock: never 8 good TS1 in a row
+EXTERN uint64_t GetLtssmLockToNs (const int node);   // ... the partner in Configuration, so long after it began (0: never)
 
 // Link profile (openPCIE): the link partner this node plays
 #define LTSSM_PROFILE_EP          0

@@ -237,7 +237,7 @@ enum
     S_GAP_NONE, S_GAP_RANDOM, S_BURST, S_OUT_MAX, S_UR_NP, S_UR_P, S_VDM1, S_ERR_CLR, S_ECRC, S_POISON, S_TC_ATTR, S_NAK, S_ACK_HOLD, S_ACK_SLOW, S_BURST_WR, S_BURST_ROUND, S_BAD_LCRC, S_DUP, S_BAD_DLLP,
     S_DROP, S_NULLIFY, S_SEQ_SKIP, S_BAD_ECRC, S_ACK_UNSENT, S_NAK_ACKS, S_REPLAY_NUM, S_BAD_DISP, S_BAD_CODE, S_EP_REQ, S_FC_HOLD,
     S_SPEED, S_RETRAIN, S_RETRAIN_SPEED, S_ERR_EN, S_MALFORMED, S_OVERFLOW, S_SOAK_RD, S_SOAK_WR, S_STREAM_WR, S_STREAM_RD, S_STREAM_HOLD, S_IDLE_TO,
-    S_MSI, S_LITEPCIE, S_LINK_CNT,
+    S_MSI, S_LITEPCIE, S_LINK_CNT, S_LOCK_TO,
     S_NUM
 };
 
@@ -256,7 +256,7 @@ static const char *stim_name[S_NUM] =
     "Recovery at a random point", "... with a speed change", "error Messages enabled (Device Control)",
     "writes over Max_Payload_Size (Malformed)", "posted writes lost to an overflow",
     "soak: reads", "soak: writes", "stream: writes", "stream: reads", "stream: reads, the Acks held", "Recovery.Idle without Idle data (IDLE_TO=1)",
-    "MSI doorbells (MSI)", "LitePCIe DMA buffers, each way", "link counters compared",
+    "MSI doorbells (MSI)", "LitePCIe DMA buffers, each way", "link counters compared", "Recovery.RcvrLock disturbed for 24 ms (LOCK_TO=1)",
 };
 
 static unsigned stim[S_NUM];
@@ -2220,6 +2220,54 @@ static void IdleTimeout(pcieModelClass *pcie)
 }
 
 //-------------------------------------------------------------
+// LockTimeout()
+//
+// make LOCK_TO=1 (A7RC_LOCK_TO, read at run time; off by default: 24 ms of
+// link time): a disturbed link, a Recovery in which the RC's TS1s reach the
+// endpoint, but never eight in a row. Its Recovery.RcvrLock times out after
+// 24 ms, to Configuration, as it got good ones, not to Detect (4.2.6.4.1).
+// LinkUp holds (Table 4-7): the reads outstanding complete, the BARs are still
+// placed, and nothing is initialised again
+//-------------------------------------------------------------
+
+#define LOCK_TO_MIN_NS  23900000        // 24 ms, the endpoint's RcvrLock maybe a little before ours
+#define LOCK_TO_MAX_NS  25300000        // ... plus 5%
+
+static void LockTimeout(pcieModelClass *pcie)
+{
+    const char *env = getenv("A7RC_LOCK_TO");
+    if (!env || strtol(env, NULL, 10) == 0)
+    {
+        return;
+    }
+    // First the error Messages owed (TL.ERR-MSG): a long Recovery would hold them past their limit
+    uint64_t from_ns = GetLinkTimeNs(rc_node);
+    while (ChkErrMsgPending() && GetLinkTimeNs(rc_node) < from_ns + 145000)
+    {
+        LinkIdle(1, rc_node);
+    }
+    int tags[2];
+    FaultMark("the RC's TS1s broken in Recovery.RcvrLock, 2 read(s) outstanding");
+    for (int i = 0; i < 2; i++)
+    {
+        tags[i] = FreeTag();
+        pcie->memRead(bar_base[0] + 0x10, 4, tags[i], FW_REQUESTER_ID, SEND);
+    }
+    SetLtssmLockBreak(rc_node);
+    RetrainLink(rc_node);
+    LinkIdle(1, rc_node);                       // the Recovery, Configuration and back
+    uint64_t ns = GetLtssmLockToNs(rc_node);
+    VPrint("===> RC model: the endpoint's Recovery.RcvrLock timed out to Configuration after %.3f ms\n", ns / 1e6);
+    if (ns < LOCK_TO_MIN_NS || ns > LOCK_TO_MAX_NS)
+    {
+        VPrint("**** ERROR: RC model: the endpoint's TS1s with PAD after %.3f ms, 24 expected (4.2.6.4.1)\n", ns / 1e6);
+        errors++;
+    }
+    stim[S_LOCK_TO]++;
+    WaitTags(tags, 2, "the Recovery.RcvrLock timeout");
+}
+
+//-------------------------------------------------------------
 // Mix()
 //
 // The tester (not A7RC=1): the BARs filled, then mix_count memory writes and reads at random to the
@@ -2849,6 +2897,7 @@ extern "C" void VUserMain2(int node)
         LitePcie(pcie);
 #endif
         IdleTimeout(pcie);               // make IDLE_TO=1; off by default
+        LockTimeout(pcie);               // make LOCK_TO=1; off by default
         Speed(pcie);
         Retrain(pcie);
 #ifdef EP_LINK_COUNTERS                  // an endpoint with our link counters (a7rc_ep.h)

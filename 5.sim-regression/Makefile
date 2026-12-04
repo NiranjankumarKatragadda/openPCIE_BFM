@@ -38,11 +38,14 @@
 # IDLE_TO 1: a Recovery whose Recovery.Idle has no Idle data from the RC: the
 #        endpoint must time out to Recovery.RcvrLock (PL.IDLE-TO); 2-4 ms more,
 #        RUN_US 6000 (default 0, off), read at run time
+# LOCK_TO 1: a disturbed link: a Recovery in which the RC never sends 8 good TS1
+#        in a row; after 24 ms the endpoint must go from Recovery.RcvrLock to
+#        Configuration, LinkUp held; RUN_US 30000 (default 0, off), read at run time
 # BURST  the tester's posted burst: N 1-DW writes back to back (default 64;
 #        0 skips it), read at run time
 # BURST_ROUNDS  R rounds of the burst, each read back (default 1)
 # ACK    the RC's Ack delay, symbol times (default: the profile's, 92 at x1)
-# RUN_US time limit in us (default 2000; 6000 with IDLE_TO=1)
+# RUN_US time limit in us (default 3000; 7000 with IDLE_TO=1, 30000 with LOCK_TO=1)
 # SEEDS  make regress: seeds 1 to SEEDS (default 10), REGRESS_JOBS at a time
 #        (default 4), by ../4.build/regress.sh; Verilator or Icarus
 # WAVES  1: make run also writes the waveform, work/waves/<SIM>.<config>.fst,
@@ -65,6 +68,8 @@ SEED   ?= 1
 MIX    ?= 64
 SOAK   ?= 0
 IDLE_TO ?= 0
+LOCK_TO ?= 0
+export A7RC_LOCK_TO = $(LOCK_TO)
 BURST  ?= 64
 export A7RC_BURST = $(BURST)
 BURST_ROUNDS ?= 1
@@ -83,7 +88,7 @@ export A7RC_MPS = $(MPS)
 # 60; 0: none)
 STREAM ?=
 export A7RC_STREAM = $(STREAM)
-RUN_US ?= $(if $(filter 1,$(IDLE_TO)),7000,3000)
+RUN_US ?= $(if $(filter 1,$(LOCK_TO)),30000,$(if $(filter 1,$(IDLE_TO)),7000,3000))
 WAVES  ?= 0
 IFACE  ?= pipe
 PPM    ?= 0
