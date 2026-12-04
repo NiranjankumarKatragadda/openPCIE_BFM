@@ -237,7 +237,7 @@ enum
     S_GAP_NONE, S_GAP_RANDOM, S_BURST, S_OUT_MAX, S_UR_NP, S_UR_P, S_VDM1, S_ERR_CLR, S_ECRC, S_POISON, S_TC_ATTR, S_NAK, S_ACK_HOLD, S_ACK_SLOW, S_BURST_WR, S_BURST_ROUND, S_BAD_LCRC, S_DUP, S_BAD_DLLP,
     S_DROP, S_NULLIFY, S_SEQ_SKIP, S_BAD_ECRC, S_ACK_UNSENT, S_NAK_ACKS, S_REPLAY_NUM, S_BAD_DISP, S_BAD_CODE, S_EP_REQ, S_FC_HOLD,
     S_SPEED, S_RETRAIN, S_RETRAIN_SPEED, S_ERR_EN, S_MALFORMED, S_OVERFLOW, S_SOAK_RD, S_SOAK_WR, S_STREAM_WR, S_STREAM_RD, S_STREAM_HOLD, S_IDLE_TO,
-    S_MSI, S_LITEPCIE,
+    S_MSI, S_LITEPCIE, S_LINK_CNT,
     S_NUM
 };
 
@@ -256,7 +256,7 @@ static const char *stim_name[S_NUM] =
     "Recovery at a random point", "... with a speed change", "error Messages enabled (Device Control)",
     "writes over Max_Payload_Size (Malformed)", "posted writes lost to an overflow",
     "soak: reads", "soak: writes", "stream: writes", "stream: reads", "stream: reads, the Acks held", "Recovery.Idle without Idle data (IDLE_TO=1)",
-    "MSI doorbells (MSI)", "LitePCIe DMA buffers, each way",
+    "MSI doorbells (MSI)", "LitePCIe DMA buffers, each way", "link counters compared",
 };
 
 static unsigned stim[S_NUM];
@@ -1437,6 +1437,89 @@ static void Faults(pcieModelClass *pcie)
         DevStatusCheck(pcie, dc);
     }
 }
+
+#ifdef EP_LINK_COUNTERS
+//-------------------------------------------------------------
+// LinkCounters()
+//
+// The tester (not A7RC=1), an endpoint with openCologne-PCIE's link counters
+// (its a7rc_ep.h): a Vendor-Specific Capability (ID 09h), 16 bytes, revision
+// 1: twelve 8-bit counters that stop at 255, each cleared by a write of its
+// byte. They must agree with the faults the RC injected and with what the
+// checker saw, then read 0 once cleared
+//-------------------------------------------------------------
+
+static void LinkCounters(pcieModelClass *pcie)
+{
+    uint32_t ptr = CfgSweepRd(pcie, 0x34) & 0xfc, cap = 0;
+    for (int n = 0; n < 48 && ptr >= 0x40; n++)
+    {
+        cap = CfgSweepRd(pcie, ptr);
+        if ((cap & 0xff) == 0x09)
+        {
+            break;
+        }
+        ptr = (cap >> 8) & 0xfc;
+    }
+    Check("link counters: the Vendor-Specific Capability", cap & 0xffff00ff, 0x01100009);
+    if ((cap & 0xffff00ff) != 0x01100009)
+    {
+        return;
+    }
+    LinkIdle(4 * RplSym(), rc_node);            // the last Acks, and a replay due
+
+    uint32_t c[12];
+    for (int i = 0; i < 12; i += 4)
+    {
+        uint32_t v = CfgSweepRd(pcie, ptr + 4 + i);
+        for (int b = 0; b < 4; b++)
+        {
+            c[i + b] = (v >> (8 * b)) & 0xff;
+        }
+    }
+
+    // What must be there: exact, or at least that many
+    ChkLinkCnt s = ChkLinkCounts();
+    const struct { const char *name; unsigned want; bool exact; } k[12] =
+    {
+        {"L0 exits",               s.recoveries,                     true},
+        {"link downs",             0,                                true},
+        {"code errors",            stim[S_BAD_CODE],                 true},
+        {"disparity errors",       stim[S_BAD_DISP],                 stim[S_BAD_DISP] == 0},    // more may follow the first
+        {"Bad TLPs",               stim[S_BAD_LCRC] + stim[S_SEQ_SKIP], true},
+        {"Bad DLLPs",              stim[S_BAD_DLLP],                 true},
+        {"Naks sent",              s.ep_naks,                        true},
+        {"duplicate TLPs",         stim[S_DUP],                      false},                    // the RC's own replays too
+        {"Naks received",          s.rc_naks,                        true},
+        {"replay timeouts",        s.ep_timeouts,                    false},                    // one the Ack overtook too
+        {"REPLAY_NUM rollovers",   stim[S_REPLAY_NUM],               false},
+        {"RX buffer errors",       0,                                true},
+    };
+    VPrint("===> Link counters of the endpoint, and what the RC saw:");
+    for (int i = 0; i < 12; i++)
+    {
+        VPrint("%s %s %u (%s%u)", i ? "," : "", k[i].name, c[i], k[i].exact ? "" : ">= ", k[i].want);
+    }
+    VPrint("\n");
+    for (int i = 0; i < 12; i++)
+    {
+        unsigned want = (k[i].want > 255) ? 255 : k[i].want;
+        if (k[i].exact ? c[i] != want : c[i] < want)
+        {
+            VPrint("**** ERROR: RC model: link counter \"%s\" = %u, expected %s%u\n", k[i].name, c[i],
+                   k[i].exact ? "" : "at least ", want);
+            errors++;
+        }
+    }
+
+    for (int i = 0; i < 12; i += 4)
+    {
+        CfgSweepWr(pcie, ptr + 4 + i, 0);       // reads it back too
+        Check("link counters cleared", CfgSweepRd(pcie, ptr + 4 + i), 0);
+    }
+    stim[S_LINK_CNT]++;
+}
+#endif
 
 //-------------------------------------------------------------
 // Overflow()
@@ -2768,6 +2851,9 @@ extern "C" void VUserMain2(int node)
         IdleTimeout(pcie);               // make IDLE_TO=1; off by default
         Speed(pcie);
         Retrain(pcie);
+#ifdef EP_LINK_COUNTERS                  // an endpoint with our link counters (a7rc_ep.h)
+        LinkCounters(pcie);
+#endif
         Overflow(pcie);                  // last: the credits are not defined after it
 #endif
     }

@@ -71,6 +71,15 @@ bool ChkErrMsgPending(void);                        // an error Message still ow
 void ChkEpDma(unsigned *reqs, unsigned *np_left);   // the endpoint's requests seen, and those not yet completed
 int  ChkOutstanding(void);                          // requests still waiting for a Completion
 unsigned ChkFails(const char *id);   // a rule's violations so far, by its ID
+// What the checker saw on the link so far, for an endpoint's own counters
+typedef struct
+{
+    unsigned rc_naks;                           // the RC's Naks
+    unsigned ep_naks;                           // the endpoint's
+    unsigned ep_timeouts;                       // its replays with no Nak that asked for them
+    unsigned recoveries;                        // L0 entered again
+} ChkLinkCnt;
+ChkLinkCnt ChkLinkCounts(void);
 bool ChkCreditsReturned(void);   // the endpoint has returned every credit the RC's TLPs used
 
 #endif

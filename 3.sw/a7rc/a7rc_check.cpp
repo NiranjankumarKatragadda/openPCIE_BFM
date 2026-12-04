@@ -300,6 +300,7 @@ static bool     EpRber(void);
 static bool     ErrMsgOn(const int em, const uint32_t en);
 static unsigned rc_nullified  = 0;      // the RC's nullified TLPs (FAULT_TX_NULLIFY): on the wire, not sent
 static bool     poison_np     = false;  // a poisoned non-posted request: its UR, and maybe Non-Fatal too
+static unsigned ep_naks       = 0;      // the endpoint's Naks
 static unsigned rc_naks       = 0;      // for the report: the RC's Naks, the endpoint's replays
 static unsigned ep_rpl_runs   = 0, ep_rpl_tlps = 0;
 static unsigned ep_rpl_noprog[2] = {0, 0};   // the endpoint's replays since an Ack or Nak advanced (its REPLAY_NUM): with, without a replay that crossed that Ack
@@ -556,6 +557,7 @@ static const char *Framing(const PktData_t *d, const bool tlp)
 static void RxAckNak(const bool nak, const int seq)
 {
     Check(R_NAK, !nak || rc_bad_seq >= 0, "Nak, sequence number %d", seq);
+    ep_naks += nak;
 
     // A bad TLP: Naked with the sequence number before it, not Acked
     if (rc_bad_seq >= 0 && (nak || NotBehind(seq, rc_bad_seq, 4096)))
@@ -2562,6 +2564,11 @@ unsigned ChkFails(const char *id)
         }
     }
     return ~0u;
+}
+
+ChkLinkCnt ChkLinkCounts(void)
+{
+    return {rc_naks, ep_naks, pr_timer[0].n + pr_timer[1].n, pl_l0_periods ? (unsigned)pl_l0_periods - 1 : 0};
 }
 
 bool ChkTagLive(const int tag)
