@@ -78,7 +78,12 @@ export A7RC_ACK_TICKS = $(ACK)
 # supports (default: 256 for odd seeds, 128 for even ones)
 MPS ?=
 export A7RC_MPS = $(MPS)
-RUN_US ?= $(if $(filter 1,$(IDLE_TO)),6000,2000)
+
+# STREAM: the tester's long transfers, us of link time each way and BAR (default
+# 60; 0: none)
+STREAM ?=
+export A7RC_STREAM = $(STREAM)
+RUN_US ?= $(if $(filter 1,$(IDLE_TO)),7000,3000)
 WAVES  ?= 0
 IFACE  ?= pipe
 PPM    ?= 0

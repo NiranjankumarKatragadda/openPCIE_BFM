@@ -236,7 +236,7 @@ enum
     S_FW, S_CFG_RD, S_CFG_WR, S_B2B_WR, S_B2B_RD, S_FILL, S_MIX_WR, S_MIX_RD, S_MULTI_DW, S_PARTIAL_BE, S_AT_4KB,
     S_GAP_NONE, S_GAP_RANDOM, S_BURST, S_OUT_MAX, S_UR_NP, S_UR_P, S_VDM1, S_ERR_CLR, S_ECRC, S_POISON, S_TC_ATTR, S_NAK, S_ACK_HOLD, S_ACK_SLOW, S_BURST_WR, S_BURST_ROUND, S_BAD_LCRC, S_DUP, S_BAD_DLLP,
     S_DROP, S_NULLIFY, S_SEQ_SKIP, S_BAD_ECRC, S_ACK_UNSENT, S_NAK_ACKS, S_REPLAY_NUM, S_BAD_DISP, S_BAD_CODE, S_EP_REQ, S_FC_HOLD,
-    S_SPEED, S_RETRAIN, S_RETRAIN_SPEED, S_ERR_EN, S_MALFORMED, S_OVERFLOW, S_SOAK_RD, S_SOAK_WR, S_IDLE_TO,
+    S_SPEED, S_RETRAIN, S_RETRAIN_SPEED, S_ERR_EN, S_MALFORMED, S_OVERFLOW, S_SOAK_RD, S_SOAK_WR, S_STREAM_WR, S_STREAM_RD, S_STREAM_HOLD, S_IDLE_TO,
     S_MSI, S_LITEPCIE,
     S_NUM
 };
@@ -255,7 +255,7 @@ static const char *stim_name[S_NUM] =
     "UpdateFCs held (credit starvation)", "speed changes, reads outstanding",
     "Recovery at a random point", "... with a speed change", "error Messages enabled (Device Control)",
     "writes over Max_Payload_Size (Malformed)", "posted writes lost to an overflow",
-    "soak: reads", "soak: writes", "Recovery.Idle without Idle data (IDLE_TO=1)",
+    "soak: reads", "soak: writes", "stream: writes", "stream: reads", "stream: reads, the Acks held", "Recovery.Idle without Idle data (IDLE_TO=1)",
     "MSI doorbells (MSI)", "LitePCIe DMA buffers, each way",
 };
 
@@ -2393,6 +2393,165 @@ static void Soak(pcieModelClass *pcie)
     VPrint("===> RC model: soak: %d reads in %.1f us, %.3f reads/us (%.0f MRd/ms)\n",
            soak_count, us, soak_count / us, 1000.0 * soak_count / us);
 }
+
+//-------------------------------------------------------------
+// Stream()
+//
+// The tester: a long transfer each way on every BAR that answers fast enough,
+// as a DMA or a hardware burst would: writes of Max_Payload_Size back to back
+// for stream_us of link time (make STREAM=US, A7RC_STREAM; default STREAM_US, 0
+// skips it), then reads of STREAM_RD_BYTES, STREAM_RD_OUT outstanding, for as
+// long. The reads get the written data (TL.ORDER), and the endpoint's Acks,
+// UpdateFCs and replay buffer work at the line's rate.
+//
+// An endpoint may also ask, with EP_STREAM_HOLD, for so many reads (32 at most)
+// with the RC's Acks held past its replay timer: it replays all it has sent, from
+// its buffer, with no gap between the TLPs, for longer than the SKP interval. One
+// that fits its SKP Ordered Sets only into gaps starves them (PL.SKP). Not for
+// every endpoint: one that keeps more TLPs than it can send within its replay
+// timer replays again before it is through
+//
+// One read first: a BAR served by firmware, slower than STREAM_SLOW_NS, is left
+// out. An endpoint may state the MB/s it must reach on its fastest BAR, in its
+// A7RC_EP_EXPECT file: EP_STREAM_MIN_WR, EP_STREAM_MIN_RD (Gen1 x1)
+//-------------------------------------------------------------
+
+#define STREAM_US             60
+#define STREAM_RD_BYTES       512
+#define STREAM_RD_OUT         8
+#define STREAM_SLOW_NS        20000
+#define STREAM_MAX_BYTES      65536           // each way, at most
+
+static int stream_us = STREAM_US;
+
+static void Stream(pcieModelClass *pcie)
+{
+    if (stream_us <= 0)
+    {
+        return;
+    }
+    FaultMark("the RC streams writes, then reads, back to back");
+
+    unsigned issued[MIX_MAX_OUT];
+    for (int t = 0; t < MIX_MAX_OUT; t++)
+    {
+        issued[t] = ChkTagGen(t);
+    }
+    auto busy  = [&](const int t) { return ChkTagLive(t) || ChkTagGen(t) != issued[t]; };
+    auto nbusy = [&]() { int n = 0; for (int t = 0; t < MIX_MAX_OUT; t++) { n += busy(t); } return n; };
+    // waits until fewer than 'out' reads are outstanding; false: the endpoint went silent
+    auto room  = [&](const int out) {
+        uint64_t t0 = GetLinkTimeNs(rc_node);
+        while (nbusy() >= out && GetLinkTimeNs(rc_node) < t0 + FW_CPL_TIMEOUT_NS)
+        {
+            LinkIdle(1, rc_node);
+        }
+        return nbusy() < out;
+    };
+    auto read  = [&](const uint32_t addr, const int len) {
+        int tag = 0;
+        while (busy(tag))
+        {
+            tag++;
+        }
+        issued[tag]++;
+        pcie->memRead(addr, len, tag, FW_REQUESTER_ID, SEND);
+    };
+
+    double best_wr = 0, best_rd = 0;
+    for (int b = 0; b < FW_NUM_BARS; b++)
+    {
+        uint32_t span = (bar_size[b] < EP_SCRATCH_BYTES) ? bar_size[b] : EP_SCRATCH_BYTES;   // filled by Mix()
+        if (span < STREAM_RD_BYTES)
+        {
+            continue;
+        }
+        bool     ok = room(1);
+        uint64_t t0 = GetLinkTimeNs(rc_node);
+        read(bar_base[b], STREAM_RD_BYTES);
+        ok = ok && room(1);
+        uint64_t one = GetLinkTimeNs(rc_node) - t0;
+        if (ok && one > STREAM_SLOW_NS)
+        {
+            VPrint("===> Stream: BAR%d takes %.1f us for a read of %d bytes: left out\n", b, one / 1000.0, STREAM_RD_BYTES);
+            continue;
+        }
+
+        uint32_t wr = 0, rd = 0;
+        t0 = GetLinkTimeNs(rc_node);
+        while (ok && wr < STREAM_MAX_BYTES && GetLinkTimeNs(rc_node) < t0 + 1000 * stream_us)
+        {
+            PktData_t buf[MPS_MAX];
+            for (uint32_t i = 0; i < a7rc_mps; i++)
+            {
+                buf[i] = Rand(256);
+            }
+            pcie->memWrite(bar_base[b] + wr % span, buf, a7rc_mps, 0, FW_REQUESTER_ID, SEND);
+            wr += a7rc_mps;
+            stim[S_STREAM_WR]++;
+        }
+        if (ok)
+        {
+            read(bar_base[b], 4);               // completes behind the writes
+            ok = room(1);
+        }
+        double wr_mbs = wr * 1000.0 / (GetLinkTimeNs(rc_node) - t0);
+
+        t0 = GetLinkTimeNs(rc_node);
+        while (ok && rd < STREAM_MAX_BYTES && GetLinkTimeNs(rc_node) < t0 + 1000 * stream_us)
+        {
+            ok = room(STREAM_RD_OUT);
+            if (ok)
+            {
+                read(bar_base[b] + rd % (span / STREAM_RD_BYTES * STREAM_RD_BYTES), STREAM_RD_BYTES);
+                rd += STREAM_RD_BYTES;
+                stim[S_STREAM_RD]++;
+            }
+        }
+        ok = ok && room(1);
+        double rd_mbs = rd * 1000.0 / (GetLinkTimeNs(rc_node) - t0);
+        if (!ok)
+        {
+            VPrint("**** ERROR: RC model: stream on BAR%d: the endpoint went silent, %d read(s) outstanding\n", b, nbusy());
+            errors++;
+            return;
+        }
+        VPrint("===> Stream: BAR%d, %u bytes written at %.1f MB/s, %u read at %.1f MB/s, Max_Payload_Size %u\n", b, wr, wr_mbs, rd,
+               rd_mbs, a7rc_mps);
+        best_wr = (wr_mbs > best_wr) ? wr_mbs : best_wr;
+        best_rd = (rd_mbs > best_rd) ? rd_mbs : best_rd;
+
+#ifdef EP_STREAM_HOLD
+        FaultMark("the RC holds its Acks, with a stream of Completions outstanding");
+        // long enough for a replay, too short for the 4th: by the width's own timer
+        uint32_t hold = 3 * (!a7rc_x4 ? RplSym() : (a7rc_mps > 128) ? REPLAY_TIMER_256_GEN2_X4 : REPLAY_TIMER_GEN2_X4);
+        pcie->configurePcie(CONFIG_ENABLE_ACK, hold);
+        for (int i = 0; i < EP_STREAM_HOLD; i++)
+        {
+            read(bar_base[b] + i * STREAM_RD_BYTES % (span / STREAM_RD_BYTES * STREAM_RD_BYTES), STREAM_RD_BYTES);
+            stim[S_STREAM_HOLD]++;
+        }
+        ok = room(1);
+        LinkIdle(hold, rc_node);                // the Completions are in: hold their Acks on
+        pcie->configurePcie(CONFIG_ENABLE_ACK, a7rc_ack_ticks);
+        LinkIdle(4 * RplSym() + a7rc_ack_ticks, rc_node);
+        if (!ok)
+        {
+            VPrint("**** ERROR: RC model: stream on BAR%d, the Acks held: %d read(s) never completed\n", b, nbusy());
+            errors++;
+            return;
+        }
+#endif
+    }
+#if defined(EP_STREAM_MIN_WR) && defined(EP_STREAM_MIN_RD)
+    if (stream_us >= STREAM_US && (best_wr < EP_STREAM_MIN_WR || best_rd < EP_STREAM_MIN_RD))
+    {
+        VPrint("**** ERROR: RC model: stream: %.1f MB/s written, %.1f read on the fastest BAR; the endpoint's own minimum is %d and %d\n",
+               best_wr, best_rd, EP_STREAM_MIN_WR, EP_STREAM_MIN_RD);
+        errors++;
+    }
+#endif
+}
 #endif
 
 //-------------------------------------------------------------
@@ -2439,6 +2598,9 @@ extern "C" void VUserMain2(int node)
     {
         VPrint("===> RC model: soak of %d reads (make SOAK=N)\n", soak_count);
     }
+
+    const char *stream_env = getenv("A7RC_STREAM");
+    stream_us              = (stream_env && *stream_env) ? (int)strtol(stream_env, NULL, 10) : STREAM_US;
 
     const char *mps_env = getenv("A7RC_MPS");
     a7rc_mps_want       = (mps_env && *mps_env) ? strtoul(mps_env, NULL, 10) : (seed & 1) ? 256 : 128;
@@ -2589,6 +2751,7 @@ extern "C" void VUserMain2(int node)
         Soak(pcie);                      // make SOAK=N; off by default
         SlowAcks(pcie);
         Burst(pcie);
+        Stream(pcie);
 #ifndef HM_PROBE                         // make HM_PROBE=1 RC=model: the endpoint puts the faults
         Unsupported(pcie);
         Odd(pcie);

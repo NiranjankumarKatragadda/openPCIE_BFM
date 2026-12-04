@@ -1113,7 +1113,37 @@
  
      // If acknowledges disabled, then delete all the packets
      // on the queue---the user code is responsible for retries
-@@ -360,7 +784,7 @@
+@@ -271,6 +695,23 @@
+ }
+ 
+ // -------------------------------------------------------------------------
++// TakeSeq()
++//
++// openPCIE: the TLP's sequence number, and the LCRC over it, as it joins the
++// queue. Upstream took the number before the wait for credits; a TLP sent
++// meanwhile (a Completion, while a write waits) then went out ahead of it, with
++// the number after it
++// -------------------------------------------------------------------------
++
++static void TakeSeq(pPcieModelState_t const state, const pPkt_t packet)
++{
++    SET_DLLP_SEQ(state->seq, packet->data);
++    CalcLcrc(packet->data);
++    packet->seq = state->seq;
++    state->seq++;
++}
++
++// -------------------------------------------------------------------------
+ // MemWrite()
+ //
+ // User request to send a memory write packet. Address, length (in bytes), tag
+@@ -354,13 +795,11 @@
+     packet->seq = this->seq;
+     packet->Retry = 0;
+ 
+-    this->seq++;
+-
+     // Check there's enough space. If not call SendPacket to force out
      // any packets on queue (that do have space), or idle if queue empty
      if (!this->usrconf.DisableFc)
      {
@@ -1122,7 +1152,20 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_POST],
                               this->flwcntl.FlowCntlDataCredits[0][FC_POST],
-@@ -482,7 +906,7 @@
+@@ -372,6 +811,7 @@
+         }
+     }
+ 
++    TakeSeq(this, packet);
+     AddPktToQueue(this, packet);
+ 
+     if (!this->usrconf.DisableFc)
+@@ -477,12 +917,11 @@
+     packet->seq = this->seq;
+     packet->Retry = 0;
+ 
+-    this->seq++;
+     this->OutstandingCompletions++;
  
      if (!this->usrconf.DisableFc)
      {
@@ -1131,7 +1174,15 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_NONPOST],
                               this->flwcntl.FlowCntlDataCredits[0][FC_NONPOST],
-@@ -628,6 +1052,8 @@
+@@ -494,6 +933,7 @@
+         }
+     }
+ 
++    TakeSeq(this, packet);
+     AddPktToQueue(this, packet);
+ 
+     if (!this->usrconf.DisableFc)
+@@ -628,6 +1068,8 @@
      SET_CPL_CID(cid, pkt_p);
      SET_CPL_RID(rid, pkt_p);
      SET_CPL_STATUS(status, pkt_p);
@@ -1140,7 +1191,7 @@
      SET_CPL_BYTE_COUNT(status ? 4 : CalcByteCount(rlength, fbe, lbe), pkt_p);
      SET_CPL_LOW_ADDR(status ? 0 : (addr | CalcLoAddr(fbe)) & 0x7f, pkt_p);
      SET_DLLP_SEQ(this->seq, pkt_p);
-@@ -658,7 +1084,7 @@
+@@ -658,7 +1100,7 @@
  
      if (!this->usrconf.DisableFc)
      {
@@ -1149,7 +1200,29 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_CMPL],
                               this->flwcntl.FlowCntlDataCredits[0][FC_CMPL],
-@@ -787,7 +1213,7 @@
+@@ -670,6 +1112,7 @@
+         }
+     }
+ 
++    TakeSeq(this, packet);
+     if (delay)
+     {
+         AddPktToQueueDelay(this, packet);
+@@ -685,8 +1128,6 @@
+         this->flwcntl.TxDataCredits[0][FC_CMPL] += GET_TLP_LENGTH_ADJ(packet->data)/4 + ((GET_TLP_LENGTH_ADJ(packet->data)%4) ? 1 : 0);
+     }
+ 
+-    this->seq++;
+-
+     if (!queue)
+     {
+         SendPacket (node);
+@@ -782,12 +1223,11 @@
+     packet->seq = this->seq;
+     packet->Retry = 0;
+ 
+-    this->seq++;
+     this->OutstandingCompletions++;
  
      if (!this->usrconf.DisableFc)
      {
@@ -1158,7 +1231,20 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_NONPOST],
                               this->flwcntl.FlowCntlDataCredits[0][FC_NONPOST],
-@@ -895,7 +1321,7 @@
+@@ -799,6 +1239,7 @@
+         }
+     }
+ 
++    TakeSeq(this, packet);
+     AddPktToQueue(this, packet);
+ 
+     if (!this->usrconf.DisableFc)
+@@ -890,12 +1331,11 @@
+     packet->seq = this->seq;
+     packet->Retry = 0;
+ 
+-    this->seq++;
+     this->OutstandingCompletions++;
  
      if (!this->usrconf.DisableFc)
      {
@@ -1167,7 +1253,20 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_NONPOST],
                               this->flwcntl.FlowCntlDataCredits[0][FC_NONPOST],
-@@ -1012,7 +1438,7 @@
+@@ -907,6 +1347,7 @@
+         }
+     }
+ 
++    TakeSeq(this, packet);
+     AddPktToQueue(this, packet);
+ 
+     if (!this->usrconf.DisableFc)
+@@ -1007,12 +1448,11 @@
+     packet->seq = this->seq;
+     packet->Retry = 0;
+ 
+-    this->seq++;
+     this->OutstandingCompletions++;
  
      if (!this->usrconf.DisableFc)
      {
@@ -1176,7 +1275,20 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_NONPOST],
                               this->flwcntl.FlowCntlDataCredits[0][FC_NONPOST],
-@@ -1123,7 +1549,7 @@
+@@ -1024,6 +1464,7 @@
+         }
+     }
+ 
++    TakeSeq(this, packet);
+     AddPktToQueue(this, packet);
+ 
+     if (!this->usrconf.DisableFc)
+@@ -1118,12 +1559,11 @@
+     packet->seq = this->seq;
+     packet->Retry = 0;
+ 
+-    this->seq++;
+     this->OutstandingCompletions++;
  
      if (!this->usrconf.DisableFc)
      {
@@ -1185,8 +1297,20 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_NONPOST],
                               this->flwcntl.FlowCntlDataCredits[0][FC_NONPOST],
-@@ -1301,7 +1727,7 @@
+@@ -1135,6 +1575,7 @@
+         }
+     }
  
++    TakeSeq(this, packet);
+     AddPktToQueue(this, packet);
+ 
+     if (!this->usrconf.DisableFc)
+@@ -1297,11 +1738,9 @@
+     packet->seq  = this->seq;
+     packet->Retry = 0;
+ 
+-    this->seq++;
+-
      if (!this->usrconf.DisableFc)
      {
 -        while (!CheckCredits(this->usrconf.DisableFc,
@@ -1194,7 +1318,15 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_POST],
                               this->flwcntl.FlowCntlDataCredits[0][FC_POST],
-@@ -1374,7 +1800,7 @@
+@@ -1313,6 +1752,7 @@
+         }
+     }
+ 
++    TakeSeq(this, packet);
+     AddPktToQueue(this, packet);
+ 
+     if (!this->usrconf.DisableFc)
+@@ -1374,7 +1814,7 @@
  
      // If no Ack pending, or requested Ack is higher than current sequence, generate
      // a new packet and set Ack pointer to it
@@ -1203,7 +1335,7 @@
      {
  
          // Free up space for superseded Ack
-@@ -1458,12 +1884,14 @@
+@@ -1458,12 +1898,14 @@
  
      // If no Nak pending, or requested Nak is lowest sequence, generate
      // a new packet and set NAK pointer to it
@@ -1220,7 +1352,7 @@
              CheckFree(this->nak_to_send_p->data);
              CheckFree(this->nak_to_send_p);
          }
-@@ -1571,7 +1999,53 @@
+@@ -1571,7 +2013,53 @@
      packet->Retry = 0;
      packet->ByteCount = 8;
  
@@ -1275,7 +1407,7 @@
  
      if (!queue)
      {
-@@ -1734,7 +2208,7 @@
+@@ -1734,7 +2222,7 @@
          for (lanes = 0; lanes < this->LinkWidth; lanes++)
          {
              LinkOut[sequence][lanes] = (sequence == 0) ? COM : Type;
@@ -1284,7 +1416,7 @@
                                      lanes, this->LinkWidth, node), lanes != this->LinkWidth-1, node);
  
              // When the last OS symbol is being output, display the OS
-@@ -1836,7 +2310,9 @@
+@@ -1836,7 +2324,9 @@
              }
              else if (sequence == TS_DATA_RATE_SEQ)
              {
@@ -1295,7 +1427,7 @@
              }
              else if (sequence == TS_CONTROL_SEQ)
              {
-@@ -1847,7 +2323,7 @@
+@@ -1847,7 +2337,7 @@
                  LinkOut[sequence][lanes] = identifier;
              }
  
@@ -1304,7 +1436,7 @@
                                                             lanes, this->LinkWidth, node), lanes != this->LinkWidth-1, node);
  
              // When the last TS symbol is being output, display the TS
-@@ -1869,6 +2345,14 @@
+@@ -1869,6 +2359,14 @@
      }
  
      this->draining_queue = old_draining_state;
@@ -1319,7 +1451,7 @@
  }
  
  void SendTs (const int identifier, const int lane_num, const int link_num, const int n_fts, const int control, const bool is_gen2, const int node)
-@@ -2050,6 +2534,55 @@
+@@ -2050,6 +2548,55 @@
  }
  
  // -------------------------------------------------------------------------
@@ -1375,7 +1507,7 @@
  // ResetEventCount()
  //
  // Clear count for each lane for give OS/TS type. Returns
-@@ -2491,6 +3024,37 @@
+@@ -2491,6 +3038,37 @@
  }
  
  // -------------------------------------------------------------------------
@@ -1413,7 +1545,7 @@
  // SetTxDisabled()
  //
  // -------------------------------------------------------------------------
-@@ -2511,6 +3075,166 @@
+@@ -2511,6 +3089,166 @@
  }
  
  // -------------------------------------------------------------------------

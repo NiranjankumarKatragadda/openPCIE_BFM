@@ -157,7 +157,11 @@ def run(mutant, cfg):
     log = d / 'mutant.log'
     # a make of its own: none of the calling make's flags or jobserver
     env = {k: v for k, v in os.environ.items() if k not in ('MAKEFLAGS', 'MFLAGS', 'MAKELEVEL')}
-    args = cfg.make + (shlex.split(cfg.need[need]) if need else [])
+    # without the tester's long transfers (Stream()): no mutant needs them, and
+    # pl-skp-recovery hangs on when an SKP falls due. In the environment too, for
+    # a Makefile without STREAM
+    env['A7RC_STREAM'] = '0'
+    args = cfg.make + ['STREAM=0'] + (shlex.split(cfg.need[need]) if need else [])
     with open(log, 'w') as fh:
         p = subprocess.Popen(['make'] + args, cwd=sim, stdout=fh, stderr=subprocess.STDOUT, env=env,
                              start_new_session=True)
