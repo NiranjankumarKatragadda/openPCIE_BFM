@@ -328,10 +328,16 @@ static Probe    pr_nak_rpl;             // the RC's Nak: to the replay
 static Probe    pr_timer[2];            // no Nak: the replay timer, from its start to the replay, Gen1 and Gen2
 static Probe    pr_fc;                  // UpdateFC period, finite types
 static Probe    pr_rd_lat;              // the RC's memory read to its first Completion (min: a single read)
-static bool     pr_burst_on    = false; // the RC's posted burst (ChkBurst()): its writes after the first,
-static unsigned pr_burst_n     = 0;     // ... their payload and symbols, and the first and last END
-static uint64_t pr_burst_bytes = 0, pr_burst_sym = 0, pr_burst_first = 0, pr_burst_last = 0;
-static int      pr_burst_gen   = 1;
+// The RC's posted burst (ChkBurst()), a BAR each: its writes after the first,
+// their payload and symbols, and the first and last END
+struct PrBurst
+{
+    unsigned n     = 0;
+    uint64_t bytes = 0, sym = 0, first = 0, last = 0;
+    int      gen   = 1;
+};
+static PrBurst  pr_burst[6];
+static int      pr_burst_bar = -1;      // the one under way, else -1
 
 // The RC's injected faults (ChkFault()): armed, then the TLP they hit
 static int      rc_fault_arm  = 0;
@@ -2050,24 +2056,25 @@ static void TxPkt(const pPkt_t pkt)
         TxRequest(d);
 
         // The posted-write probe (ChkBurst()): the burst's new MWr, each at its END
-        if (pr_burst_on && (H(d, 0) & 0xdf) == 0x40)
+        if (pr_burst_bar >= 0 && (H(d, 0) & 0xdf) == 0x40)
         {
+            PrBurst &pb  = pr_burst[pr_burst_bar];
             uint32_t sym = 0;
             while (d[sym] != PKT_TERMINATION)
             {
                 sym++;
             }
-            if (pr_burst_n++)
+            if (pb.n++)
             {
-                pr_burst_bytes += 4 * Len(d);
-                pr_burst_sym   += sym;
+                pb.bytes += 4 * Len(d);
+                pb.sym   += sym;
             }
             else
             {
-                pr_burst_first = Now();
+                pb.first = Now();
             }
-            pr_burst_last = Now();
-            pr_burst_gen  = GetLinkSpeed(chk_node);
+            pb.last = Now();
+            pb.gen  = GetLinkSpeed(chk_node);
         }
     }
     // Timed from its last transmission; a replay of a TLP Acked meanwhile
@@ -2477,13 +2484,19 @@ int ChkReport(void)
 
     // The RC's posted burst: payload rate, against the link's, framing only
     // (STP to END; no DLLPs or SKPs): what the endpoint's credits allowed
-    if (pr_burst_n > 1 && pr_burst_last > pr_burst_first)
+    for (int b = 0; b < 6; b++)
     {
-        double ns    = (double)(pr_burst_last - pr_burst_first);
-        double mbs   = pr_burst_bytes * 1000.0 / ns;
-        double limit = pr_burst_bytes * 1000.0 * chk_width * (pr_burst_gen == 2 ? 0.5 : 0.25) / pr_burst_sym;
-        VPrint("===> Probe: %-34s %6.1f MB/s, %4u writes; %.1f MB/s at Gen%d x%d, framing only (%.0f%%)\n",
-               "posted burst from the RC", mbs, pr_burst_n, limit, pr_burst_gen, chk_width, 100.0 * mbs / limit);
+        const PrBurst &pb = pr_burst[b];
+        if (pb.n > 1 && pb.last > pb.first)
+        {
+            double ns    = (double)(pb.last - pb.first);
+            double mbs   = pb.bytes * 1000.0 / ns;
+            double limit = pb.bytes * 1000.0 * chk_width * (pb.gen == 2 ? 0.5 : 0.25) / pb.sym;
+            char   what[40];
+            snprintf(what, sizeof what, "posted burst from the RC, BAR%d", b);
+            VPrint("===> Probe: %-34s %6.1f MB/s, %4u writes; %.1f MB/s at Gen%d x%d, framing only (%.0f%%)\n", what, mbs, pb.n,
+                   limit, pb.gen, chk_width, 100.0 * mbs / limit);
+        }
     }
 
     if (ep_reqs)
@@ -2634,9 +2647,9 @@ int ChkEpNextSeq(void)
     return ep_next_seq;
 }
 
-void ChkBurst(const bool on)
+void ChkBurst(const int bar)
 {
-    pr_burst_on = on;
+    pr_burst_bar = bar;
 }
 
 void ChkIdleTimeout(const uint64_t ns)

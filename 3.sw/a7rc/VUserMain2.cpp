@@ -181,6 +181,12 @@ static bool a7rc_x4       = false;            // a x4 link (VUserMain2())
 static const uint32_t ep_bar_size[FW_NUM_BARS] = {0xfffff008, 0xfffffc08, 0x0000000c, 0xfffffffe, 0x00000000, 0x00000000};
 #endif
 
+// The tester's largest request, in DWs. An endpoint whose registers take less
+// than a whole packet says so in its file (EP_MAX_DW 1: registers of one DW)
+#ifndef EP_MAX_DW
+#define EP_MAX_DW             1024
+#endif
+
 // The tester's memory requests stay in the first EP_SCRATCH_BYTES of each
 // BAR. Ours is memory throughout; another project's endpoint sets its own,
 // else only what Stress() writes
@@ -266,6 +272,32 @@ struct Halt
 {
     uint32_t marker;
 };
+
+// The endpoint answers no more: the tester ends, and the run with a verdict,
+// not at the test bench's time limit. At the third request in a row of stages
+// without its Completion, or at once where many wait and none moves
+struct Silent
+{
+    const char *where;
+};
+
+#define CPL_LOST_MAX          3
+
+static bool tester_on = false;          // the lab firmware has its own timeouts
+static int  cpl_lost  = 0;
+
+static void CplLost(const char *where, const bool all = false)
+{
+    if (tester_on && (all || ++cpl_lost >= CPL_LOST_MAX))
+    {
+        throw Silent{where};
+    }
+}
+
+static uint32_t ReqMax(const uint32_t bytes)
+{
+    return (bytes > 4 * EP_MAX_DW) ? 4 * EP_MAX_DW : bytes;
+}
 
 // openPCIE: the reset level, read in a delta cycle (no clock). Upstream waited
 // for an interrupt on the release edge, registered after the setup: an
@@ -358,6 +390,7 @@ static int WaitForCpl(const int tag, const int bytes, const char *what)
         {
             VPrint("**** ERROR: RC model: no Completion for %s (tag %d)\n", what, tag);
             errors++;
+            CplLost("a single request");
             return CPL_TIMEOUT;
         }
         LinkIdle(1, rc_node);
@@ -742,6 +775,7 @@ static void Stress(pcieModelClass *pcie, const uint32_t bar0)
         stim[S_B2B_WR]++;
     }
 
+    bool lost    = false;
     cpl_tag_seen = 0;
     uint32_t want = 0;
     for (int i = 0; i < B2B_COUNT; i++)
@@ -765,11 +799,16 @@ static void Stress(pcieModelClass *pcie, const uint32_t bar0)
         {
             VPrint("**** ERROR: RC model: no Completion for %s (tag %d)\n", what, tags[i]);
             errors++;
+            lost = true;
         }
         else
         {
             Check(what, cpl_tag_data[tags[i]], B2B_DATA(i));
         }
+    }
+    if (lost)
+    {
+        CplLost("reads back to back");
     }
 }
 
@@ -1039,10 +1078,10 @@ static void Odd(pcieModelClass *pcie)
     }
 
     // ECRC
-    pcie->memWriteDigest(a, w, 8, 0, FW_REQUESTER_ID, true, SEND);
+    pcie->memWriteDigest(a, w, ReqMax(8), 0, FW_REQUESTER_ID, true, SEND);
     tag = tx_tag++ & 0x1f;
-    pcie->memReadDigest(a, 8, tag, FW_REQUESTER_ID, true, SEND);
-    WaitForCpl(tag, 8, "a read with ECRC");
+    pcie->memReadDigest(a, ReqMax(8), tag, FW_REQUESTER_ID, true, SEND);
+    WaitForCpl(tag, ReqMax(8), "a read with ECRC");
     stim[S_ECRC] += 2;
 
     // Poisoned: built as a write, queued, its EP bit set, the LCRC again
@@ -1115,6 +1154,7 @@ static void FaultMark(const char *what)
 // the next read is still being sent (the checker judges each: TL.CPL-MATCH)
 static void FaultReads(pcieModelClass *pcie, const int n, const char *what)
 {
+    bool     lost = false;
     int      tags[4];
     uint32_t want = 0;
     cpl_tag_seen  = 0;
@@ -1136,7 +1176,12 @@ static void FaultReads(pcieModelClass *pcie, const int n, const char *what)
         {
             VPrint("**** ERROR: RC model: no Completion for %s (tag %d)\n", what, tags[i]);
             errors++;
+            lost = true;
         }
+    }
+    if (lost)
+    {
+        CplLost(what);
     }
 }
 
@@ -1163,9 +1208,10 @@ static void SlowAcks(pcieModelClass *pcie)
     pcie->configurePcie(CONFIG_ENABLE_ACK, 3 * table / 4);
 
     uint32_t span = (bar_size[0] < EP_SCRATCH_BYTES) ? bar_size[0] : EP_SCRATCH_BYTES;   // filled by Mix()
-    int      len  = (span < 128) ? span : 128;                                          // a Completion each, MPS
+    int      len  = ReqMax((span < 128) ? span : 128);                                  // a Completion each, MPS
     int      tags[SLOW_ACK_READS];
     uint32_t want = 0;
+    bool     lost = false;
     cpl_tag_seen  = 0;
     for (int i = 0; i < SLOW_ACK_READS; i++)
     {
@@ -1184,7 +1230,12 @@ static void SlowAcks(pcieModelClass *pcie)
         {
             VPrint("**** ERROR: RC model: no Completion for a read with slow Acks (tag %d)\n", tags[i]);
             errors++;
+            lost = true;
         }
+    }
+    if (lost)
+    {
+        CplLost("reads with slow Acks");
     }
     pcie->configurePcie(CONFIG_ENABLE_ACK, a7rc_ack_ticks);
     LinkIdle(a7rc_ack_ticks + 100, rc_node);
@@ -1195,7 +1246,7 @@ static void SlowAcks(pcieModelClass *pcie)
 // Burst()
 //
 // The tester (not A7RC=1): burst_count posted 1-DW writes back to back over
-// BAR0's scratch span, as a hardware posted-write burst (make BURST=N,
+// each BAR's scratch span, as a hardware posted-write burst (make BURST=N,
 // A7RC_BURST; default BURST_COUNT). Only the endpoint's posted credits pace
 // them: its UpdateFCs must keep up (2.6.1). make BURST_ROUNDS=R: R rounds,
 // each but the last followed by a read (A7RC_BURST_ROUNDS; default 1), a
@@ -1210,11 +1261,11 @@ static int burst_count  = BURST_COUNT;
 static int burst_rounds = 1;
 
 // One read of the span after the burst, waited for
-static void BurstRead(pcieModelClass *pcie, const uint32_t addr)
+static void BurstRead(pcieModelClass *pcie, const uint32_t addr, const int len)
 {
     int tag      = FreeTag();
     cpl_tag_seen = 0;
-    pcie->memRead(addr, 16, tag, FW_REQUESTER_ID, SEND);
+    pcie->memRead(addr, len, tag, FW_REQUESTER_ID, SEND);
     uint64_t sent_ns = GetLinkTimeNs(rc_node);
     while (!(cpl_tag_seen & (1u << tag)) && GetLinkTimeNs(rc_node) < sent_ns + FW_CPL_TIMEOUT_NS)
     {
@@ -1224,6 +1275,7 @@ static void BurstRead(pcieModelClass *pcie, const uint32_t addr)
     {
         VPrint("**** ERROR: RC model: no Completion for a read after the posted burst (tag %d)\n", tag);
         errors++;
+        CplLost("a read after the posted burst");
     }
 }
 
@@ -1233,31 +1285,41 @@ static void Burst(pcieModelClass *pcie)
     {
         return;
     }
-    uint32_t span = (bar_size[0] < EP_SCRATCH_BYTES) ? bar_size[0] : EP_SCRATCH_BYTES;
-    span          = (span < 128) ? span : 128;
-    FaultMark("the RC sends a burst of posted writes");
-    ChkBurst(true);                             // the probe: its throughput, until the writes are out
-    for (int round = 0, n = 0; round < burst_rounds; round++)
+    const uint32_t rd = ReqMax(16);
+    for (int b = 0; b < FW_NUM_BARS; b++)
     {
-        for (int i = 0; i < burst_count; i++, n++)
+        uint32_t span = (bar_size[b] < EP_SCRATCH_BYTES) ? bar_size[b] : EP_SCRATCH_BYTES;
+        span          = (span < 128) ? span : 128;
+        if (span < 16)
         {
-            uint32_t  d      = (uint32_t)n * 0x9e3779b9u;
-            PktData_t buf[4] = {(PktData_t)(d >> 24), (PktData_t)((d >> 16) & 0xff), (PktData_t)((d >> 8) & 0xff),
-                                (PktData_t)(d & 0xff)};
-            pcie->memWrite(bar_base[0] + (4 * n) % span, buf, 4, 0, FW_REQUESTER_ID, SEND);
-            stim[S_BURST_WR]++;
+            continue;
         }
-        if (round + 1 < burst_rounds)
+        char what[64];
+        snprintf(what, sizeof what, "the RC sends a burst of posted writes to BAR%d", b);
+        FaultMark(what);
+        ChkBurst(b);                                // the probe: its throughput, until the writes are out
+        for (int round = 0, n = 0; round < burst_rounds; round++)
         {
-            BurstRead(pcie, bar_base[0] + (4 * (n - 1)) % span / 16 * 16);   // the round's last write, checked
-            ChkBurst(false);
-            stim[S_BURST_ROUND]++;
+            for (int i = 0; i < burst_count; i++, n++)
+            {
+                uint32_t  d      = (uint32_t)n * 0x9e3779b9u + b;
+                PktData_t buf[4] = {(PktData_t)(d >> 24), (PktData_t)((d >> 16) & 0xff), (PktData_t)((d >> 8) & 0xff),
+                                    (PktData_t)(d & 0xff)};
+                pcie->memWrite(bar_base[b] + (4 * n) % span, buf, 4, 0, FW_REQUESTER_ID, SEND);
+                stim[S_BURST_WR]++;
+            }
+            if (round + 1 < burst_rounds)
+            {
+                BurstRead(pcie, bar_base[b] + (4 * (n - 1)) % span / rd * rd, rd);   // the round's last write, checked
+                ChkBurst(-1);
+                stim[S_BURST_ROUND]++;
+            }
         }
-    }
-    for (uint32_t off = 0; off < span; off += 16)
-    {
-        BurstRead(pcie, bar_base[0] + off);     // the first follows the last write onto the wire
-        ChkBurst(false);
+        for (uint32_t off = 0; off < span; off += rd)
+        {
+            BurstRead(pcie, bar_base[b] + off, rd);     // the first follows the last write onto the wire
+            ChkBurst(-1);
+        }
     }
 }
 
@@ -2362,10 +2424,10 @@ static void Mix(pcieModelClass *pcie)
     {
         int      b    = bars[k];
         uint32_t span = (bar_size[b] < EP_SCRATCH_BYTES) ? bar_size[b] : EP_SCRATCH_BYTES;
-        for (uint32_t off = 0; off < span; off += a7rc_mps)
+        for (uint32_t off = 0; off < span; off += ReqMax(a7rc_mps))
         {
             PktData_t buf[MPS_MAX];
-            uint32_t  len = (span - off < a7rc_mps) ? span - off : a7rc_mps;
+            uint32_t  len = (span - off < ReqMax(a7rc_mps)) ? span - off : ReqMax(a7rc_mps);
             for (uint32_t i = 0; i < len; i++)
             {
                 buf[i] = Rand(256);
@@ -2396,7 +2458,7 @@ static void Mix(pcieModelClass *pcie)
         int      b    = bars[Rand(nbars)];
         uint32_t span = (bar_size[b] < EP_SCRATCH_BYTES) ? bar_size[b] : EP_SCRATCH_BYTES;
         bool     wr   = burst ? !Rand(4) : Rand(2);
-        uint32_t max  = wr ? a7rc_mps : MIX_MRRS_BYTES;
+        uint32_t max  = ReqMax(wr ? a7rc_mps : MIX_MRRS_BYTES);
         max           = (max < span) ? max : span;
         uint32_t len  = 1 + Rand(max);
         uint32_t off  = (!(span & 0xfff) && !Rand(4)) ? span - len : Rand(span - len + 1);
@@ -2440,7 +2502,7 @@ static void Mix(pcieModelClass *pcie)
         {
             VPrint("**** ERROR: RC model: %d requests still outstanding, no tag free; the mix stops\n", nbusy());
             errors++;
-            return;
+            CplLost("the mix", true);
         }
         int tag = Rand(MIX_MAX_OUT);
         for (int k = 0; k < MIX_MAX_OUT && busy(tag); k++)
@@ -2483,6 +2545,7 @@ static void Mix(pcieModelClass *pcie)
     {
         VPrint("**** ERROR: RC model: the mix ends with %d read(s) never completed\n", nbusy());
         errors++;
+        CplLost("the mix", true);       // their tags stay busy: every stage after would wait for them
     }
 }
 
@@ -2647,7 +2710,7 @@ static void Stream(pcieModelClass *pcie)
     for (int b = 0; b < FW_NUM_BARS; b++)
     {
         uint32_t span = (bar_size[b] < EP_SCRATCH_BYTES) ? bar_size[b] : EP_SCRATCH_BYTES;   // filled by Mix()
-        if (span < STREAM_RD_BYTES)
+        if (span < STREAM_RD_BYTES || ReqMax(STREAM_RD_BYTES) < STREAM_RD_BYTES)
         {
             continue;
         }
@@ -2699,7 +2762,7 @@ static void Stream(pcieModelClass *pcie)
         {
             VPrint("**** ERROR: RC model: stream on BAR%d: the endpoint went silent, %d read(s) outstanding\n", b, nbusy());
             errors++;
-            return;
+            CplLost("the stream", true);
         }
         VPrint("===> Stream: BAR%d, %u bytes written at %.1f MB/s, %u read at %.1f MB/s, Max_Payload_Size %u\n", b, wr, wr_mbs, rd,
                rd_mbs, a7rc_mps);
@@ -2929,37 +2992,47 @@ extern "C" void VUserMain2(int node)
 #if !A7RC_LITERAL
     if (result == RESULT_PASS)
     {
-        CfgSweep(pcie);
-        SetMps(pcie);                    // make MPS=N
-        Stress(pcie, FW_WINDOW_BASE);    // BAR0, as Firmware() checked
-        Mix(pcie);
-        Soak(pcie);                      // make SOAK=N; off by default
-        SlowAcks(pcie);
-        Burst(pcie);
-        Stream(pcie);
+        tester_on = true;
+        try
+        {
+            CfgSweep(pcie);
+            SetMps(pcie);                    // make MPS=N
+            Stress(pcie, FW_WINDOW_BASE);    // BAR0, as Firmware() checked
+            Mix(pcie);
+            Soak(pcie);                      // make SOAK=N; off by default
+            SlowAcks(pcie);
+            Burst(pcie);
+            Stream(pcie);
 #ifndef HM_PROBE                         // make HM_PROBE=1 RC=model: the endpoint puts the faults
-        Unsupported(pcie);
-        Odd(pcie);
-        Faults(pcie);
+            Unsupported(pcie);
+            Odd(pcie);
+            Faults(pcie);
 #ifndef A7RC_NO_DMA                      // another project's endpoint without DMA
-        Dma(pcie);
+            Dma(pcie);
 #endif
 #ifndef A7RC_NO_MSI                      // another project's endpoint without the MSI doorbell
-        Msi(pcie);
+            Msi(pcie);
 #endif
 #ifdef EP_LITEPCIE_CSR                   // an endpoint with LitePCIe's DMA (usercode)
-        LitePcie(pcie);
+            LitePcie(pcie);
 #endif
-        IdleTimeout(pcie);               // make IDLE_TO=1; off by default
-        LockTimeout(pcie);               // make LOCK_TO=1; off by default
-        NoSkp(pcie);                     // make NO_SKP=1; off by default
-        Speed(pcie);
-        Retrain(pcie);
+            IdleTimeout(pcie);               // make IDLE_TO=1; off by default
+            LockTimeout(pcie);               // make LOCK_TO=1; off by default
+            NoSkp(pcie);                     // make NO_SKP=1; off by default
+            Speed(pcie);
+            Retrain(pcie);
 #ifdef EP_LINK_COUNTERS                  // an endpoint with our link counters (a7rc_ep.h)
-        LinkCounters(pcie);
+            LinkCounters(pcie);
 #endif
-        Overflow(pcie);                  // last: the credits are not defined after it
+            Overflow(pcie);                  // last: the credits are not defined after it
 #endif
+        }
+        catch (const Silent &e)
+        {
+            VPrint("**** ERROR: RC model: the endpoint answers no more (%s): the tester ends here\n", e.where);
+            errors++;
+        }
+        tester_on = false;
     }
 #endif
 
