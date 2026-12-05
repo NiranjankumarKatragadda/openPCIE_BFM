@@ -30,6 +30,9 @@
 # WRAP   n (default): both nodes in PIPExN__pcieVHost; x1: RCPIPEx1__pcieVHost
 #        and PIPEx1__pcieVHost (x1, Gen1 only)
 # SEED   the tester's random stimulus (default 1), read at run time
+# INIT_SEED  Verilator: the registers start at random values, so a missing
+#        reset shows; the seed is printed (default: a random one). INIT_SEED=<n>
+#        repeats a run, INIT_SEED=off starts them at 0
 # MIX    the tester's random mix: N writes and reads (default 64), read at
 #        run time; sustained load, as on hardware. About 0.4 us a request:
 #        MIX=1000 ends at 890 us; above MIX=3000 raise RUN_US
@@ -68,6 +71,11 @@ GEN    ?= $(if $(or $(filter 4,$(LANES)),$(filter x1,$(WRAP))),1,2)
 PHY    ?= none
 A7RC   ?= 0
 SEED   ?= 1
+ifndef INIT_SEED
+  INIT_SEED := $(shell bash -c 'echo $$((RANDOM + 1))')
+endif
+export INIT_SEED
+INIT_ARGS = $(if $(filter off,$(INIT_SEED)),,+verilator+rand+reset+2 +verilator+seed+$(INIT_SEED))
 MIX    ?= 64
 SOAK   ?= 0
 IDLE_TO ?= 0
@@ -266,7 +274,7 @@ $(SIMEXE): $(USERLIB) $(VIP_LIBS) FORCE
 	    $(addprefix -G,$(TB_PARAMS)) $(HDL_SRC) \
 	    -MAKEFLAGS "--quiet CFG_LDFLAGS_VERILATED=" -CFLAGS "$(CPPSTD) -Wno-attributes" \
 	    -LDFLAGS "-Wl,-whole-archive $(USERLIB) -Wl,-no-whole-archive -L$(VIP_DIR)/lib -lcosimlnx -lpcielnx -lpthread -lrt -ldl -rdynamic"
-SIM_CMD     = $(SIMEXE)
+SIM_CMD     = $(SIMEXE) $(INIT_ARGS)
 endif
 
 # ---- Icarus: the models over VPI ---------------------------------------------
@@ -302,9 +310,11 @@ SIM_CMD     = $(XSIM) --nolog -R tb
 endif
 
 # JanusHDL compiles the sources at each run
+# --xprop merge: an if or a case on X runs every branch and merges the
+# results, and the run lists where that happened
 ifeq ($(SIM),janushdl)
 SIMEXE      = $(OBJDIR)/VProc.so
-SIM_CMD     = $(JHDL) --top tb --timescale $(TIMESCALE) $(addprefix -g,$(TB_PARAMS)) $(HDL_SRC) \
+SIM_CMD     = $(JHDL) --top tb --timescale $(TIMESCALE) --xprop merge $(addprefix -g,$(TB_PARAMS)) $(HDL_SRC) \
               --sv-lib $(OBJDIR)/VProc.so
 endif
 
@@ -316,6 +326,7 @@ all: $(SIMEXE)
 # exit code is 0 only on RC MODEL RESULT: PASS (xsim exits 0 after $fatal)
 run: all
 	@cp -f $(CURDIR)/hex/ContDisps.hex $(OBJDIR)/hex/
+	@$(if $(filter verilator,$(SIM)),echo "INIT_SEED=$(INIT_SEED)")
 	@cd $(OBJDIR) && rm -f tb.fst tb.vcd && A7RC_SEED=$(SEED) A7RC_MIX=$(MIX) A7RC_SOAK=$(SOAK) A7RC_IDLE_TO=$(IDLE_TO) $(SIM_CMD) 2>&1 | tee run.log; \
 	r=0; grep -a -q 'RC MODEL RESULT: PASS' run.log || r=1; \
 	if [ -n "$(WAVES_ON)" ]; then \
@@ -337,6 +348,7 @@ all-sims:
 # The tester over seeds 1 to SEEDS, each in work/regress/<config>/<seed>/
 regress: all
 	@[ -n "$(filter verilator icarus,$(SIM))" ] || { echo "make regress: SIM=verilator or icarus"; exit 1; }
+	@$(if $(filter verilator,$(SIM)),echo "INIT_SEED=$(INIT_SEED)")
 	@A7RC_MIX=$(MIX) bash $(BFM)/4.build/regress.sh $(SEEDS) $(REGRESS_JOBS) $(REGRESS_S) $(REGRESS_TRIES) $(REGRESS_QUIET) \
 	    $(WORK)/regress/$(SIM).$(CFG) "" -- $(SIM_CMD)
 
