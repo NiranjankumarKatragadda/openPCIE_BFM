@@ -113,5 +113,16 @@ t0=$SECONDS
 make --no-print-directory mutants SIM=verilator MUTANT_JOBS=6 > $LOG/mutants.log 2>&1 && ok=1 || ok=0
 report mutants $((SECONDS - t0)) $ok "mutants" "$(grep -a 'mutants missed' $LOG/mutants.log)"
 
+
+# Cocotb + cocotbext-pcie Step 1 (skipped if cocotb-config or OC_RTL is missing)
+OC_RTL="${OC_RTL:-$HOME/openCologne-PCIE}"
+if command -v cocotb-config >/dev/null 2>&1 && [ -f "$OC_RTL/5.sim/rtl.f" ]; then
+    t0=$SECONDS
+    make --no-print-directory cocotb OC_RTL="$OC_RTL" > $LOG/cocotb.log 2>&1 && ok=1 || ok=0
+    report cocotb $((SECONDS - t0)) $ok "cocotb (OC_RTL)" "$(grep -a -m1 'TESTS=' $LOG/cocotb.log || echo 'see cocotb.log')"
+else
+    echo "cocotb: skipped (cocotb-config or $OC_RTL/5.sim/rtl.f missing)"
+fi
+
 echo "regression: $fails failed"
 [ $fails = 0 ]
