@@ -308,7 +308,6 @@ help:
 	@sed -n '/^# openPCIE_BFM/,/^# ====/p' Makefile
 
 .PHONY: cocotb
-.PHONY: cocotb
 cocotb:
 	@$(MAKE) -C cocotb sim
 

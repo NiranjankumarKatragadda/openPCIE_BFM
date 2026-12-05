@@ -5,16 +5,18 @@
 
 SIM ?= verilator
 TOPLEVEL_LANG = verilog
-OC_RTL ?= $(HOME)/openCologne-PCIE/2.rtl
-VERILOG_SOURCES = $(OC_RTL)/2.pipe/pipe_pkg.sv $(OC_RTL)/4.dll/dll_pkg.sv \
-	$(OC_RTL)/5.tlp/trn_pkg.sv $(OC_RTL)/5.tlp/tl_pkg.sv \
-	$(OC_RTL)/5.tlp/trn_tx_if.sv $(OC_RTL)/5.tlp/trn_rx_if.sv $(OC_RTL)/5.tlp/cfg_if.sv $(OC_RTL)/4.dll/dll_if.sv \
-	$(OC_RTL)/5.tlp/tlp_queue.sv $(OC_RTL)/5.tlp/tlp_order.sv $(OC_RTL)/5.tlp/tlp_rx_handler.sv \
-	$(OC_RTL)/5.tlp/tlp_rx_dispatch.sv $(OC_RTL)/5.tlp/config_space.sv $(OC_RTL)/5.tlp/cpl_gen.sv \
-	$(OC_RTL)/5.tlp/fc_credit.sv $(OC_RTL)/5.tlp/tlp_tx_arbiter.sv $(OC_RTL)/5.tlp/tl_top.sv \
-	$(OC_RTL)/5.tlp/trn_compat.sv ./cocotb_tl_trn_wrap.sv
+OC_RTL ?= $(HOME)/openCologne-PCIE
+
+ifeq ($(wildcard $(OC_RTL)/5.sim/rtl.f),)
+  $(error OC_RTL=$(OC_RTL) is missing or lacks 5.sim/rtl.f — clone openCologne-PCIE or pass OC_RTL=/path/to/openCologne-PCIE)
+endif
+
+RTL_F_SRCS := $(shell grep -v '^[[:space:]]*//' $(OC_RTL)/5.sim/rtl.f | grep -v '^[[:space:]]*$$' | grep -v '^models/' | grep -v '^vip/' | sed 's|^\.\./|$(OC_RTL)/|')
+VERILOG_SOURCES = $(RTL_F_SRCS) \
+        $(if $(filter %/trn_compat.sv,$(RTL_F_SRCS)),,$(OC_RTL)/2.rtl/5.tlp/trn_compat.sv) \
+        ./cocotb_tl_trn_wrap.sv
 SIM_BUILD ?= ../work/cocotb
 TOPLEVEL = cocotb_tl_trn_wrap
 COCOTB_TEST_MODULES = test_trn_rc
-EXTRA_ARGS += --timing --timescale 1ns/10ps
+EXTRA_ARGS += --timing --timescale 1ns/10ps ./cocotb_waivers.vlt
 include $(shell cocotb-config --makefiles)/Makefile.sim

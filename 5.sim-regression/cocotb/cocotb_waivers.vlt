@@ -1,0 +1,7 @@
+// SPDX-FileCopyrightText: 2026 NK Verif Labs
+// SPDX-FileCopyrightText: 2026 CHILI.CHIPS.LLC
+//
+// SPDX-License-Identifier: BSD-3-Clause
+
+`verilator_config
+lint_off -rule UNOPTFLAT -file "*/2.rtl/5.tlp/tlp_rx.sv" -match "*h_ctx*"

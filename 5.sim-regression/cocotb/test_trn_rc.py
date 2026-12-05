@@ -46,7 +46,6 @@ class TlDllLink:
                 self.dut.rx_valid_i.value = 1
                 self.dut.rx_first_i.value = 1 if i == 0 else 0
                 self.dut.rx_last_i.value = 1 if i == n_beats - 1 else 0
-                self.dut.rx_half_i.value = 0
                 await RisingEdge(self.dut.clk)
             self.dut.rx_valid_i.value = 0
             self.dut.rx_first_i.value = 0
@@ -130,7 +129,6 @@ async def test_enum_and_bar0_rw(dut):
     dut.rx_valid_i.value = 0
     dut.rx_first_i.value = 0
     dut.rx_last_i.value = 0
-    dut.rx_half_i.value = 0
     dut.rx_data_i.value = 0
     dut.tx_ready_i.value = 1
     dut.fc_valid_i.value = 0
