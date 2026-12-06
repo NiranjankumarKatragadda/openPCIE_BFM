@@ -169,6 +169,7 @@ enum
     R_CFG_RW1C, R_CFG_FN, R_ORDER, R_DLLP_RSVD, R_FC_INIT_MIN, R_FC_CPL_INF, R_FC_RETURN, R_FRAMING,
     R_UR, R_CRS, R_ERR_STATUS, R_REPLAY_ORDER, R_BAD_TLP, R_DUPLICATE, R_REPLAY_NUM, R_REQ_BME, R_ERR_MSG,
     R_PL_L0_ONLY, R_PL_SPEED, R_PL_TS_FIELDS, R_PL_SKP, R_PL_EIOS, R_PL_IDLE_TO, R_CFG_MSI_CAP, R_TL_MSI,
+    R_PME_ACK, R_CFG_SLOT_PWR,
     R_NUM
 };
 
@@ -247,6 +248,8 @@ static Rule rules[R_NUM] =
     {"PL.IDLE-TO",     "4.2.6.4.5", "Recovery.Idle without Idle data from the RC (make IDLE_TO=1): the endpoint times out after 2 ms (-5 us for its earlier start, +5%) to Recovery.RcvrLock, TS1s, not to Detect: the first timeout since L0 (idle_to_rlock_transitioned)"},
     {"CFG.MSI-CAP",     "7.7",     "MSI Capability, if present: Multiple Message Capable <= 5, MSI Enable and Multiple Message Enable 0 after reset, reserved bits 15:9 0; Message Address bits 1:0 read 0"},
     {"TL.MSI",          "6.1.4",   "a write to the programmed Message Address is an MSI: only with MSI Enable set, one DW, Byte Enables 1111/0000, Message Data in bits 15:0 (16 bits 0 above), 4 DW header only with a Message Upper Address; after the endpoint's earlier posted writes (2.4.1, Msi())"},
+    {"TL.PME-ACK",      "5.3.3.2.1", "after the RC's PME_Turn_Off, one PME_TO_Ack, routed Gather, without data, within 1 ms (the shortest the Root Port may wait); none unasked"},
+    {"CFG.SLOT-PWR",    "7.8.3",   "Device Capabilities read after a Set_Slot_Power_Limit: Captured Slot Power Limit Value [25:18] and Scale [27:26] are its data's [7:0] and [9:8] (2.2.8.5; the read cannot pass the posted Message, 2.4.1)"},
 };
 
 static int PcieCapDw(void);
@@ -298,6 +301,14 @@ static void     ErrMsgSeen(const uint32_t code);
 static uint32_t ErrEnBits(const int k, const uint32_t v);
 static uint32_t ErrEnMask(const int k);
 static bool     EpRber(void);
+
+// TL.PME-ACK: a PME_TO_Ack due after the RC's PME_Turn_Off. CFG.SLOT-PWR: the
+// last Set_Slot_Power_Limit's value [7:0] and scale [9:8]
+#define CHK_PME_ACK_NS 1000000ull               // the shortest wait a Root Port may give it
+static bool     pme_pend  = false;
+static uint64_t pme_due   = 0;
+static bool     sspl_sent = false;
+static uint32_t sspl_val  = 0;
 static bool     ErrMsgOn(const int em, const uint32_t en);
 static unsigned rc_nullified  = 0;      // the RC's nullified TLPs (FAULT_TX_NULLIFY): on the wire, not sent
 static bool     poison_np     = false;  // a poisoned non-posted request: its UR, and maybe Non-Fatal too
@@ -857,6 +868,23 @@ static void TxRequest(const PktData_t *d)
         }
     }
 
+    // The RC's Messages the endpoint must act on (TL.PME-ACK, CFG.SLOT-PWR); a
+    // poisoned one is dropped
+    if ((type & 0x18) == 0x10 && !(H(d, 2) & 0x40))
+    {
+        if (H(d, 7) == MSG_PME_OFF)
+        {
+            pme_pend = true;
+            pme_due  = Now() + CHK_PME_ACK_NS;
+        }
+        else if (H(d, 7) == MSG_SET_PWR_LIMIT && wr && Len(d) == 1)
+        {
+            const PktData_t *p = GET_TLP_PAYLOAD_PTR(d);
+            sspl_val           = p[0] | ((p[1] & 3) << 8);
+            sspl_sent          = true;
+        }
+    }
+
     if (type == 0x00 && !wr)
     {
         kind = REQ_MEM_RD;
@@ -1013,6 +1041,13 @@ static void RxTlpHeader(const PktData_t *d, const uint32_t symbols, const uint32
     }
     if (msg)
     {
+        if (H(d, 7) == MSG_PME_TO_ACK)
+        {
+            Check(R_PME_ACK, pme_pend, "PME_TO_Ack with no PME_Turn_Off before it");
+            Check(R_PME_ACK, H(d, 0) == (TL_MSG | MSG_ROUTE_GATHER), "PME_TO_Ack with Fmt/Type 0x%02x, 0x%02x expected",
+                  H(d, 0), TL_MSG | MSG_ROUTE_GATHER);
+            pme_pend = false;
+        }
         ErrMsgSeen(H(d, 7));                    // byte 7 is the Message Code
         return;
     }
@@ -1230,6 +1265,11 @@ static void ErrMsgDue(const uint64_t now)
             err_pend[em] = false;
         }
     }
+    if (pme_pend && now > pme_due)                 // TL.PME-ACK, also judged here
+    {
+        Check(R_PME_ACK, false, "no PME_TO_Ack within %llu us of PME_Turn_Off", CHK_PME_ACK_NS / 1000);
+        pme_pend = false;
+    }
 }
 
 // An endpoint Message: its code
@@ -1417,6 +1457,15 @@ static void CfgRead(const int k, const uint32_t v)
         {
             Check(R_CFG_HEADER, (v & 0xffffff03) == 0 && (v & 0xff) >= 0x40, "Capabilities Pointer DW 0x%08x", v);
         }
+    }
+
+    // Device Capabilities after a Set_Slot_Power_Limit (CFG.SLOT-PWR)
+    int p = PcieCapDw();
+    if (sspl_sent && p >= 0 && k == p + 1)
+    {
+        Check(R_CFG_SLOT_PWR, ((v >> 18) & 0x3ff) == sspl_val,
+              "Device Capabilities 0x%08x: Captured Slot Power Limit Value 0x%02x Scale %u, Set_Slot_Power_Limit "
+              "sent 0x%02x and %u", v, (v >> 18) & 0xff, (v >> 26) & 3, sspl_val & 0xff, sspl_val >> 8);
     }
     cfg_val[k] = v;
 }

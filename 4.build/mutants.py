@@ -42,8 +42,9 @@ EXCLUDES = ['.git', 'obj', 'work', 'xsim.dir', 'build_artifacts', '*.fst', '*.vc
 TIMEOUT_S = 3600
 
 # Edits: (role, anchor, insert, where). role: 'ep' (the --ep file), 'ltssm'
-# (the BFM's 3.sw/ltssm/ltssm.c) or 'msi' (the BFM's 3.sw/a7rc/ep_msi.h, the
-# endpoint model's MSI doorbell); anchor: a regex that must match one line;
+# (the BFM's 3.sw/ltssm/ltssm.c), 'msi' (the BFM's 3.sw/a7rc/ep_msi.h, the
+# endpoint model's MSI doorbell) or 'msg' (3.sw/a7rc/ep_msg.h, its Messages);
+# anchor: a regex that must match one line;
 # where: 'after' that line, 'before' it, or 'replace' the match.
 # The 'ep' anchors are in every endpoint model: link training starts
 # (InitLink or InitLinkGen), flow control is set up (initFc), the idle loop.
@@ -119,6 +120,13 @@ MUTANTS = [
          '        pcie->memWrite(EP_MSI_MARKER, mark, 4, 0, rid, SEND);   // MUTANT', 'after')]),
     ('tl-msi-en', 'TL.MSI', None, [
         ('msi', re.escape('(ctl & 0x00010000) && '), '/* MUTANT: MSI Enable ignored */ ', 'replace')]),
+    # Messages (the endpoint model's ep_msg.h): no PME_TO_Ack; Set_Slot_Power_Limit
+    # captured with value and scale swapped
+    ('tl-pme-ack', 'TL.PME-ACK', None, [
+        ('ep', r'^        EpMsg\(pcie, node\);$', '        // MUTANT: no PME_TO_Ack', 'replace')]),
+    ('cfg-slot-pwr', 'CFG.SLOT-PWR', None, [
+        ('msg', re.escape('(value << 18) | (scale << 26)'), '(scale << 18) | (value << 26)   /* MUTANT */',
+         'replace')]),
 ]
 
 
@@ -149,7 +157,8 @@ def run(mutant, cfg):
                    [f'{cfg.root}/', f'{d}/repo/'], check=True)
     sim = d / 'repo' / cfg.sim
     files = {'ep': sim / cfg.ep, 'ltssm': d / 'repo' / cfg.bfm / '3.sw' / 'ltssm' / 'ltssm.c',
-             'msi': d / 'repo' / cfg.bfm / '3.sw' / 'a7rc' / 'ep_msi.h'}
+             'msi': d / 'repo' / cfg.bfm / '3.sw' / 'a7rc' / 'ep_msi.h',
+             'msg': d / 'repo' / cfg.bfm / '3.sw' / 'a7rc' / 'ep_msg.h'}
     for role, anchor, insert, where in edits:
         err = edit(files[role], anchor, insert, where)
         if err:

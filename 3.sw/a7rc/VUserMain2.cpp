@@ -215,6 +215,7 @@ static int      cpl_status = 0;
 static int      cpl_bytes  = 0;
 static uint8_t  cpl_data[4096];
 static int      cpl_mark   = 0;            // cpl_count before the request WaitForCpl() waits for
+static unsigned pme_acks   = 0;            // PME_TO_Ack Messages from the endpoint (Messages())
 
 // The tag of the next request that waits in WaitForCpl(). Taken before the
 // request is sent: its Completion may come in while the RC is still sending
@@ -253,7 +254,7 @@ enum
     S_GAP_NONE, S_GAP_RANDOM, S_BURST, S_OUT_MAX, S_UR_NP, S_UR_P, S_VDM1, S_ERR_CLR, S_ECRC, S_POISON, S_TC_ATTR, S_NAK, S_ACK_HOLD, S_ACK_SLOW, S_BURST_WR, S_BURST_ROUND, S_BAD_LCRC, S_DUP, S_BAD_DLLP,
     S_DROP, S_NULLIFY, S_SEQ_SKIP, S_BAD_ECRC, S_ACK_UNSENT, S_NAK_ACKS, S_REPLAY_NUM, S_BAD_DISP, S_BAD_CODE, S_EP_REQ, S_FC_HOLD,
     S_SPEED, S_RETRAIN, S_RETRAIN_SPEED, S_ERR_EN, S_MALFORMED, S_OVERFLOW, S_SOAK_RD, S_SOAK_WR, S_STREAM_WR, S_STREAM_RD, S_STREAM_HOLD, S_IDLE_TO,
-    S_MSI, S_LITEPCIE, S_LINK_CNT, S_LOCK_TO, S_NO_SKP,
+    S_MSI, S_LITEPCIE, S_LINK_CNT, S_LOCK_TO, S_NO_SKP, S_MSG_PME, S_MSG_SSPL, S_MSG_IGNORED,
     S_NUM
 };
 
@@ -273,6 +274,7 @@ static const char *stim_name[S_NUM] =
     "writes over Max_Payload_Size (Malformed)", "posted writes lost to an overflow",
     "soak: reads", "soak: writes", "stream: writes", "stream: reads", "stream: reads, the Acks held", "Recovery.Idle without Idle data (IDLE_TO=1)",
     "MSI doorbells (MSI)", "LitePCIe DMA buffers, each way", "link counters compared", "Recovery.RcvrLock disturbed for 24 ms (LOCK_TO=1)", "SKP Ordered Sets stopped (NO_SKP=1)",
+    "PME_Turn_Off (PME_TO_Ack)", "Set_Slot_Power_Limit (captured)", "Unlock, Ignored Messages (dropped)",
 };
 
 static unsigned stim[S_NUM];
@@ -354,6 +356,17 @@ static void VUserInput_2(pPkt_t pkt, int status, void* usrptr)
                   pkt->data[TLP_TYPE_BYTE_OFFSET + 7] == MSG_ERR_FATAL))
         {
             // the endpoint's error Messages, which the checker judges (TL.ERR-MSG)
+        }
+        else if ((type & 0x38) == 0x30 && pkt->data[TLP_TYPE_BYTE_OFFSET + 7] == MSG_PME_TO_ACK)
+        {
+            // Messages(): routed Gather (5.3.3.2.1, Table 2-21), no data
+            if (type != (TL_MSG | MSG_ROUTE_GATHER))
+            {
+                VPrint("**** ERROR: RC model: PME_TO_Ack with Fmt/Type 0x%02x, 0x%02x expected\n", type,
+                       TL_MSG | MSG_ROUTE_GATHER);
+                errors++;
+            }
+            pme_acks++;
         }
         else
         {
@@ -1057,6 +1070,82 @@ static void Unsupported(pcieModelClass *pcie)
     // Still working
     uint32_t v;
     Request(pcie, TL_MRD32, FW_WINDOW_BASE, 0, &v, 0, "a read after the Unsupported Requests");
+}
+
+//-------------------------------------------------------------
+// Messages()
+//
+// The tester (not A7RC=1): the Messages from the RC an endpoint must act on or
+// drop, none of them an Unsupported Request (CFG.ERR-STATUS). The checker
+// judges the rest:
+//   - Set_Slot_Power_Limit, twice with other values, each time Device
+//     Capabilities read back (CFG.SLOT-PWR).
+//   - Unlock (2.2.8.4: an endpoint takes no lock) and the Ignored Messages
+//     Attention_Indicator_On and Attention_Button_Pressed (2.2.8.7): dropped.
+//   - PME_Turn_Off: its PME_TO_Ack waited for up to MSG_PME_ACK_NS
+//     (TL.PME-ACK), and the endpoint still answers. An endpoint without
+//     PME_TO_Ack sets A7RC_NO_PM_MSG.
+//-------------------------------------------------------------
+
+#define MSG_PME_ACK_NS        1000000       // the shortest wait the Root Port may give it
+#define MSG_ATTN_IND_ON       0x41          // Ignored Messages (2.2.8.7), routed Local
+#define MSG_ATTN_BUTTON       0x48
+
+static void Messages(pcieModelClass *pcie)
+{
+    const int ds = DevCtlDw(pcie);
+    if (ds == 0)
+    {
+        return;
+    }
+    DevStatusCheck(pcie, ds);
+
+    // Set_Slot_Power_Limit: value [7:0], scale [9:8] of the data
+    static const PktData_t sspl[2][4] = {{0x5a, 0x02, 0x00, 0x00}, {0xa5, 0x01, 0x00, 0x00}};
+    for (int i = 0; i < 2; i++)
+    {
+        pcie->message(MSG_SET_PWR_LIMIT, sspl[i], 4, 0, FW_REQUESTER_ID, 0);
+        stim[S_MSG_SSPL]++;
+        CfgSweepRd(pcie, ds - 4);               // Device Capabilities: the checker judges (CFG.SLOT-PWR)
+    }
+
+    // Unlock, and the Ignored Messages: built as an Unlock, queued, then the
+    // code and routing changed, the LCRC again
+    pcie->message(MSG_UNLOCK, NULL, 0, 0, FW_REQUESTER_ID, 0);
+    stim[S_MSG_IGNORED]++;
+    static const int ignored[2] = {MSG_ATTN_IND_ON, MSG_ATTN_BUTTON};
+    for (int i = 0; i < 2; i++)
+    {
+        PktData_t *p = pcie->message(MSG_UNLOCK, NULL, 0, 0, FW_REQUESTER_ID, 0, true);
+        p[TLP_TYPE_BYTE_OFFSET]     = TL_MSG | MSG_ROUTE_LOCAL;
+        p[TLP_TYPE_BYTE_OFFSET + 7] = (PktData_t)ignored[i];
+        CalcLcrc(p);
+        pcie->sendPacket();
+        stim[S_MSG_IGNORED]++;
+    }
+    LinkIdle(200, rc_node);
+    DevStatusCheck(pcie, ds);                   // the checker expects no error
+
+#ifndef A7RC_NO_PM_MSG
+    // PME_Turn_Off: PME_TO_Ack
+    const unsigned acks = pme_acks;
+    const uint64_t t0   = GetLinkTimeNs(rc_node);
+    pcie->message(MSG_PME_OFF, NULL, 0, 0, FW_REQUESTER_ID, 0);
+    stim[S_MSG_PME]++;
+    while (pme_acks == acks && GetLinkTimeNs(rc_node) < t0 + MSG_PME_ACK_NS)
+    {
+        LinkIdle(10, rc_node);
+    }
+    if (pme_acks != acks)                       // the checker judges it (TL.PME-ACK)
+    {
+        VPrint("===> RC model: PME_TO_Ack after %.1f us\n", (GetLinkTimeNs(rc_node) - t0) / 1000.0);
+    }
+#endif
+
+    // Still working
+    uint32_t v;
+    Request(pcie, TL_MRD32, FW_WINDOW_BASE, 0, &v, 0, "a read after the Messages");
+    DevStatusCheck(pcie, ds);
 }
 
 //-------------------------------------------------------------
@@ -3186,6 +3275,7 @@ extern "C" void VUserMain2(int node)
             Stream(pcie);
 #ifndef HM_PROBE                         // make HM_PROBE=1 RC=model: the endpoint puts the faults
             Unsupported(pcie);
+            Messages(pcie);
             Odd(pcie);
             Faults(pcie);
 #ifndef A7RC_NO_DMA                      // another project's endpoint without DMA

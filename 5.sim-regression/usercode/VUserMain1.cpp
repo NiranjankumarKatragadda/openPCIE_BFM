@@ -60,6 +60,7 @@ extern "C" {
 #include "ep_dma.h"
 #include "ep_msi.h"                    // the MSI doorbell
 #include "ep_err_msg.h"                // the error Messages (TL.ERR-MSG)
+#include "ep_msg.h"                    // PME_Turn_Off, Set_Slot_Power_Limit (Messages())
 #ifdef HM_PROBE
 #include "hm_probe.h"
 #endif
@@ -85,6 +86,8 @@ extern "C" {
 //   linkdown the endpoint goes electrically idle for good at the RC's BAR0 write
 #define FAULT_CRS_COUNT       3
 #define FAULT_LATE_TICKS      50000   // 200 us at Gen1: after the firmware's first request
+
+static pcieModelClass *ep_pcie = NULL;        // set by VUserMain1(): for the input callback
 
 #if defined(SIM_FAULT_CRS) || defined(SIM_FAULT_NOCPL)
 static pcieModelClass *fault_pcie = NULL;     // set by VUserMain1()
@@ -168,6 +171,10 @@ static void VUserInput_1(pPkt_t pkt, int status, void* usrptr)
     }
 
     EpDmaCpl(pkt);                              // the DMA's read data, compared
+    if (pkt->seq != DLLP_SEQ_ID && ep_pcie != NULL)
+    {
+        EpMsgIn(ep_pcie, pkt);                  // PME_Turn_Off, Set_Slot_Power_Limit
+    }
 
     // Once packet is finished with, the allocated space *must* be freed.
     // All input packets have their own memory space to avoid overwrites
@@ -385,6 +392,7 @@ extern "C" void VUserMain1(int node)
     SetOsMonitor(HmProbeOs, NULL, node);
 #endif
 #endif
+    ep_pcie = pcie;
 #if defined(SIM_FAULT_CRS) || defined(SIM_FAULT_NOCPL)
     fault_pcie = pcie;
 #endif
@@ -514,6 +522,7 @@ extern "C" void VUserMain1(int node)
         LinkIdle(100, node);
         UpdateLinkStatus(pcie, lanes, node);
         EpErrMsg(pcie, node);
+        EpMsg(pcie, node);
 #ifndef SIM_SWITCHED
         EpDma(pcie, node, LinkIdle);
         EpMsi(pcie, node);
