@@ -377,7 +377,7 @@ help:
 
 .PHONY: cocotb
 cocotb:
-	@$(MAKE) -C cocotb sim
+	@$(MAKE) -C cocotb sim-all
 
 clean:
 	@rm -rf $(WORK) cocotb/results.xml

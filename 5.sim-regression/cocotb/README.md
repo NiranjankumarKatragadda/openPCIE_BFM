@@ -33,3 +33,16 @@ Run `make -C 5.sim-regression cocotb OC_RTL=/path/to/openCologne-PCIE` (`OC_RTL`
 - **ASPM L0s/L1:** Link Capabilities advertises `ASPM_NONE` because the MAC implements neither L0s nor L1.
 - **Multiple Virtual Channels / Traffic Classes:** Only `VC0` is implemented.
 - **TRN error/cut-through sidebands:** `trn_tsrc_dsc`, `trn_terrfwd`, `trn_tstr`, `trn_trem`, `trn_rerrfwd`, and `trn_rsrc_dsc` are unsupported (poisoned completions reach user logic unflagged, and TX length is decoded from the TLP header).
+
+## Data Link Layer (`mac_if`) Tests (`test_dll_rc.py`)
+
+`cocotb_dll_tl_trn_wrap.sv` wraps `openCologne-PCIE` `dll_top` + `tl_top` + `trn_compat` at `mac_if` (tested against `openCologne-PCIE` commit `8393d36`). `test_dll_rc.py` bridges `cocotbext-pcie`'s `RootComplex` / `Port` DLL to `mac_if` and runs `SideChecker` on **both** `cocotbext-pcie` and `openCologne-PCIE` for `DL.*` (`DL.DLLP-CRC`, `DL.DLLP-TYPE`, `DL.DLLP-RSVD`, `DL.LCRC`, `DL.SEQ`, `DL.ACK-SEQ`, `DL.ACK-LAT`, `DL.NAK`, `DL.REPLAY`, `DL.REPLAY-ORDER`) and `FC.*` (`FC.INIT-ORDER`, `FC.INIT-MIN`, `FC.INIT-SAME`, `FC.INFINITE`, `FC.FORWARD`, `FC.RANGE`, `FC.UPDATE-PERIOD`, `FC.TLP-EARLY`, `FC.CPL-INF`, `FC.RETURN`) rules:
+
+```bash
+# Run both TRN and DLL suites (also invoked by `make -C 5.sim-regression cocotb`)
+make -C 5.sim-regression/cocotb sim-all
+
+# Run only the DLL suite with Verilator or Icarus
+make -C 5.sim-regression/cocotb sim WRAPPER=cocotb_dll_tl_trn_wrap COCOTB_TEST_MODULES=test_dll_rc SIM_BUILD=../work/cocotb_dll
+make -C 5.sim-regression/cocotb sim SIM=icarus WRAPPER=cocotb_dll_tl_trn_wrap COCOTB_TEST_MODULES=test_dll_rc SIM_BUILD=../work/cocotb_dll_icarus
+```

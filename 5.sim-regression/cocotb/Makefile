@@ -11,12 +11,18 @@ ifeq ($(wildcard $(OC_RTL)/5.sim/rtl.f),)
   $(error OC_RTL=$(OC_RTL) is missing or lacks 5.sim/rtl.f — clone openCologne-PCIE or pass OC_RTL=/path/to/openCologne-PCIE)
 endif
 
+WRAPPER ?= cocotb_tl_trn_wrap
 RTL_F_SRCS := $(shell grep -v '^[[:space:]]*//' $(OC_RTL)/5.sim/rtl.f | grep -v '^[[:space:]]*$$' | grep -v '^models/' | grep -v '^vip/' | sed 's|^\.\./|$(OC_RTL)/|')
 VERILOG_SOURCES = $(RTL_F_SRCS) \
-        $(if $(filter %/trn_compat.sv,$(RTL_F_SRCS)),,$(OC_RTL)/2.rtl/5.tlp/trn_compat.sv) \
-        ./cocotb_tl_trn_wrap.sv
+	$(if $(filter %/trn_compat.sv,$(RTL_F_SRCS)),,$(OC_RTL)/2.rtl/5.tlp/trn_compat.sv) \
+	./$(WRAPPER).sv
 SIM_BUILD ?= ../work/cocotb
-TOPLEVEL = cocotb_tl_trn_wrap
-COCOTB_TEST_MODULES = test_trn_rc
+TOPLEVEL ?= $(WRAPPER)
+COCOTB_TEST_MODULES ?= test_trn_rc
 EXTRA_ARGS += --timing --timescale 1ns/10ps ./cocotb_waivers.vlt
 include $(shell cocotb-config --makefiles)/Makefile.sim
+
+.PHONY: sim-all
+sim-all:
+	$(MAKE) sim WRAPPER=cocotb_tl_trn_wrap COCOTB_TEST_MODULES=test_trn_rc SIM_BUILD=../work/cocotb
+	$(MAKE) sim WRAPPER=cocotb_dll_tl_trn_wrap COCOTB_TEST_MODULES=test_dll_rc SIM_BUILD=../work/cocotb_dll
