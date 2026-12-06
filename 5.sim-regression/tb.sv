@@ -180,7 +180,10 @@ module tb #(
 
   if (X1) begin : g_x1
     // make WRAP=x1: the x1 Gen1 wrappers, RCPIPEx1__pcieVHost and
-    // PIPEx1__pcieVHost (no gen2 input, no Gen2ClkSel: the rate stays Gen1)
+    // PIPEx1__pcieVHost (no gen2 input, no Gen2ClkSel: the rate stays Gen1).
+    // Driven: undriven, Verilator's random start value (INIT_SEED) could be 1,
+    // and PCLK ran at the Gen2 rate
+    assign rc_gen2 = 1'b0;
     RCPIPEx1__pcieVHost #(
         .NodeNum   (2),  // 3.sw/a7rc/VUserMain2.cpp: the Artix-7 RC model
         .DataWidth (16)
