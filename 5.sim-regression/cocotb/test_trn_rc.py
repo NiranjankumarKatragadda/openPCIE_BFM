@@ -4,13 +4,14 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 import os
+import random
 import re
 import subprocess
 from pathlib import Path
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import Lock, RisingEdge
+from cocotb.triggers import FallingEdge, Lock, RisingEdge
 from cocotbext.pcie.core import RootComplex
 from cocotbext.pcie.core.dllp import Dllp, DllpType
 from cocotbext.pcie.core.tlp import Tlp, TlpType
@@ -52,6 +53,7 @@ class TlDllLink:
         self.port_delay = 0
         self._rx_lock = Lock()
         self.sent_tlps = []
+        self.backpressure_active = False
 
     async def ext_recv(self, pkt):
         if isinstance(pkt, Dllp):
@@ -101,9 +103,10 @@ class TlDllLink:
                     buf.extend(word)
                 if int(self.dut.tx_last_o.value):
                     tlp = Tlp.unpack(bytes(buf))
-                    self.dut.tx_ready_i.value = 0
-                    await RisingEdge(self.dut.clk)
-                    self.dut.tx_ready_i.value = 1
+                    if not self.backpressure_active:
+                        self.dut.tx_ready_i.value = 0
+                        await RisingEdge(self.dut.clk)
+                        self.dut.tx_ready_i.value = 1
                     await self.rp.downstream_recv(tlp)
 
 
@@ -310,3 +313,34 @@ async def test_compare_with_rc_model(dut):
             cc["data"] or "-",
         )
         assert vh_key == cc_key, f"TLP {idx} mismatch: pcieVHost={vh_key} != cocotbext-pcie={cc_key}"
+
+
+async def _drive_random_stalls(dut, rng):
+    while True:
+        await FallingEdge(dut.clk)
+        dut.trn_rdst_rdy_i.value = 0 if rng.random() < 0.25 else 1
+        dut.tx_ready_i.value = 0 if rng.random() < 0.25 else 1
+
+
+@cocotb.test()
+async def test_backpressure(dut):
+    seed = int(os.environ.get("SEED", "1"))
+    cocotb.log.info("SEED=%d", seed)
+    rng = random.Random(seed)
+    rc, ep_link = await _init_dut_and_link(dut)
+    ep_link.backpressure_active = True
+    cocotb.start_soon(_drive_random_stalls(dut, rng))
+
+    await rc.enumerate()
+    ep = rc.find_device((1, 0, 0))
+    assert ep is not None, "Endpoint not discovered under backpressure"
+    await rc.config_write(ep.pcie_id, 0x04, b"\x06\x00\x00\x00")
+    bar0 = ep.bar[0] & ~0xF
+    assert bar0 != 0, "BAR0 not assigned under backpressure"
+
+    await rc.mem_write(bar0 + 0x10, b"\xDE\xAD\xBE\xEF\xCA\xFE\xBA\xBE")
+    rd = await rc.mem_read(bar0 + 0x10, 8)
+    assert rd == b"\xDE\xAD\xBE\xEF\xCA\xFE\xBA\xBE", f"BAR0 2-DW mismatch (SEED={seed}): {rd.hex()}"
+    await rc.mem_write(bar0 + 0x24, b"\x12\x34\x56\x78")
+    rd4 = await rc.mem_read(bar0 + 0x24, 4)
+    assert rd4 == b"\x12\x34\x56\x78", f"BAR0 1-DW mismatch (SEED={seed}): {rd4.hex()}"
