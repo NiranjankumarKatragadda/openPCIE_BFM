@@ -14,7 +14,7 @@ from cocotb.clock import Clock
 from cocotb.triggers import FallingEdge, Lock, RisingEdge
 from cocotbext.pcie.core import RootComplex
 from cocotbext.pcie.core.dllp import Dllp, DllpType
-from cocotbext.pcie.core.tlp import Tlp, TlpType
+from cocotbext.pcie.core.tlp import CplStatus, Tlp, TlpType
 from cocotbext.pcie.core.utils import PcieId
 
 
@@ -66,8 +66,8 @@ class TlDllLink:
                 DllpType.INIT_FC2_CPL,
             ):
                 reply = Dllp(pkt)
-                reply.hdr_fc = 64
-                reply.data_fc = 512
+                reply.hdr_fc = 0
+                reply.data_fc = 0
                 await self.rp.downstream_port.ext_recv(reply)
             return
         self.sent_tlps.append(_format_tlp_record(pkt))
@@ -110,7 +110,42 @@ class TlDllLink:
                     await self.rp.downstream_recv(tlp)
 
 
-async def trn_bar0_responder(dut, mem, dev_id):
+def _first_be_offset(be):
+    for i in range(4):
+        if (be >> i) & 1:
+            return i
+    return 0
+
+
+def _last_be_pad(be):
+    for i in range(3, -1, -1):
+        if (be >> i) & 1:
+            return 3 - i
+    return 0
+
+
+async def _send_trn_tlp(dut, raw):
+    dws = [
+        int.from_bytes(raw[4 * k : 4 * k + 4], "big")
+        for k in range(len(raw) // 4)
+    ]
+    n_beats = (len(dws) + 1) // 2
+    for i in range(n_beats):
+        hi = dws[2 * i]
+        lo = dws[2 * i + 1] if (2 * i + 1) < len(dws) else 0
+        dut.trn_td_i.value = (hi << 32) | lo
+        dut.trn_tsof_i.value = 1 if i == 0 else 0
+        dut.trn_teof_i.value = 1 if i == n_beats - 1 else 0
+        dut.trn_tsrc_rdy_i.value = 1
+        await RisingEdge(dut.clk)
+        while not int(dut.trn_tdst_rdy_o.value):
+            await RisingEdge(dut.clk)
+    dut.trn_tsrc_rdy_i.value = 0
+    dut.trn_tsof_i.value = 0
+    dut.trn_teof_i.value = 0
+
+
+async def trn_bar0_responder(dut, mem, dev_id, cpl_max_bytes=64):
     buf = bytearray()
     while True:
         await RisingEdge(dut.clk)
@@ -127,39 +162,51 @@ async def trn_bar0_responder(dut, mem, dev_id):
                 buf.extend(dw_lo.to_bytes(4, "big"))
             if eof:
                 tlp = Tlp.unpack(bytes(buf))
-                offset = tlp.address & 0xFFF
+                offset = tlp.address & 0xFFFF
                 if tlp.fmt_type == TlpType.MEM_WRITE:
                     data = bytes(tlp.data)
-                    mem[offset : offset + len(data)] = data
+                    for k in range(tlp.length):
+                        if k == 0:
+                            be = tlp.first_be
+                        elif k == tlp.length - 1:
+                            be = tlp.last_be
+                        else:
+                            be = 0xF
+                        for b in range(4):
+                            if (be >> b) & 1:
+                                mem[offset + 4 * k + b] = data[4 * k + b]
                 elif tlp.fmt_type == TlpType.MEM_READ:
-                    nbytes = tlp.length * 4
-                    payload = bytes(mem[offset : offset + nbytes])
-                    cpl = Tlp.create_completion_data_for_tlp(tlp, dev_id)
-                    cpl.set_data(payload)
-                    cpl.byte_count = nbytes
-                    cpl.lower_address = tlp.address & 0x7F
-                    cpl_raw = cpl.pack()
-                    dws = [
-                        int.from_bytes(cpl_raw[4 * k : 4 * k + 4], "big")
-                        for k in range(len(cpl_raw) // 4)
-                    ]
-                    n_beats = (len(dws) + 1) // 2
-                    for i in range(n_beats):
-                        hi = dws[2 * i]
-                        lo = dws[2 * i + 1] if (2 * i + 1) < len(dws) else 0
-                        dut.trn_td_i.value = (hi << 32) | lo
-                        dut.trn_tsof_i.value = 1 if i == 0 else 0
-                        dut.trn_teof_i.value = 1 if i == n_beats - 1 else 0
-                        dut.trn_tsrc_rdy_i.value = 1
-                        await RisingEdge(dut.clk)
-                        while not int(dut.trn_tdst_rdy_o.value):
-                            await RisingEdge(dut.clk)
-                    dut.trn_tsrc_rdy_i.value = 0
-                    dut.trn_tsof_i.value = 0
-                    dut.trn_teof_i.value = 0
+                    if tlp.first_be == 0:
+                        total_bytes = 1
+                        first_off = 0
+                    else:
+                        first_off = _first_be_offset(tlp.first_be)
+                        last_be = tlp.last_be if tlp.length > 1 else tlp.first_be
+                        last_pad = _last_be_pad(last_be)
+                        total_bytes = tlp.length * 4 - first_off - last_pad
+                    rem_bytes = total_bytes
+                    cur_dw_off = offset
+                    cur_lower_addr = (tlp.address & 0x7C) | first_off
+                    cur_first_off = first_off
+                    while rem_bytes > 0:
+                        max_pay = min(cpl_max_bytes, rem_bytes + cur_first_off)
+                        chunk_dws = (max_pay + 3) // 4
+                        if chunk_dws == 0:
+                            chunk_dws = 1
+                        payload = bytes(mem[cur_dw_off : cur_dw_off + chunk_dws * 4])
+                        cpl = Tlp.create_completion_data_for_tlp(tlp, dev_id)
+                        cpl.set_data(payload)
+                        cpl.byte_count = rem_bytes
+                        cpl.lower_address = cur_lower_addr
+                        await _send_trn_tlp(dut, cpl.pack())
+                        sent_bytes = min(rem_bytes, chunk_dws * 4 - cur_first_off)
+                        rem_bytes -= sent_bytes
+                        cur_dw_off += chunk_dws * 4
+                        cur_lower_addr = (cur_lower_addr + sent_bytes) & 0x7F
+                        cur_first_off = 0
 
 
-async def _init_dut_and_link(dut):
+async def _init_dut_and_link(dut, rc_mps=0):
     cocotb.start_soon(Clock(dut.clk, 8, unit="ns").start())
     dut.rst_n.value = 0
     dut.dl_state_i.value = 0
@@ -189,18 +236,19 @@ async def _init_dut_and_link(dut):
             dut.fc_valid_i.value = 1
             dut.fc_pkt_type_i.value = pt
             dut.fc_class_i.value = fc_cls
-            dut.fc_hdr_i.value = 64
-            dut.fc_data_i.value = 512
+            dut.fc_hdr_i.value = 0 if fc_cls == 2 else 64
+            dut.fc_data_i.value = 0 if fc_cls == 2 else 512
             await RisingEdge(dut.clk)
     dut.dl_state_i.value = 3
     dut.fc_valid_i.value = 0
     await RisingEdge(dut.clk)
     assert int(dut.trn_lnk_up_o.value) == 1
 
-    bar_mem = bytearray(4096)
+    bar_mem = bytearray(65536)
     cocotb.start_soon(trn_bar0_responder(dut, bar_mem, PcieId(1, 0, 0)))
 
     rc = RootComplex()
+    rc.max_payload_size = rc_mps
     rp = rc.make_port()
     ep_link = TlDllLink(dut, rp)
     rp.downstream_port.other = ep_link
@@ -344,3 +392,51 @@ async def test_backpressure(dut):
     await rc.mem_write(bar0 + 0x24, b"\x12\x34\x56\x78")
     rd4 = await rc.mem_read(bar0 + 0x24, 4)
     assert rd4 == b"\x12\x34\x56\x78", f"BAR0 1-DW mismatch (SEED={seed}): {rd4.hex()}"
+
+
+@cocotb.test()
+async def test_more_transactions(dut):
+    rc, ep_link = await _init_dut_and_link(dut, rc_mps=1)
+    await rc.enumerate()
+    ep = rc.find_device((1, 0, 0))
+    assert ep is not None, "Endpoint not discovered"
+    dev_ctl = int.from_bytes(await rc.config_read(ep.pcie_id, 0x58, 4), "little")
+    assert ((dev_ctl >> 5) & 0x7) == 1, f"Expected 256B MPS (1) in DevCtl, got {(dev_ctl >> 5) & 0x7}"
+    await rc.config_write(ep.pcie_id, 0x04, b"\x06\x00\x00\x00")
+    bar0 = ep.bar[0] & ~0xF
+    assert bar0 != 0, "BAR0 not assigned"
+
+    # 1. Every DW length from 1 DW (4B) to Max_Payload_Size (64 DWs = 256B)
+    for dws in range(1, 65):
+        nbytes = dws * 4
+        pattern = bytes(((dws + i) & 0xFF) for i in range(nbytes))
+        await rc.mem_write(bar0 + 0x100, pattern)
+        rd = await rc.mem_read(bar0 + 0x100, nbytes)
+        assert rd == pattern, f"MPS sweep mismatch at {dws} DW ({nbytes}B)"
+
+    # 2. First/Last Byte Enables (sub-DW and unaligned multi-DW accesses)
+    await rc.mem_write(bar0 + 0x200, b"\xAA\xBB\xCC\xDD\xEE\xFF\x11\x22")
+    await rc.mem_write(bar0 + 0x201, b"\x55\x66")
+    rd_sub = await rc.mem_read(bar0 + 0x200, 4)
+    assert rd_sub == b"\xAA\x55\x66\xDD", f"FBE 1-DW mismatch: {rd_sub.hex()}"
+    await rc.mem_write(bar0 + 0x202, b"\x77\x88\x99\x00\x12")
+    rd_unaligned = await rc.mem_read(bar0 + 0x201, 6)
+    assert rd_unaligned == b"\x55\x77\x88\x99\x00\x12", f"FBE/LBE multi-DW mismatch: {rd_unaligned.hex()}"
+
+    # 3. Read spanning several completions (512B split into 64B completions)
+    big_pat = bytes(((i * 7 + 3) & 0xFF) for i in range(512))
+    await rc.mem_write(bar0 + 0x400, big_pat[:256])
+    await rc.mem_write(bar0 + 0x500, big_pat[256:])
+    ep_link.sent_tlps.clear()
+    rd_big = await rc.mem_read(bar0 + 0x400, 512)
+    assert rd_big == big_pat, "Multi-completion 512B readback mismatch"
+
+    # 4. Unmapped BAR address -> Unsupported Request (Cpl with UR)
+    unmapped_addr = bar0 + 0x20000
+    req = Tlp()
+    req.fmt_type = TlpType.MEM_READ
+    req.requester_id = PcieId(0, 0, 0)
+    req.set_addr_be(unmapped_addr, 4)
+    cpl_list = await rc.perform_nonposted_operation(req)
+    assert len(cpl_list) == 1, f"Expected 1 UR completion, got {len(cpl_list)}"
+    assert cpl_list[0].status == CplStatus.UR, f"Expected UR status, got {cpl_list[0].status}"
