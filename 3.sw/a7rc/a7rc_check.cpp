@@ -44,6 +44,7 @@
 //==========================================================================
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <string.h>
@@ -199,7 +200,7 @@ static Rule rules[R_NUM] =
     {"TL.CPL-ALL",      "2.3.1",   "every non-posted request completed"},
     {"DL.DLLP-CRC",     "3.4.1",   "DLLP CRC good"},
     {"DL.DLLP-TYPE",    "3.4.1",   "DLLP type defined, VC0 only"},
-    {"DL.NAK",          "3.5.3.1", "no Nak: the line is error-free, but for the RC's injected faults"},
+    {"DL.NAK",          "3.5.3.1", "no Nak: the line is error-free, but for the RC's injected faults (and the buffer slips of a common-clock endpoint, A7RC_CLOCKING)"},
     {"DL.LCRC",         "3.5.2.1", "TLP LCRC good, or inverted with EDB"},
     {"DL.SEQ",          "3.5.2.1", "TLP sequence numbers from 0, one up per new TLP"},
     {"DL.REPLAY",       "3.5.2.1", "a replay only after an RC Nak that asks for one, or once the replay timer expired, and by twice the timer"},
@@ -301,6 +302,13 @@ static bool     ErrMsgOn(const int em, const uint32_t en);
 static unsigned rc_nullified  = 0;      // the RC's nullified TLPs (FAULT_TX_NULLIFY): on the wire, not sent
 static bool     poison_np     = false;  // a poisoned non-posted request: its UR, and maybe Non-Fatal too
 static unsigned ep_naks       = 0;      // the endpoint's Naks
+// A7RC_CLOCKING=common: the endpoint has a common REFCLK only, no clock tolerance
+// compensation (4.2.7). With a clock offset on the line (A7RC_PPM, the endpoint's
+// REFCLK off the RC's) its receive buffer slips, may corrupt a TLP, and Naks it:
+// those Naks are expected, counted, and reported, not violations
+static bool     chk_slips     = false;
+static double   chk_ppm       = 0.0;
+static unsigned ep_slip_naks  = 0;      // its Naks with no fault of the RC's behind them
 static unsigned rc_naks       = 0;      // for the report: the RC's Naks, the endpoint's replays
 static unsigned ep_rpl_runs   = 0, ep_rpl_tlps = 0;
 static unsigned ep_rpl_noprog[2] = {0, 0};   // the endpoint's replays since an Ack or Nak advanced (its REPLAY_NUM): with, without a replay that crossed that Ack
@@ -562,7 +570,8 @@ static const char *Framing(const PktData_t *d, const bool tlp)
 
 static void RxAckNak(const bool nak, const int seq)
 {
-    Check(R_NAK, !nak || rc_bad_seq >= 0, "Nak, sequence number %d", seq);
+    Check(R_NAK, !nak || rc_bad_seq >= 0 || chk_slips, "Nak, sequence number %d", seq);
+    ep_slip_naks += nak && rc_bad_seq < 0 && chk_slips;
     ep_naks += nak;
 
     // A bad TLP: Naked with the sequence number before it, not Acked
@@ -2418,6 +2427,16 @@ void ChkInit(const int node)
     chk_width = (lanes == 4) ? 4 : 1;
     SetPktMonitor(Monitor, NULL, node);
     SetOsMonitor(OsMonitor, NULL, node);
+
+    const char *clk = getenv("A7RC_CLOCKING");
+    const char *ppm = getenv("A7RC_PPM");
+    chk_ppm         = (ppm && *ppm) ? atof(ppm) : 0.0;
+    chk_slips       = clk && !strcmp(clk, "common") && chk_ppm != 0.0;
+    if (chk_slips)
+    {
+        VPrint("===> Checker: a common-clock endpoint (A7RC_CLOCKING) on a line %g ppm off: its receive "
+               "buffer slips, so its Naks are expected (4.2.7)\n", chk_ppm);
+    }
 }
 
 int ChkReport(void)
@@ -2458,6 +2477,11 @@ int ChkReport(void)
     }
     VPrint("===> Checker: the RC sent %u Nak(s); the endpoint sent %u TLP(s) again, in %u replay(s)\n", rc_naks,
            ep_rpl_tlps, ep_rpl_runs);
+    if (chk_slips)
+    {
+        VPrint("===> Checker: %u Nak(s) from the endpoint after its receive buffer slipped (A7RC_CLOCKING=common, "
+               "%g ppm)\n", ep_slip_naks, chk_ppm);
+    }
 
     // The probe: min to max ns, how many, and the limit
     auto probe = [](const char *what, const Probe &p, const char *limit) {
