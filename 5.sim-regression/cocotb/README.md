@@ -5,24 +5,18 @@ SPDX-FileCopyrightText: 2026 CHILI.CHIPS.LLC
 SPDX-License-Identifier: BSD-3-Clause
 -->
 
-# Cocotb + cocotbext-pcie Step 1 (TL + 7-Series TRN)
+# Cocotb + cocotbext-pcie Step 1 (tl_top + trn_compat)
 
-Drives `openCologne-PCIE` `tl_top` + `trn_compat` with `cocotbext-pcie` `RootComplex`
-(`test_trn_rc.py`):
+Drives openCologne-PCIE's Transaction Layer (`tl_top`) and 7-series TRN shim (`trn_compat`) using `cocotbext-pcie`'s `RootComplex` (`cocotb 2.x`).
 
-- Enumerates endpoint `01:00.0` (`Vendor/Device 0xCC00:0xCC00`), sizes and assigns `BAR0` (`4 KiB`).
-- Verifies 2-DW (8-byte) and 1-DW (4-byte) `mem_write` / `mem_read` round-trips via a 7-series TRN BAR0 responder.
+- **Tested `openCologne-PCIE` commit:** `8393d36`
+- **Simulators:** Verilator (`--timing --timescale 1ns/10ps`, with scoped `cocotb_waivers.vlt` for upstream `tlp_rx.sv::h_ctx` `UNOPTFLAT`). Icarus Verilog is not supported because `openCologne-PCIE` uses SystemVerilog interface ports and unpacked structs in `csr_pkg.sv`.
 
-## Sources & Tested Commit
+## Tests
 
-- `OC_RTL` defaults to `$(HOME)/openCologne-PCIE` and reads RTL sources from `$(OC_RTL)/5.sim/rtl.f`.
-- Verified against `chili-chips/openCologne-PCIE` commit `8393d36` (`main`).
+1. `test_enum_and_bar0_rw`: Enumerates the endpoint, assigns `BAR0`, enables Memory Space + Bus Master, and performs 2-DW and 1-DW BAR0 write/readback checks.
+2. `test_compare_with_rc_model` (Issue #9, Item 1b): Runs `pcieVHost` (`make -C .. run SIM=verilator A7RC=1` with `RC_TLP_LOG=1`) and `cocotbext-pcie` through the same Config + `BAR0` 1-DW `MWr32`/`MRd32` sequence, prints every TLP each model sends, and fails on any mismatch in `type`, `address`, `length`, or `data`.
 
-## Simulator Support
+## Usage
 
-- **Verilator >= 5.036** with **cocotb 2.1.0** and **cocotbext-pcie** (`--timing --timescale 1ns/10ps`, zero `-Wno-*` waivers).
-- **Icarus Verilog 12.0** is not supported for this target because it cannot compile SystemVerilog `interface.modport` ports on `tl_top.sv` and `trn_compat.sv`.
-
-## Run
-
-    make -C 5.sim-regression cocotb
+Run `make -C 5.sim-regression cocotb OC_RTL=/path/to/openCologne-PCIE` (`OC_RTL` defaults to `$(HOME)/openCologne-PCIE` and fails with an explicit message if `$(OC_RTL)/5.sim/rtl.f` is missing). Both `make sanity` and `make regression` run `cocotb` when `cocotb-config` and `OC_RTL` are present, and skip with a message otherwise.

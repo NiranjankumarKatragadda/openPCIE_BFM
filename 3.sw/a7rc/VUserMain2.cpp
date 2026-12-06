@@ -418,6 +418,27 @@ static int WaitForCpl(const int tag, const int bytes, const char *what)
 // Returns the Completion Status; the data read in *rdata.
 //-------------------------------------------------------------
 
+static void LogRcTlp(const char *type, uint32_t addr, int len_dw, const PktData_t *data, int nbytes)
+{
+    static int enabled = -1;
+    if (enabled < 0)
+    {
+        const char *env = getenv("RC_TLP_LOG");
+        enabled = (env && env[0] == '1') ? 1 : 0;
+    }
+    if (!enabled)
+    {
+        return;
+    }
+    char hex[128] = "";
+    int pos = 0;
+    for (int i = 0; i < nbytes && pos < (int)sizeof(hex) - 3; i++)
+    {
+        pos += snprintf(hex + pos, sizeof(hex) - pos, "%02x", data[i]);
+    }
+    VPrint("RC_TLP type=%s addr=0x%08x len=%d data=%s\n", type, addr, len_dw, hex);
+}
+
 static int Request(pcieModelClass *pcie, const int type, const uint32_t addr, const uint32_t wdata,
                    uint32_t *rdata, int wait_ns, const char *what)
 {
@@ -434,16 +455,19 @@ static int Request(pcieModelClass *pcie, const int type, const uint32_t addr, co
         switch (type)
         {
         case TL_CFGRD0:
+            LogRcTlp("CfgRd0", addr, 1, NULL, 0);
             pcie->cfgRead(addr, 4, tag, FW_REQUESTER_ID, SEND);
             break;
         case TL_CFGWR0:
         {
             PktData_t buf[4] = {(PktData_t)(wdata & 0xff), (PktData_t)((wdata >> 8) & 0xff),
                                 (PktData_t)((wdata >> 16) & 0xff), (PktData_t)(wdata >> 24)};
+            LogRcTlp("CfgWr0", addr, 1, buf, 4);
             pcie->cfgWrite(addr, buf, 4, tag, FW_REQUESTER_ID, SEND);
             break;
         }
         default:
+            LogRcTlp("MRd32", addr, 1, NULL, 0);
             pcie->memRead(addr, 4, tag, FW_REQUESTER_ID, SEND);
             break;
         }
@@ -639,6 +663,7 @@ static uint32_t Firmware(pcieModelClass *pcie)
 
     FwWait(cpl_ns, FW_MWR_NS + ((GetLinkSpeed(rc_node) == 1) ? FW_GEN1_NS : 0), FW_MODEL_RX_TX_NS);
     uint64_t mwr_ns = GetLinkTimeNs(rc_node);
+    LogRcTlp("MWr32", test_addr, 1, buf, 4);
     pcie->memWrite(test_addr, buf, 4, tx_tag++ & 0x1f, FW_REQUESTER_ID, SEND);
 
     FwWait(mwr_ns, FW_MRD_NS, 0);

@@ -3,6 +3,11 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
+import os
+import re
+import subprocess
+from pathlib import Path
+
 import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import Lock, RisingEdge
@@ -12,12 +17,41 @@ from cocotbext.pcie.core.tlp import Tlp, TlpType
 from cocotbext.pcie.core.utils import PcieId
 
 
+def _tlp_type_name(fmt_type):
+    if fmt_type == TlpType.CFG_READ_0:
+        return "CfgRd0"
+    if fmt_type == TlpType.CFG_WRITE_0:
+        return "CfgWr0"
+    if fmt_type == TlpType.MEM_WRITE:
+        return "MWr32"
+    if fmt_type == TlpType.MEM_READ:
+        return "MRd32"
+    return str(fmt_type)
+
+
+def _format_tlp_record(tlp):
+    tname = _tlp_type_name(tlp.fmt_type)
+    if tlp.fmt_type in (TlpType.CFG_READ_0, TlpType.CFG_WRITE_0):
+        raw = tlp.pack()
+        addr = int.from_bytes(raw[8:12], 'big') & 0xFFFFFFFC
+    else:
+        addr = tlp.address
+    data_hex = bytes(tlp.data).hex() if getattr(tlp, "data", None) else ""
+    return {
+        "type": tname,
+        "addr": addr,
+        "len": int(tlp.length),
+        "data": data_hex,
+    }
+
+
 class TlDllLink:
     def __init__(self, dut, rp):
         self.dut = dut
         self.rp = rp
         self.port_delay = 0
         self._rx_lock = Lock()
+        self.sent_tlps = []
 
     async def ext_recv(self, pkt):
         if isinstance(pkt, Dllp):
@@ -34,6 +68,7 @@ class TlDllLink:
                 reply.data_fc = 512
                 await self.rp.downstream_port.ext_recv(reply)
             return
+        self.sent_tlps.append(_format_tlp_record(pkt))
         await self._to_dut(pkt)
 
     async def _to_dut(self, pkt):
@@ -121,8 +156,7 @@ async def trn_bar0_responder(dut, mem, dev_id):
                     dut.trn_teof_i.value = 0
 
 
-@cocotb.test()
-async def test_enum_and_bar0_rw(dut):
+async def _init_dut_and_link(dut):
     cocotb.start_soon(Clock(dut.clk, 8, unit="ns").start())
     dut.rst_n.value = 0
     dut.dl_state_i.value = 0
@@ -146,7 +180,7 @@ async def test_enum_and_bar0_rw(dut):
         await RisingEdge(dut.clk)
 
     dut.rst_n.value = 1
-    for st, pt in [(1, 1), (2, 3)]:  # DL_INITFC1/INITFC1, DL_INITFC2/INITFC2
+    for st, pt in [(1, 1), (2, 3)]:
         dut.dl_state_i.value = st
         for fc_cls in range(3):
             dut.fc_valid_i.value = 1
@@ -155,7 +189,7 @@ async def test_enum_and_bar0_rw(dut):
             dut.fc_hdr_i.value = 64
             dut.fc_data_i.value = 512
             await RisingEdge(dut.clk)
-    dut.dl_state_i.value = 3  # DL_ACTIVE
+    dut.dl_state_i.value = 3
     dut.fc_valid_i.value = 0
     await RisingEdge(dut.clk)
     assert int(dut.trn_lnk_up_o.value) == 1
@@ -168,7 +202,41 @@ async def test_enum_and_bar0_rw(dut):
     ep_link = TlDllLink(dut, rp)
     rp.downstream_port.other = ep_link
     cocotb.start_soon(ep_link.run_dut_tx_monitor())
+    return rc, ep_link
 
+
+def _run_pcievhost_rc():
+    sim_dir = Path(__file__).resolve().parent.parent
+    env = os.environ.copy()
+    env["RC_TLP_LOG"] = "1"
+    proc = subprocess.run(
+        ["make", "-C", str(sim_dir), "run", "SIM=verilator", "A7RC=1"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"pcieVHost run failed:\n{proc.stdout}\n{proc.stderr}"
+    tlps = []
+    pat = re.compile(r"RC_TLP type=(\S+) addr=(0x[0-9a-fA-F]+) len=(\d+) data=([0-9a-fA-F]*)")
+    for line in proc.stdout.splitlines():
+        m = pat.search(line)
+        if m:
+            tlps.append(
+                {
+                    "type": m.group(1),
+                    "addr": int(m.group(2), 16),
+                    "len": int(m.group(3)),
+                    "data": m.group(4).lower(),
+                }
+            )
+    assert tlps, "No RC_TLP records captured from pcieVHost run"
+    return tlps
+
+
+@cocotb.test()
+async def test_enum_and_bar0_rw(dut):
+    rc, _ = await _init_dut_and_link(dut)
     await rc.enumerate()
     ep = rc.find_device((1, 0, 0))
     assert ep is not None, "Endpoint not discovered during enumeration"
@@ -182,3 +250,63 @@ async def test_enum_and_bar0_rw(dut):
     await rc.mem_write(bar0 + 0x24, b"\x12\x34\x56\x78")
     rd4 = await rc.mem_read(bar0 + 0x24, 4)
     assert rd4 == b"\x12\x34\x56\x78", f"BAR0 1-DW mismatch: {rd4.hex()}"
+
+
+@cocotb.test()
+async def test_compare_with_rc_model(dut):
+    rc_tlps = _run_pcievhost_rc()
+    rc_seq = [
+        t
+        for t in rc_tlps
+        if (t["type"] == "CfgWr0" and t["addr"] == 0x01000004 and t["data"] == "06000000")
+        or (t["type"] in ("MWr32", "MRd32") and t["addr"] == 0x80000000)
+    ]
+    assert len(rc_seq) >= 3, f"Expected Command+MWr32+MRd32 from pcieVHost, got {rc_seq}"
+    rc_seq = rc_seq[:3]
+
+    rc, ep_link = await _init_dut_and_link(dut)
+    await rc.enumerate()
+    ep = rc.find_device((1, 0, 0))
+    assert ep is not None, "Endpoint not discovered during enumeration"
+    bar0 = ep.bar[0] & ~0xF
+    assert bar0 != 0, "BAR0 not assigned"
+
+    ep_link.sent_tlps.clear()
+    await rc.config_write(ep.pcie_id, 0x04, b"\x06\x00\x00\x00")
+    await rc.mem_write(bar0, b"\x00\x00\x00\x06")
+    rd = await rc.mem_read(bar0, 4)
+    assert rd == b"\x00\x00\x00\x06", f"cocotbext-pcie BAR0 readback mismatch: {rd.hex()}"
+
+    cc_seq = list(ep_link.sent_tlps)
+    assert len(cc_seq) == len(rc_seq), f"TLP count mismatch: pcieVHost={len(rc_seq)} cocotbext={len(cc_seq)}"
+
+    for idx, (vh, cc) in enumerate(zip(rc_seq, cc_seq)):
+        vh_key = (
+            vh["type"],
+            vh["addr"] - 0x80000000 if vh["type"] in ("MWr32", "MRd32") else vh["addr"],
+            vh["len"],
+            vh["data"],
+        )
+        cc_key = (
+            cc["type"],
+            cc["addr"] - bar0 if cc["type"] in ("MWr32", "MRd32") else cc["addr"],
+            cc["len"],
+            cc["data"],
+        )
+        cocotb.log.info(
+            "[%d] pcieVHost:      type=%s addr=0x%08x len=%d data=%s",
+            idx,
+            vh["type"],
+            vh["addr"],
+            vh["len"],
+            vh["data"] or "-",
+        )
+        cocotb.log.info(
+            "[%d] cocotbext-pcie: type=%s addr=0x%08x len=%d data=%s",
+            idx,
+            cc["type"],
+            cc["addr"],
+            cc["len"],
+            cc["data"] or "-",
+        )
+        assert vh_key == cc_key, f"TLP {idx} mismatch: pcieVHost={vh_key} != cocotbext-pcie={cc_key}"
