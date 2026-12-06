@@ -39,5 +39,20 @@ r=$(grep -a -m1 '^race detection:' $LOG/janushdl.log)
 case "$r" in *"no races found"*) ;; *) fails=$((fails + 1));; esac
 printf '%-16s %4d s  %-36s %s\n' race-detect 0 "janushdl --race-detect" "${r:-no race report, see $LOG/janushdl.log}"
 
+
+# Cocotb + cocotbext-pcie (skipped if cocotb-config or OC_RTL is missing)
+OC_RTL="${OC_RTL:-$HOME/openCologne-PCIE}"
+if command -v cocotb-config >/dev/null 2>&1 && [ -f "$OC_RTL/5.sim/rtl.f" ]; then
+    t0=$SECONDS
+    make --no-print-directory cocotb OC_RTL="$OC_RTL" > $LOG/cocotb.log 2>&1 && ok=1 || ok=0
+    if [ $ok -eq 0 ]; then
+        fails=$((fails + 1))
+    fi
+    r=$(grep -a -m1 'TESTS=' $LOG/cocotb.log || echo "see $LOG/cocotb.log")
+    printf '%-16s %4d s  %-36s %s\n' cocotb $((SECONDS - t0)) "cocotb (OC_RTL)" "$r"
+else
+    echo "cocotb: skipped (cocotb-config or $OC_RTL/5.sim/rtl.f missing)"
+fi
+
 echo "sanity: $fails failed"
 [ $fails = 0 ]
