@@ -23,4 +23,5 @@
 *.hex     text eol=lf
 *.md      text eol=lf
 *.toml    text eol=lf
+*.filelist text eol=lf
 Makefile* text eol=lf

@@ -93,6 +93,7 @@ EXTERN uint64_t GetLtssmEiosNs   (const int node);   // its last EIOS in Recover
 EXTERN uint64_t GetLtssmIdleNs   (const int node);   // Configuration.Idle/Recovery.Idle began, else 0
 EXTERN uint64_t GetLtssmLastIdleNs(const int node);  // ... the last of them began, kept through L0
 EXTERN uint64_t GetLtssmRecoveryNs(const int node);  // the Recovery after it began, else 0
+EXTERN uint64_t GetLtssmTs2Ns    (const int node);   // its first TS2 of the last Polling.Configuration, Configuration.Complete, Recovery.RcvrCfg
 EXTERN void SetLtssmIdleWithhold (const int node);   // the next Recovery.Idle: TS2s, no Idle data
 EXTERN uint64_t GetLtssmIdleToNs (const int node);   // ... the partner's TS1s, so long after it began (0: none)
 EXTERN void SetLtssmLockBreak    (const int node);   // the next Recovery.RcvrLock: never 8 good TS1 in a row

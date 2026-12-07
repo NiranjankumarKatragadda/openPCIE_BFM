@@ -154,7 +154,7 @@ module pipe_mac_adapter
   int  wait_cnt;
   bit  waiting;
 
-  assign waiting = (state inside {PHY_RDY, DETECT, TO_P0, RATE});
+  assign waiting = (state == PHY_RDY) || (state == DETECT) || (state == TO_P0) || (state == RATE);
 
   always_ff @(posedge pclk or negedge rst_n) begin
     if (!rst_n)       wait_cnt <= 0;
@@ -192,6 +192,9 @@ module pipe_mac_adapter
   //------------------------------------------------------------------
   // The PIPE rules the adapter keeps (PIPE 3.0, Base 2.1 4.2.6.1)
   //------------------------------------------------------------------
+  // Concurrent assertions; on Icarus, which has none, the same rules as
+  // immediate assertions (below). Keep the two alike
+`ifndef __ICARUS__
   // receiver detection only in P1, with the transmitter idle, and held until
   // PhyStatus answers it
   a_det_p1: assert property (@(posedge pclk) disable iff (!rst_n)
@@ -212,6 +215,10 @@ module pipe_mac_adapter
       !(&tx_elec_idle) |-> (powerdown == P0))
     else $fatal(1, "pipe_mac_adapter: TX active outside P0");
 
+  a_rate_idle: assert property (@(posedge pclk) disable iff (!rst_n)
+      $changed(rate) |-> $past(&tx_elec_idle))
+    else $fatal(1, "pipe_mac_adapter: Rate change asked with TX active");
+
   // the PHY: it answers, only when asked, and drives no X out of Reset
   a_phy_answers: assert property (@(posedge pclk) disable iff (!rst_n)
       wait_cnt < PHYSTATUS_TO)
@@ -225,10 +232,70 @@ module pipe_mac_adapter
   a_phy_known: assert property (@(posedge pclk) disable iff (!rst_n)
       !mac_reset |-> !$isunknown({phy_status, rx_status}))
     else $fatal(1, "pipe_mac_adapter: PhyStatus or RxStatus unknown");
+`else
+  // Icarus: immediate assertions at the PCLK edge read the values before the
+  // edge, as a concurrent assertion samples them; the _q flops hold the PCLK
+  // before ($past, $rose, $fell, $changed)
+  logic det_q;    // TxDetectRx
+  logic stat_q;   // PhyStatus
+  logic found_q;  // a receiver, answered
+  logic p0_q;     // in P0
+  logic rate_q;
+  logic idle_q;   // TX idle on every lane
 
-  a_rate_idle: assert property (@(posedge pclk) disable iff (!rst_n)
-      $changed(rate) |-> $past(&tx_elec_idle))
-    else $fatal(1, "pipe_mac_adapter: Rate change asked with TX active");
+  always_ff @(posedge pclk) begin
+    det_q   <= tx_detect_rx;
+    stat_q  <= (phy_status === 1'b1);
+    found_q <= (rx_status[0] == 3'b011) && (phy_status === 1'b1);
+    p0_q    <= (powerdown == P0);
+    rate_q  <= rate;
+    idle_q  <= &tx_elec_idle;
+  end
+
+  always @(posedge pclk) begin
+    if (rst_n) begin
+      // receiver detection only in P1, with the transmitter idle, and held
+      // until PhyStatus answers it
+      if (tx_detect_rx) begin
+        a_det_p1: assert ((powerdown == P1) && (&tx_elec_idle))
+          else $fatal(1, "pipe_mac_adapter: TxDetectRx outside P1 or with TX active");
+      end
+      if (det_q && !tx_detect_rx) begin
+        a_det_held: assert (stat_q)
+          else $fatal(1, "pipe_mac_adapter: TxDetectRx dropped before PhyStatus");
+      end
+
+      // P0 only after a receiver was found
+      if ((powerdown == P0) && !p0_q) begin
+        a_p0_found: assert (found_q)
+          else $fatal(1, "pipe_mac_adapter: P0 without a receiver");
+      end
+
+      // data only in P0; a rate change only when the model was idle
+      if (!(&tx_elec_idle)) begin
+        a_tx_p0: assert (powerdown == P0)
+          else $fatal(1, "pipe_mac_adapter: TX active outside P0");
+      end
+      if (rate != rate_q) begin
+        a_rate_idle: assert (idle_q)
+          else $fatal(1, "pipe_mac_adapter: Rate change asked with TX active");
+      end
+
+      // the PHY: it answers, only when asked, and drives no X out of Reset
+      a_phy_answers: assert (wait_cnt < PHYSTATUS_TO)
+        else $fatal(1, "pipe_mac_adapter: no PhyStatus in %0d PCLK (state %s)", PHYSTATUS_TO,
+                    state.name());
+      if (phy_status === 1'b1) begin
+        a_phy_asked: assert ((state != QUIET) && (state != L0))
+          else $fatal(1, "pipe_mac_adapter: PhyStatus unasked (state %s)", state.name());
+      end
+      if (!mac_reset) begin
+        a_phy_known: assert (!$isunknown({phy_status, rx_status}))
+          else $fatal(1, "pipe_mac_adapter: PhyStatus or RxStatus unknown");
+      end
+    end
+  end
+`endif
 
 endmodule: pipe_mac_adapter
 

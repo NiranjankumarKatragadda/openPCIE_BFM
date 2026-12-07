@@ -2470,7 +2470,7 @@ static void Retrain(pcieModelClass *pcie)
 // make IDLE_TO=1 (A7RC_IDLE_TO, read at run time; off by default: 2-4 ms of
 // link time): a Recovery in which the RC sends TS2s in Recovery.Idle, no Idle
 // data. The endpoint's Recovery.Idle times out after 2 ms, the first time
-// to Recovery.RcvrLock, not Detect (4.2.6.4.5, PL.IDLE-TO); the link
+// to Recovery.RcvrLock, not Detect (4.2.6.4.4, PL.IDLE-TO); the link
 // retrains from there and the reads complete (TL.CPL-ALL).
 //-------------------------------------------------------------
 

@@ -17,6 +17,8 @@
 #                       Serialiser.sv: no include files, no macros, no
 #                       `timescale; they import 2.rtl/openPCIE_BFM_pkg.sv,
 #                       compiled first
+#   $VIP_DIR/vip.filelist  the HDL a bench compiles, after 2.rtl/bfm.filelist
+#                       (paths relative to it; not f_mem_model.sv)
 #
 # Our changes to upstream are in 1.upstream/vip/ (4.build/vip-import.sh) and in
 # 1.upstream/patches/: pcievhost-speed.patch and vproc-coroutine.patch (VIP_PATCH
@@ -196,6 +198,13 @@ done
 # (`PcieVHostSampleDel), no clkmux self-test
 for f in pcieVHost.sv pcieVHostPipex1.sv; do lf "$PV/$f" > "$B/hdl/$f"; done
 for f in clkmux.sv Serialiser.sv; do lf "$PL/$f" > "$B/hdl/$f"; done
+
+# vip.filelist: the HDL a bench compiles, after 2.rtl/bfm.filelist (it imports
+# openPCIE_BFM_pkg), paths relative to the list (4.build/filelist.sh). Not
+# f_mem_model.sv: no bench instantiates it; one that does names it itself
+{ echo '// the VIP HDL (openPCIE_BFM 4.build/build-vip.sh), after 2.rtl/bfm.filelist'
+  for f in f_VProc.sv clkmux.sv Serialiser.sv pcieVHost.sv pcieVHostPipex1.sv; do echo "hdl/$f"; done
+} > "$B/vip.filelist"
 
 # ---- Icarus: the same C models, over VPI instead of DPI-C ------------------------
 #   libcosimica.a  VProc, its VPI table supplied by pcieVHost's veriuser.c

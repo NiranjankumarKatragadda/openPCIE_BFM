@@ -153,9 +153,23 @@ static int AckTable(const int gen)
 #define CHK_RCVRLOCK_NS       23900000  // Recovery.RcvrLock times out, to Recovery.Speed: 24 ms (4.2.6.4.1),
                                         // less the time the RC takes to see the Recovery (receiver lock)
 #define CHK_SC_TS2            32        // TS2s with speed_change before Recovery.Speed (4.2.6.4.3)
-#define CHK_IDLE_TO_NS        2000000   // Recovery.Idle times out: 2 ms (4.2.6.4.5)
+#define CHK_IDLE_TO_NS        2000000   // Recovery.Idle times out: 2 ms (4.2.6.4.4)
 #define CHK_IDLE_TO_EARLY_NS  5000      // ... less 5 us: the endpoint may begin it before the RC
 #define CHK_IDLE_TO_LATE_NS   100000    // ... plus 5%
+// PL.TS-COUNT: TS1 in Polling.Active (4.2.6.2.1); 16 with LTSSM_ABBREVIATED, the
+// pcieVHost LTSSM's short training (ltssm.c), or -DCHK_POLL_TS1=N for an
+// endpoint with a shortened Polling.Active of its own
+#ifndef CHK_POLL_TS1
+#ifdef LTSSM_ABBREVIATED
+#define CHK_POLL_TS1          16
+#else
+#define CHK_POLL_TS1          1024
+#endif
+#endif
+#define CHK_CFG_TS2           16        // TS2 after one received: Polling.Configuration (4.2.6.2.3),
+                                        // Configuration.Complete (4.2.6.3.5), Recovery.RcvrCfg (4.2.6.4.3)
+#define CHK_IDLE_SYM          16        // Idle data after one received: Configuration.Idle (4.2.6.3.6),
+                                        // Recovery.Idle (4.2.6.4.4)
 
 // ---- Rules ----------------------------------------------------------------
 
@@ -169,7 +183,7 @@ enum
     R_CFG_RW1C, R_CFG_FN, R_ORDER, R_DLLP_RSVD, R_FC_INIT_MIN, R_FC_CPL_INF, R_FC_RETURN, R_FRAMING,
     R_UR, R_CRS, R_ERR_STATUS, R_REPLAY_ORDER, R_BAD_TLP, R_DUPLICATE, R_REPLAY_NUM, R_REQ_BME, R_ERR_MSG,
     R_PL_L0_ONLY, R_PL_SPEED, R_PL_TS_FIELDS, R_PL_SKP, R_PL_EIOS, R_PL_IDLE_TO, R_CFG_MSI_CAP, R_TL_MSI,
-    R_PME_ACK, R_CFG_SLOT_PWR,
+    R_PME_ACK, R_CFG_SLOT_PWR, R_PL_TS_COUNT,
     R_NUM
 };
 
@@ -245,11 +259,12 @@ static Rule rules[R_NUM] =
     {"PL.TS-FIELDS",    "4.2.4.1", "TS1/TS2: Data Rate bit 1 set, bits 0, 3-5 0, speed_change not in Polling or Configuration, the same rates there; Training Control 0 but Disable Scrambling (bits 5-7 reserved; the RC directs no Hot Reset, Disable, Loopback or Compliance Receive); after Configuration, the Link and Lane Numbers it set, or PAD once Recovery.RcvrLock may have timed out to Configuration (24 ms)"},
     {"PL.SKP",          "4.2.7.1", "SKP Ordered Sets, lane 0: in Polling, Configuration, Recovery (but while the endpoint is electrically idle there) and L0 never more than 1538 + Max_Payload_Size + 28 Symbol Times apart (4.2.7.2); in L0 one per 1180 to 1538 (give or take one per L0 period)"},
     {"PL.EIOS",         "4.2.4.2", "EIOS from the endpoint, lane 0: only in Recovery, on the way to Recovery.Speed (after TS2s with speed_change, at 2.5 GT/s with 5.0 GT/s on both sides; or, at 5.0 GT/s or back from a changed rate, after RcvrLock timed out with TS1 only, 4.2.6.4.1, or in RcvrCfg, after its TS2, once the RC sent EIOS, 4.2.6.4.3); one at 2.5 GT/s, two in a row at 5.0 GT/s; at least 32 TS2s with speed_change before (counted from its first); then electrically idle until the RC is, and for at least 800 ns after the later EIOS, 6 us without speed_change (4.2.6.4.2)"},
-    {"PL.IDLE-TO",     "4.2.6.4.5", "Recovery.Idle without Idle data from the RC (make IDLE_TO=1): the endpoint times out after 2 ms (-5 us for its earlier start, +5%) to Recovery.RcvrLock, TS1s, not to Detect: the first timeout since L0 (idle_to_rlock_transitioned)"},
+    {"PL.IDLE-TO",     "4.2.6.4.4", "Recovery.Idle without Idle data from the RC (make IDLE_TO=1): the endpoint times out after 2 ms (-5 us for its earlier start, +5%) to Recovery.RcvrLock, TS1s, not to Detect: the first timeout since L0 (idle_to_rlock_transitioned)"},
     {"CFG.MSI-CAP",     "7.7",     "MSI Capability, if present: Multiple Message Capable <= 5, MSI Enable and Multiple Message Enable 0 after reset, reserved bits 15:9 0; Message Address bits 1:0 read 0"},
     {"TL.MSI",          "6.1.4",   "a write to the programmed Message Address is an MSI: only with MSI Enable set, one DW, Byte Enables 1111/0000, Message Data in bits 15:0 (16 bits 0 above), 4 DW header only with a Message Upper Address; after the endpoint's earlier posted writes (2.4.1, Msi())"},
     {"TL.PME-ACK",      "5.3.3.2.1", "after the RC's PME_Turn_Off, one PME_TO_Ack, routed Gather, without data, within 1 ms (the shortest the Root Port may wait); none unasked"},
     {"CFG.SLOT-PWR",    "7.8.3",   "Device Capabilities read after a Set_Slot_Power_Limit: Captured Slot Power Limit Value [25:18] and Scale [27:26] are its data's [7:0] and [9:8] (2.2.8.5; the read cannot pass the posted Message, 2.4.1)"},
+    {"PL.TS-COUNT",     "4.2.6",   "the endpoint's own counts, lane 0: at least 1024 TS1 in Polling.Active, before its first TS2 (4.2.6.2.1); at least 16 TS2 after one received, before it leaves Polling.Configuration (its first TS1), Configuration.Complete or Recovery.RcvrCfg (on to L0; 4.2.6.2.3, 4.2.6.3.5, 4.2.6.4.3); at least 16 Idle data symbols after one received, before its first TLP or DLLP (4.2.6.3.6, 4.2.6.4.4). Counted from the RC's first TS2 or Idle data of the phase: the link's round trip counts too"},
 };
 
 static int PcieCapDw(void);
@@ -2179,6 +2194,23 @@ static unsigned pl_eios_sc_n   = 0;
 static uint64_t pl_rec_ns      = 0;         // the RC entered Recovery, or the endpoint last left idle,
 static bool     pl_rec_ts2     = false;     // and the endpoint sent TS2 since (in RcvrCfg)
 
+// PL.TS-COUNT, the endpoint's TS1/TS2 on lane 0: Polling.Active's TS1 from
+// Detect on (armed until its first TS2); a run of TS2, counted from the RC's
+// first TS2 of the phase (GetLtssmTs2Ns()), with PAD for a Link number in
+// Polling.Configuration; its last TS1/TS2, and the SKPs since, for the Idle
+// data before its first packet; the least of each, for the report
+static bool     pl_tsc_poll    = true;
+static unsigned pl_tsc_ts1     = 0;
+static bool     pl_tsc_run     = false;
+static bool     pl_tsc_pad     = false;
+static int      pl_tsc_where   = 0;         // the RC's LTSSM state as the run began
+static uint64_t pl_tsc_from    = 0;
+static unsigned pl_tsc_ts2     = 0;
+static uint64_t pl_tsc_ts_ns   = 0;
+static uint64_t pl_tsc_skp_ns[4];
+static unsigned pl_tsc_skp_n   = 0;
+static unsigned pl_tsc_min_ts1 = ~0u, pl_tsc_min_ts2 = ~0u, pl_tsc_min_idle = ~0u;
+
 static uint64_t PlSym(void)
 {
     return (GetLinkSpeed(chk_node) == 2) ? 2 : 4;
@@ -2235,6 +2267,109 @@ static void PlEiosEnd(uint64_t now)
     pl_rec_ts2 = false;
 }
 
+// PL.TS-COUNT: the TS2 run ends, the endpoint leaves the state: at least 16
+// TS2 after one received (4.2.6.2.3, 4.2.6.3.5, 4.2.6.4.3). The checker
+// sees the RC's side: it counts those that reached the RC from the RC's first
+// TS2 of the phase on, so the link's round trip counts too
+static const char *PlTs2Where(void)
+{
+    return pl_tsc_pad ? "Polling.Configuration" :
+           (pl_tsc_where == CHK_LTSSM_CONFIG) ? "Configuration.Complete" : "Recovery.RcvrCfg";
+}
+
+static void PlTs2Run(const char *until)
+{
+    Check(R_PL_TS_COUNT, pl_tsc_ts2 >= CHK_CFG_TS2, "%s: %u TS2 from the RC's first TS2 to its %s, at least %d",
+          PlTs2Where(), pl_tsc_ts2, until, CHK_CFG_TS2);
+    pl_tsc_min_ts2 = (pl_tsc_ts2 < pl_tsc_min_ts2) ? pl_tsc_ts2 : pl_tsc_min_ts2;
+    pl_tsc_run     = false;
+}
+
+// ... a TS1/TS2 from the endpoint, lane 0
+static void PlTsCount(const int type, const pTS_t ts, const uint64_t now)
+{
+    bool pad = ts->linknum == CHK_PAD;
+    if (type == TS1_ID)
+    {
+        // Polling.Active (4.2.6.2.1): TS1 with Link and Lane PAD, in a row
+        if (pl_tsc_poll)
+        {
+            pl_tsc_ts1 = (pad && ts->lanenum == CHK_PAD) ? pl_tsc_ts1 + 1 : 0;
+        }
+        // Polling.Configuration ends with its first TS1 of Configuration
+        // (Linkwidth.Start). Configuration.Complete and Recovery.RcvrCfg end in
+        // TS1 only on a timeout or a Link number changed: no count
+        if (pl_tsc_run && pl_tsc_pad)
+        {
+            PlTs2Run("first TS1 of Configuration");
+        }
+        pl_tsc_run = false;
+    }
+    else
+    {
+        // ... its first TS2, PAD: on to Polling.Configuration. With a Link
+        // number it never was in Polling: the count starts again
+        if (pl_tsc_poll && pad)
+        {
+            Check(R_PL_TS_COUNT, pl_tsc_ts1 >= CHK_POLL_TS1, "Polling.Active: %u TS1 before its first TS2, at least %d",
+                  pl_tsc_ts1, CHK_POLL_TS1);
+            pl_tsc_min_ts1 = (pl_tsc_ts1 < pl_tsc_min_ts1) ? pl_tsc_ts1 : pl_tsc_min_ts1;
+            pl_tsc_poll    = false;
+        }
+        pl_tsc_ts1 = 0;
+        // A run of TS2, counted from the RC's first TS2 of the phase; again
+        // from its next phase's
+        uint64_t from = GetLtssmTs2Ns(chk_node);
+        if (!pl_tsc_run)
+        {
+            pl_tsc_pad   = pad;
+            pl_tsc_where = GetLtssmState(chk_node);
+        }
+        if (!pl_tsc_run || from != pl_tsc_from)
+        {
+            pl_tsc_ts2  = 0;
+            pl_tsc_from = from;
+        }
+        pl_tsc_run  = true;
+        pl_tsc_ts2 += from && now >= from;
+    }
+    pl_tsc_ts_ns = now;
+    pl_tsc_skp_n = 0;
+}
+
+// ... its first TLP or DLLP after a TS2 run (Configuration.Complete or
+// Recovery.RcvrCfg): the TS2 count, then the Idle data before it, at least 16
+// symbols after one received (4.2.6.3.6, 4.2.6.4.4). Idle data is not an
+// ordered set, so it is the time from its last TS1/TS2, or from the RC's first
+// Idle data if later, to the packet's start (a DLLP's 8 symbols before its
+// end: lenient for a TLP), less 4 Symbol Times per SKP Ordered Set between
+static void PlTsCountPkt(const bool dllp, const uint64_t now)
+{
+    if (!pl_tsc_run || pl_tsc_pad)
+    {
+        pl_tsc_run = false;
+        return;
+    }
+    const char *where = (pl_tsc_where == CHK_LTSSM_CONFIG) ? "Configuration.Idle" : "Recovery.Idle";
+    PlTs2Run(dllp ? "first DLLP" : "first TLP");
+    uint64_t idle = GetLtssmLastIdleNs(chk_node);
+    uint64_t from = (idle > pl_tsc_ts_ns) ? idle : pl_tsc_ts_ns;
+    uint64_t sym  = PlSym();
+    uint64_t pkt  = (8 + chk_width - 1) / chk_width * sym;
+    uint64_t n    = (now > from + pkt) ? (now - from - pkt) / sym : 0;
+    for (unsigned s = 0; s < pl_tsc_skp_n; s++)
+    {
+        if (pl_tsc_skp_ns[s] > from)
+        {
+            n = (n > 4) ? n - 4 : 0;
+        }
+    }
+    Check(R_PL_TS_COUNT, n >= CHK_IDLE_SYM, "%s: %llu Idle data symbols from %s to its first %s, at least %d", where,
+          (unsigned long long)n, (idle > pl_tsc_ts_ns) ? "the RC's first" : "its last TS", dllp ? "DLLP" : "TLP",
+          CHK_IDLE_SYM);
+    pl_tsc_min_idle = (n < pl_tsc_min_idle) ? (unsigned)n : pl_tsc_min_idle;
+}
+
 static void OsMonitor(int type, int lane, pTS_t ts, void *usrptr)
 {
     PlTick();
@@ -2289,6 +2424,13 @@ static void OsMonitor(int type, int lane, pTS_t ts, void *usrptr)
             pl_rec_ns  = now;
             pl_rec_ts2 = false;
         }
+        // PL.TS-COUNT: trained again from Detect, Polling.Active's TS1 counted
+        if ((st == CHK_LTSSM_DETECT || st == CHK_LTSSM_POLLING) && pl_state != CHK_LTSSM_DETECT && pl_state != CHK_LTSSM_POLLING)
+        {
+            pl_tsc_poll = true;
+            pl_tsc_run  = false;
+            pl_tsc_ts1  = 0;
+        }
         pl_state = st;
     }
     // An L0 too short for an ordered set from the endpoint: its next Recovery
@@ -2297,6 +2439,16 @@ static void OsMonitor(int type, int lane, pTS_t ts, void *usrptr)
     {
         pl_rec_ns  = GetLtssmL0Ns(chk_node);
         pl_rec_ts2 = false;
+    }
+    // PL.TS-COUNT: the SKPs since its last TS1/TS2; an EIOS ends a TS2 run
+    // uncounted (to Recovery.Speed: PL.EIOS counts its TS2s)
+    if (lane == 0 && type == SKP && pl_tsc_skp_n < 4)
+    {
+        pl_tsc_skp_ns[pl_tsc_skp_n++] = now;
+    }
+    if (lane == 0 && type == IDL)
+    {
+        pl_tsc_run = false;
     }
     // EIOS: before Configuration, the link is idle anyway (the endpoint's EIOS until its reset)
     if (lane == 0 && type == IDL && pl_cfg_set && st != CHK_LTSSM_DETECT)
@@ -2372,6 +2524,10 @@ static void OsMonitor(int type, int lane, pTS_t ts, void *usrptr)
     pl_ep_training = true;
     pl_ep_ts_ns    = GetLinkTimeNs(chk_node);
     ep_ts_since    = true;                      // DL.REPLAY-NUM: a retraining
+    if (lane == 0)
+    {
+        PlTsCount(type, ts, now);
+    }
     if (!train && st != CHK_LTSSM_RECOVERY && st != CHK_LTSSM_L0)
     {
         return;                                 // the RC in Detect: the endpoint may be ahead
@@ -2447,6 +2603,7 @@ static void Monitor(const pPkt_t pkt, const int rx, const int edb, void *usrptr)
         }
         Check(R_PL_L0_ONLY, !pl_ep_training || ep_l0, "%s from the endpoint after its TS1/TS2, before L0 (LTSSM state %d)",
               pkt->seq == DLLP_SEQ_ID ? "DLLP" : "TLP", GetLtssmState(chk_node));
+        PlTsCountPkt(pkt->seq == DLLP_SEQ_ID, now);
     }
     if (!rx && edb)
     {
@@ -2481,6 +2638,11 @@ void ChkInit(const int node)
     const char *ppm = getenv("A7RC_PPM");
     chk_ppm         = (ppm && *ppm) ? atof(ppm) : 0.0;
     chk_slips       = clk && !strcmp(clk, "common") && chk_ppm != 0.0;
+    if (CHK_POLL_TS1 != 1024)
+    {
+        VPrint("===> Checker: PL.TS-COUNT takes %d TS1 in Polling.Active, not 1024 (LTSSM_ABBREVIATED or CHK_POLL_TS1)\n",
+               CHK_POLL_TS1);
+    }
     if (chk_slips)
     {
         VPrint("===> Checker: a common-clock endpoint (A7RC_CLOCKING) on a line %g ppm off: its receive "
@@ -2629,8 +2791,17 @@ int ChkReport(void)
                (unsigned long long)(pl_skp_n > 1 ? pl_skp_min : 0), (unsigned long long)pl_skp_max);
     }
 
+    // The endpoint's training counts, the least of each (PL.TS-COUNT)
+    if (pl_tsc_min_ts1 != ~0u || pl_tsc_min_ts2 != ~0u)
+    {
+        auto least = [](unsigned v) { return (v == ~0u) ? -1 : (int)v; };
+        VPrint("===> Checker: the endpoint's training, lane 0, the least: %d TS1 in Polling.Active, %d TS2 from the "
+               "RC's first, %d Idle data symbols (-1: none seen)\n", least(pl_tsc_min_ts1), least(pl_tsc_min_ts2),
+               least(pl_tsc_min_idle));
+    }
+
     int fails = 0;
-    VPrint("\n===> Checker: rule              PCIe 2.1   checks  fails  what\n");
+    VPrint("\n===> Checker: rule             PCIe 2.1   checks  fails  what\n");
     for (int r = 0; r < R_NUM; r++)
     {
         VPrint("===>   %-18s %-8s %8u %6u  %s\n", rules[r].id, rules[r].sec, rules[r].checks, rules[r].fails, rules[r].what);

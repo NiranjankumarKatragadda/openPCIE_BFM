@@ -1,0 +1,7 @@
+// SPDX-FileCopyrightText: 2026 CHILI.CHIPS.LLC
+//
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// The self-test bench on the serial line (IFACE=serial), after
+// ../2.rtl/bfm.filelist and $VIP_DIR/vip.filelist (Makefile)
+tb_serial.sv

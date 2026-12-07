@@ -20,8 +20,11 @@ Usage: mutants.py [--jobs N] [--out DIR] [--ep FILE] [--need NAME=ARGS]...
   --need   a capability the repo has, and the make arguments it takes:
            gen2 (the tester's Gen2 speed changes run), gen1-rc (a Gen1 RC
            and a Gen2 endpoint that changes the speed itself), idle-to (the
-           Recovery.Idle timeout test runs: IDLE_TO=1). A mutant
-           whose need is not given is not applicable here (n/a)
+           Recovery.Idle timeout test runs: IDLE_TO=1), idle-count (the
+           endpoint model's PIPE carries 2 symbols a clock, so a short run
+           of Idle data shows: at 8, as in openCologne-PCIE, one pass of the
+           model's loop already sends more than 16). A mutant whose need is
+           not given is not applicable here (n/a)
 
 Prints one line per mutant; exits 1 if a mutant passes, misses its rule, or
 gives no result.
@@ -86,6 +89,27 @@ MUTANTS = [
     ('pl-idle-to', 'PL.IDLE-TO', 'idle-to', [
         ('ltssm', r'^            if \(!ltssm_idle_to_rlock\[node\]\)$',
          '            if (node != 1 && !ltssm_idle_to_rlock[node])   /* MUTANT: the endpoint to Detect at once */',
+         'replace')]),
+    # the endpoint's own training counts: fewer TS1 in Polling.Active, fewer TS2
+    # after one received in Polling.Configuration, Configuration.Complete and
+    # Recovery.RcvrCfg, too few Idle data symbols before its first DLLP
+    ('pl-ts-count-poll', 'PL.TS-COUNT', None, [
+        ('ltssm', re.escape('(i < ltssm_poll_tx_count[node])'),
+         '(i < (node == 1 ? 1000 : ltssm_poll_tx_count[node]))   /* MUTANT: 1000 TS1 */', 'replace')]),
+    ('pl-ts-count-pcfg', 'PL.TS-COUNT', None, [
+        ('ltssm', re.escape('} while((ts2_count[0] < 8) || (i < 16));'),
+         '} while((ts2_count[0] < 8) || (i < (node == 1 ? 4 : 16)));   /* MUTANT: 4 TS2 */', 'replace')]),
+    ('pl-ts-count-complete', 'PL.TS-COUNT', None, [
+        ('ltssm', re.escape('(rc ? A7RC_COMPLETE_TS2 : 16)'), '(rc ? A7RC_COMPLETE_TS2 : 4 /* MUTANT */)', 'replace')]),
+    ('pl-ts-count-rcvrcfg', 'PL.TS-COUNT', None, [
+        ('ltssm', re.escape('rc ? A7RC_CFG_IDLE_TS2 : 16'), 'rc ? A7RC_CFG_IDLE_TS2 : 4 /* MUTANT */', 'replace')]),
+    ('pl-ts-count-cfg-idle', 'PL.TS-COUNT', 'idle-count', [
+        ('ltssm', re.escape('} while(i < idle_n || ts2_count[0] < 8);'),
+         '} while(node == 1 ? i < 1 : (i < idle_n || ts2_count[0] < 8));   /* MUTANT: L0 after 1 Idle symbol */',
+         'replace')]),
+    ('pl-ts-count-rec-idle', 'PL.TS-COUNT', 'idle-count', [
+        ('ltssm', re.escape('} while(i < more || ts2_count[0] < 8);'),
+         '} while(node == 1 ? i < 1 : (i < more || ts2_count[0] < 8));   /* MUTANT: L0 after 1 Idle symbol */',
          'replace')]),
     ('pl-eios-gen1', 'PL.EIOS', 'gen1-rc', [
         ('ltssm', re.escape('to_speed = directed && (ltssm_cur_gen[node] > 1 || '

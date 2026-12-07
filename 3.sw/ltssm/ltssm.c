@@ -199,6 +199,9 @@ static uint64_t ltssm_idle_ns        [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] =
 // began; 0 since Detect or Configuration (GetLtssmLastIdleNs(), GetLtssmRecoveryNs())
 static uint64_t ltssm_last_idle_ns   [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = 0};
 static uint64_t ltssm_rec_ns         [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = 0};
+// When the first TS2 of the last Polling.Configuration, Configuration.Complete
+// or Recovery.RcvrCfg went out, kept until the next (GetLtssmTs2Ns())
+static uint64_t ltssm_ts2_ns         [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = 0};
 // The next Recovery.Idle sends TS2s, no Idle data (SetLtssmIdleWithhold()), and
 // how long after it began the partner's TS1s came, 0 if none (GetLtssmIdleToNs())
 static bool     ltssm_idle_withhold  [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = false};
@@ -355,6 +358,7 @@ static int Polling(int *active_lanes, const int gen, const int node)
     if (!ltssm_disable_disp_state[node]) VPrint("---> Polling Config (node %d)\n", node);
     i = 0;
     ResetEventCount(TS2_ID, node);
+    ltssm_ts2_ns[node] = GetLinkTimeNs(node);
     do
     {
         SendTs(TS2_ID, PAD, PAD, ltssm_n_fts[node], ltssm_ts_ctl[node], gen & 0x4, node);
@@ -605,6 +609,7 @@ static int Configuration(const int active_lanes, const int gen, const int target
         SendTs(TS1_ID, ENABLE_LANENUMS, ltssm_linknum[node], ltssm_n_fts[node], ltssm_ts_ctl[node], gen & 0x4, node);
     }
 
+    ltssm_ts2_ns[node] = GetLinkTimeNs(node);
     do
     {
         SendTsGen(TS2_ID, ENABLE_LANENUMS, ltssm_linknum[node], ltssm_n_fts[node], ltssm_ts_ctl[node],
@@ -936,6 +941,7 @@ static int Recovery (const int gen, const int target_state, const int node)
             to_speed = false;
             more     = Vary(node);
             timeout  = RECOVERY_RCVRCFG_TO_US * SYMCLK_TICKS_PER_US(ltssm_cur_gen[node]) / TS_TICKS;
+            ltssm_ts2_ns[node] = GetLinkTimeNs(node);
 
             for (i = 0; i < timeout; i++)
             {
@@ -1077,7 +1083,7 @@ static int Recovery (const int gen, const int target_state, const int node)
 
     // openPCIE: Idle data withheld (SetLtssmIdleWithhold()): TS2s as in RcvrCfg,
     // so the partner's Recovery.Idle times out, the first time to
-    // Recovery.RcvrLock (4.2.6.4.5). Its first TS1 ends it (it may send just
+    // Recovery.RcvrLock (4.2.6.4.4). Its first TS1 ends it (it may send just
     // one: our TS2s take it on to RcvrCfg at once). A TS1 without a Link
     // number (Polling), or none by twice the timeout: the partner went to
     // Detect, and so do we
@@ -1604,6 +1610,14 @@ uint64_t GetLtssmLastIdleNs(const int node)
 uint64_t GetLtssmRecoveryNs(const int node)
 {
     return (ltssm_rec_ns[node] > ltssm_last_idle_ns[node]) ? ltssm_rec_ns[node] : 0;
+}
+
+// openPCIE: when the first TS2 of the last Polling.Configuration,
+// Configuration.Complete or Recovery.RcvrCfg went out, 0 before any: a partner
+// counts the TS2s it must send from the first it receives
+uint64_t GetLtssmTs2Ns(const int node)
+{
+    return ltssm_ts2_ns[node];
 }
 
 uint64_t GetLtssmEiosNs(const int node)

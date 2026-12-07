@@ -1,0 +1,7 @@
+// SPDX-FileCopyrightText: 2026 CHILI.CHIPS.LLC
+//
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// The self-test bench at the PIPE (IFACE=pipe), after ../2.rtl/bfm.filelist
+// and $VIP_DIR/vip.filelist (Makefile)
+tb.sv

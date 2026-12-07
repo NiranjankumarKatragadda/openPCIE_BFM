@@ -194,28 +194,26 @@ USERLIB     = $(OBJDIR)/libuser.a
 VIP_LIBS    = $(wildcard $(VIP_DIR)/lib/*.a)
 
 # ---- HDL ----------------------------------------------------------------------
-# The models' sources in compile order: openPCIE_BFM_pkg first (no include
-# files, no include path). Verilator and XSIM read every file of 2.rtl/, so the
-# self-test also compiles what it does not run; so does JanusHDL. Icarus 14
-# gets only what this run uses: it parses neither pipe_mac_adapter.sv's
-# assertions nor PIPExN__pcieVHost.sv (an automatic variable in an always
-# block, iverilog#1789, fixed after our build). mem_model (f_mem_model.sv):
-# nothing here instantiates it
-HDL_ALL     = $(filter verilator xsim janushdl,$(SIM))
+# The sources, rendered by ../4.build/filelist.sh (absolute paths, in order):
+# ../2.rtl/bfm.filelist (the models, openPCIE_BFM_pkg first), the VIP's
+# $(VIP_DIR)/vip.filelist (build-vip.sh), then the bench, tb.filelist or
+# tb_serial.filelist (IFACE=serial). No include files, no include path.
+# Every simulator gets them in $(OBJDIR)/hdl.f (XSIM: hdl.prj), written when
+# the set changes. Verilator, XSIM and JanusHDL read them all, so the
+# self-test also compiles what it does not run. Icarus 14 leaves out what
+# this run does not use: it parses neither pipe_mac_adapter.sv's assertions
+# nor PIPExN__pcieVHost.sv (an automatic variable in an always block,
+# iverilog#1789, fixed after our build)
+FILELIST    = bash $(BFM)/4.build/filelist.sh
+BENCH_LIST  = $(CURDIR)/$(if $(filter serial,$(IFACE)),tb_serial,tb).filelist
+HDL_LIST   := $(shell $(FILELIST) $(BFM)/2.rtl/bfm.filelist $(VIP_DIR)/vip.filelist $(BENCH_LIST))
+$(if $(filter 0,$(.SHELLSTATUS)),,$(error filelist.sh failed: $(FILELIST) $(BFM)/2.rtl/bfm.filelist $(VIP_DIR)/vip.filelist $(BENCH_LIST)))
 USE_PIPE    = $(filter pipe,$(IFACE))
-USE_XN      = $(or $(HDL_ALL),$(and $(USE_PIPE),$(filter n,$(WRAP))))
-USE_X1      = $(or $(HDL_ALL),$(and $(USE_PIPE),$(filter x1,$(WRAP))))
-HDL_SRC     = $(BFM)/2.rtl/openPCIE_BFM_pkg.sv \
-              $(VIP_DIR)/hdl/f_VProc.sv \
-              $(VIP_DIR)/hdl/clkmux.sv \
-              $(VIP_DIR)/hdl/Serialiser.sv \
-              $(VIP_DIR)/hdl/pcieVHost.sv \
-              $(VIP_DIR)/hdl/pcieVHostPipex1.sv \
-              $(if $(USE_XN),$(BFM)/2.rtl/pcieVHostPipexN.sv $(BFM)/2.rtl/PIPExN__pcieVHost.sv) \
-              $(if $(USE_X1),$(BFM)/2.rtl/PIPEx1__pcieVHost.sv $(BFM)/2.rtl/RCPIPEx1__pcieVHost.sv) \
-              $(if $(or $(HDL_ALL),$(filter core,$(PHY))),$(BFM)/2.rtl/pipe_phy_core.sv $(BFM)/2.rtl/pipe_mac_adapter.sv) \
-              $(if $(or $(HDL_ALL),$(WAVES_X4)),$(BFM)/2.rtl/pipe_x4_view.sv) \
-              $(CURDIR)/$(if $(filter serial,$(IFACE)),tb_serial.sv,tb.sv)
+ICA_SKIP    = $(if $(and $(USE_PIPE),$(filter n,$(WRAP))),,%/pcieVHostPipexN.sv %/PIPExN__pcieVHost.sv) \
+              $(if $(and $(USE_PIPE),$(filter x1,$(WRAP))),,%/PIPEx1__pcieVHost.sv %/RCPIPEx1__pcieVHost.sv) \
+              $(if $(filter core,$(PHY)),,%/pipe_phy_core.sv %/pipe_mac_adapter.sv) \
+              $(if $(WAVES_X4),,%/pipe_x4_view.sv)
+HDL_SRC     = $(if $(filter icarus,$(SIM)),$(filter-out $(ICA_SKIP),$(HDL_LIST)),$(HDL_LIST))
 # No `timescale in the HDL: each simulator gets 1ns/10ps on its command line
 # (Verilator --timescale, Icarus +timescale+ in a command file, xelab
 # --timescale, JanusHDL --timescale). The models' delays carry units.
@@ -243,6 +241,10 @@ PYTHON     ?= python3
 $(OBJDIR):
 	@mkdir -p $@/hex
 
+# the sources of this build (HDL_SRC), rewritten only when they change
+$(OBJDIR)/hdl.f: FORCE | $(OBJDIR)
+	@printf '%s\n' $(HDL_SRC) > $@.new; cmp -s $@.new $@ && rm -f $@.new || mv -f $@.new $@
+
 $(OBJDIR)/%.o: $(CURDIR)/usercode/%.cpp | $(OBJDIR)
 	@$(HOST_CXX) -c -fPIC -MMD -MP $(OPTFLAG) $(CPPSTD) -Wno-write-strings $(DEFS) $(INCLPATHS) $< -o $@
 
@@ -267,11 +269,11 @@ $(VOBJS): $(OBJDIR)/vip.ref
 # and mold fails on network shares
 ifeq ($(SIM),verilator)
 SIMEXE      = $(OBJDIR)/Vtb
-$(SIMEXE): $(USERLIB) $(VIP_LIBS) FORCE
+$(SIMEXE): $(USERLIB) $(VIP_LIBS) $(OBJDIR)/hdl.f FORCE
 	@for f in $(USERLIB) $(VIP_LIBS); do [ $$f -nt $@ ] && rm -f $@; done; true
 	@$(VERILATOR) --binary -sv --timing --timescale $(TIMESCALE) --top-module tb -Mdir $(OBJDIR) $(if $(WAVES_ON),--trace-fst) \
 	    -Wno-fatal -Wno-WIDTH -Wno-lint -Wno-style \
-	    $(addprefix -G,$(TB_PARAMS)) $(HDL_SRC) \
+	    $(addprefix -G,$(TB_PARAMS)) -f $(OBJDIR)/hdl.f \
 	    -MAKEFLAGS "--quiet CFG_LDFLAGS_VERILATED=" -CFLAGS "$(CPPSTD) -Wno-attributes" \
 	    -LDFLAGS "-Wl,-whole-archive $(USERLIB) -Wl,-no-whole-archive -L$(VIP_DIR)/lib -lcosimlnx -lpcielnx -lpthread -lrt -ldl -rdynamic"
 SIM_CMD     = $(SIMEXE) $(INIT_ARGS)
@@ -285,9 +287,9 @@ $(OBJDIR)/VProc.vpi: $(USERLIB) $(VIP_LIBS)
 	    -Wl,-whole-archive $(USERLIB) -Wl,-no-whole-archive \
 	    -Wl,-whole-archive -L$(VIP_DIR)/lib -lpcieica -lcosimica -Wl,-no-whole-archive \
 	    -L$(ICA_LIB) -lvpi -lrt -ldl
-$(SIMEXE): $(OBJDIR)/VProc.vpi FORCE
+$(SIMEXE): $(OBJDIR)/VProc.vpi $(OBJDIR)/hdl.f FORCE
 	@echo '+timescale+$(TIMESCALE)' > $(OBJDIR)/timescale.f
-	@$(IVERILOG) -g2012 -c $(OBJDIR)/timescale.f -o $@ -s tb $(addprefix -Ptb.,$(TB_PARAMS)) $(HDL_SRC)
+	@$(IVERILOG) -g2012 -c $(OBJDIR)/timescale.f -o $@ -s tb $(addprefix -Ptb.,$(TB_PARAMS)) -c $(OBJDIR)/hdl.f
 SIM_CMD     = $(VVP) -n -M $(OBJDIR) -m VProc $(SIMEXE) $(if $(WAVES_ON),-fst)
 endif
 
@@ -302,8 +304,8 @@ endif
 
 ifeq ($(SIM),xsim)
 SIMEXE      = $(OBJDIR)/xsim.dir/tb/xsimk
-$(SIMEXE): $(OBJDIR)/VProc.so FORCE
-	@cd $(OBJDIR) && $(XVLOG) -sv --nolog $(HDL_SRC) > xvlog.out || { cat xvlog.out; exit 1; }
+$(SIMEXE): $(OBJDIR)/VProc.so $(OBJDIR)/hdl.f FORCE
+	@cd $(OBJDIR) && sed 's/^/sv work /' hdl.f > hdl.prj && $(XVLOG) --nolog -prj hdl.prj > xvlog.out || { cat xvlog.out; exit 1; }
 	@cd $(OBJDIR) && $(XELAB) --nolog -sv_root $(OBJDIR) -sv_lib VProc --timescale $(TIMESCALE) $(if $(WAVES_ON),--debug typical) $(foreach p,$(TB_PARAMS),-generic_top $(p)) \
 	    --snapshot tb work.tb > xelab.out || { cat xelab.out; exit 1; }
 SIM_CMD     = $(XSIM) --nolog -R tb
@@ -314,13 +316,13 @@ endif
 # results, and the run lists where that happened
 ifeq ($(SIM),janushdl)
 SIMEXE      = $(OBJDIR)/VProc.so
-SIM_CMD     = $(JHDL) --top tb --timescale $(TIMESCALE) --xprop merge $(addprefix -g,$(TB_PARAMS)) $(HDL_SRC) \
+SIM_CMD     = $(JHDL) --top tb --timescale $(TIMESCALE) --xprop merge $(addprefix -g,$(TB_PARAMS)) -f $(OBJDIR)/hdl.f \
               --sv-lib $(OBJDIR)/VProc.so
 endif
 
 FORCE:
 
-all: $(SIMEXE)
+all: $(SIMEXE) $(OBJDIR)/hdl.f
 
 # Runs in $(OBJDIR), with hex/ContDisps.hex (the model's packet display). The
 # exit code is 0 only on RC MODEL RESULT: PASS (xsim exits 0 after $fatal)
@@ -352,10 +354,11 @@ regress: all
 	@A7RC_MIX=$(MIX) bash $(BFM)/4.build/regress.sh $(SEEDS) $(REGRESS_JOBS) $(REGRESS_S) $(REGRESS_TRIES) $(REGRESS_QUIET) \
 	    $(WORK)/regress/$(SIM).$(CFG) "" -- $(SIM_CMD)
 
-# Verible on our SystemVerilog: 2.rtl/ but the GPL files from upstream
-# (pcieVHostPipexN.sv, openPCIE_BFM_pkg.sv), and the test benches
+# Verible on our SystemVerilog: 2.rtl/bfm.filelist but the GPL files from
+# upstream (pcieVHostPipexN.sv, openPCIE_BFM_pkg.sv), and the test benches
 VERIBLE_LINT ?= verible-verilog-lint
-LINT_SRC      = $(filter-out %/pcieVHostPipexN.sv %/openPCIE_BFM_pkg.sv,$(wildcard $(BFM)/2.rtl/*.sv)) $(CURDIR)/tb.sv $(CURDIR)/tb_serial.sv
+LINT_SRC      = $(filter-out %/pcieVHostPipexN.sv %/openPCIE_BFM_pkg.sv, \
+                  $(shell $(FILELIST) $(BFM)/2.rtl/bfm.filelist $(CURDIR)/tb.filelist $(CURDIR)/tb_serial.filelist))
 
 lint:
 	@$(VERIBLE_LINT) --rules_config=$(BFM)/4.build/lint.verible $(LINT_SRC) && echo "lint: Verible, $(words $(LINT_SRC)) files, clean"
@@ -364,7 +367,7 @@ lint:
 # must fail the rule it breaks. x1, at the PIPE, without a PHY
 MUTANT_JOBS ?= 3
 mutants:
-	@$(PYTHON) $(BFM)/4.build/mutants.py --jobs $(MUTANT_JOBS) --out work/mutants --need gen2= --need idle-to=IDLE_TO=1 -- run SIM=$(SIM)
+	@$(PYTHON) $(BFM)/4.build/mutants.py --jobs $(MUTANT_JOBS) --out work/mutants --need gen2= --need idle-to=IDLE_TO=1 --need idle-count= -- run SIM=$(SIM)
 
 sanity:
 	@bash run-sanity.sh

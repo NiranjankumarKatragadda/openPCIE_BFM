@@ -1,0 +1,24 @@
+// SPDX-FileCopyrightText: 2026 CHILI.CHIPS.LLC
+//
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// openPCIE_BFM's HDL models, in compile order, paths relative to this file
+// (4.build/filelist.sh renders it). The VIP's HDL (VProc, pcieVHost) is in
+// $VIP_DIR/vip.filelist, written by 4.build/build-vip.sh; it imports
+// openPCIE_BFM_pkg, so a bench reads this list first, then that one.
+
+// the package: what the models share (types, register map, the C imports)
+openPCIE_BFM_pkg.sv
+
+// the Line adapter, x1 to x16 (pcieVHostPipexN), our PIPE wrappers
+pcieVHostPipexN.sv
+PIPExN__pcieVHost.sv
+PIPEx1__pcieVHost.sv
+RCPIPEx1__pcieVHost.sv
+
+// the PIPE-PHY and PIPE-MAC adapters
+pipe_phy_core.sv
+pipe_mac_adapter.sv
+
+// a x4 PIPE link under the names the WaveCrux decoders bind
+pipe_x4_view.sv

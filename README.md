@@ -61,7 +61,7 @@ This VIP is used within [openPCIE](https://github.com/chili-chips/openPCIE) (Art
 What it adds to the upstream _pcieVHost_:
 
 #### The Artix-7 RC model
-> pcieVHost set up as the AMD `PCIE_2_1` root port, calibrated against the hard macro. It trains the link, runs the RC firmware's requests and checks the Endpoint against 66 rules of the PCIE spec.
+> pcieVHost set up as the AMD `PCIE_2_1` root port, calibrated against the hard macro. It trains the link, runs the RC firmware's requests and checks the Endpoint against 67 rules of the PCIE spec.
 
 | What it has | Count | Details |
 |---|---|---|
@@ -113,8 +113,8 @@ How the model attaches to a design, what it exposes, how to build it: [integrati
 
 | Path | What | License |
 |---|---|---|
-| `2.rtl/` | [integration notes](2.rtl/README.md): three ways to attach, taps, VProc and mem_model, timescale, build defines. Our SystemVerilog: `PIPExN__pcieVHost.sv` (x1/x4, Gen1/Gen2), `pcieVHostPipexN.sv` (our PIPE wrapper for N lanes, derived from upstream's `pcieVHostPipex1`), `PIPEx1__pcieVHost.sv` and `RCPIPEx1__pcieVHost.sv` (x1 Gen1), `pipe_mac_adapter.sv` (MAC side of PIPE), `pipe_phy_core.sv` (PHY side of PIPE), `pipe_x4_view.sv`; `openPCIE_BFM_pkg.sv`, what every model shares, in place of upstream's `` `include `` headers and macros | BSD-3-Clause; `pcieVHostPipexN.sv`, `openPCIE_BFM_pkg.sv` GPL-3.0-or-later |
-| `3.sw/a7rc/` | [the Artix-7 RC model and its 66 rules](3.sw/a7rc/README.md): `VUserMain2.cpp` (VProc node 2), its checker `a7rc_check.cpp`, `ep_dma.h`, `ep_msi.h`, `ep_msg.h` | BSD-3-Clause |
+| `2.rtl/` | [integration notes](2.rtl/README.md): three ways to attach, taps, VProc and mem_model, timescale, build defines. Our SystemVerilog: `PIPExN__pcieVHost.sv` (x1/x4, Gen1/Gen2), `pcieVHostPipexN.sv` (our PIPE wrapper for N lanes, derived from upstream's `pcieVHostPipex1`), `PIPEx1__pcieVHost.sv` and `RCPIPEx1__pcieVHost.sv` (x1 Gen1), `pipe_mac_adapter.sv` (MAC side of PIPE), `pipe_phy_core.sv` (PHY side of PIPE), `pipe_x4_view.sv`; `openPCIE_BFM_pkg.sv`, what every model shares, in place of upstream's `` `include `` headers and macros; `bfm.filelist`, all of them in compile order | BSD-3-Clause; `pcieVHostPipexN.sv`, `openPCIE_BFM_pkg.sv` GPL-3.0-or-later |
+| `3.sw/a7rc/` | [the Artix-7 RC model and its 67 rules](3.sw/a7rc/README.md): `VUserMain2.cpp` (VProc node 2), its checker `a7rc_check.cpp`, `ep_dma.h`, `ep_msi.h`, `ep_msg.h` | BSD-3-Clause |
 | `3.sw/ltssm/` | the LTSSM helper both nodes link in: `ltssm.c` (ours), `ltssm.c.orig` (upstream), `ltssm-openpcie.patch` | GPL-3.0-or-later |
 | `1.upstream/` | [what we changed in upstream](1.upstream/README.md), and the issues fixed | BSD-3-Clause |
 | `1.upstream/patches/` | our changes to upstream: `pcievhost-taps.patch` (applied at import), `pcievhost-speed.patch`, `vproc-coroutine.patch`, `f_VProc.patch`, `f_mem_model.patch` (applied at build) | GPL-3.0-or-later |
@@ -192,9 +192,9 @@ git submodule add https://github.com/chili-chips/openPCIE_BFM.git 5.sim/openPCIE
 
 Then, as `5.sim-regression/Makefile` does:
 
-1. Build the VIP once: `VIP_DIR=$(VIP_PATCH=<bfm>/1.upstream/patches/pcievhost-speed.patch VPROC_PATCH=<bfm>/1.upstream/patches/vproc-coroutine.patch bash <bfm>/4.build/build-vip.sh)`. It prints the directory with `lib/` (DPI-C: `libcosimlnx.a`, `libpcielnx.a`; VPI: `libcosimica.a`, `libpcieica.a`), `include/` and `hdl/`.
+1. Build the VIP once: `VIP_DIR=$(VIP_PATCH=<bfm>/1.upstream/patches/pcievhost-speed.patch VPROC_PATCH=<bfm>/1.upstream/patches/vproc-coroutine.patch bash <bfm>/4.build/build-vip.sh)`. It prints the directory with `lib/` (DPI-C: `libcosimlnx.a`, `libpcielnx.a`; VPI: `libcosimica.a`, `libpcieica.a`), `include/`, `hdl/` and `vip.filelist`.
 2. Compile your node programs with `3.sw/ltssm/ltssm.c` and, for the RC model, `3.sw/a7rc/VUserMain2.cpp` and `3.sw/a7rc/a7rc_check.cpp`. Defines: `-DVPROC -DEXCLUDE_LTSSM`, plus `-DVPROC_SV` (Verilator, XSIM, JanusHDL) or `-DICARUS`.
-3. Compile `2.rtl/openPCIE_BFM_pkg.sv` first, then the HDL from `$VIP_DIR/hdl` and `2.rtl/`: no include path, no defines, any top-module name. No `` `timescale `` in the HDL: pass one on the command line ([per simulator](2.rtl/README.md#timescale)).
+3. Compile `-F <bfm>/2.rtl/bfm.filelist` first (the models, `openPCIE_BFM_pkg.sv` at the top), then `-F $VIP_DIR/vip.filelist` (the VIP's HDL, which imports the package): paths relative to each list, `//` comments; `4.build/filelist.sh` renders them as absolute paths. No include path, no defines, any top-module name. No `` `timescale `` in the HDL: pass one on the command line ([per simulator](2.rtl/README.md#timescale)).
 4. Your project keeps its own: test benches, socket wrappers around these models, Endpoint programs, waveform views of the DUT.
 
 An Endpoint other than ours tells the RC model what to expect with `-DA7RC_EP_EXPECT='"file.h"'` (IDs and BAR sizes; see `3.sw/a7rc/VUserMain2.cpp`).
