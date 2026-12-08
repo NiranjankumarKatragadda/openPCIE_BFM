@@ -319,10 +319,12 @@ endif
 
 # JanusHDL compiles the sources at each run
 # --xprop merge: an if or a case on X runs every branch and merges the
-# results, and the run lists where that happened
+# results, and the run lists where that happened. --strict: code IEEE 1800
+# forbids is an error, also where its meaning is clear (without it: a
+# warning, simulated as written; jhdl 0.31 or later)
 ifeq ($(SIM),janushdl)
 SIMEXE      = $(OBJDIR)/VProc.so
-SIM_CMD     = $(JHDL) --top tb --timescale $(TIMESCALE) --xprop merge $(addprefix -g,$(TB_PARAMS)) -f $(OBJDIR)/hdl.f \
+SIM_CMD     = $(JHDL) --top tb --timescale $(TIMESCALE) --xprop merge --strict $(addprefix -g,$(TB_PARAMS)) -f $(OBJDIR)/hdl.f \
               --sv-lib $(OBJDIR)/VProc.so
 endif
 
