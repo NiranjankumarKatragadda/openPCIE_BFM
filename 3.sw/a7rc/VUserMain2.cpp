@@ -44,6 +44,7 @@
 #include <stdio.h>
 #include <random>
 #include <stdlib.h>
+#include <string.h>
 
 #include "VProcClass.h"
 #include "pcieModelClass.h"
@@ -112,7 +113,14 @@ static bool a7rc_x4       = false;            // a x4 link (VUserMain2())
 #define FW_EP                 (1 << 24)     // Configuration address: bus 1, device 0, function 0
 #define FW_WINDOW_BASE        0x80000000    // the window the BARs are placed in
 #define FW_WINDOW_SIZE        0x80000000
-#define FW_TEST_DATA          0x00000006    // the self-test: written to BAR0, read back
+// -DA7RC_BAR64_HI: a 64-bit BAR other than BAR0 placed in the window 4 GB up,
+// Address[63:32] 1: requests to it in 4-DW headers (not the lab firmware's way)
+#ifdef A7RC_BAR64_HI
+#define FW_BAR64_HI           1u
+#else
+#define FW_BAR64_HI           0u
+#endif
+#define FW_TEST_DATA         0x00000006    // the self-test: written to BAR0, read back
 #define FW_NUM_BARS           6
 #define FW_CRS_RETRIES        100
 
@@ -237,7 +245,7 @@ static uint32_t cpl_tag_seen = 0;
 static int      errors     = 0;
 
 // The BARs the firmware placed in the window: base and size (0: not placed)
-static uint32_t bar_base[FW_NUM_BARS];
+static uint64_t bar_base[FW_NUM_BARS];
 static uint32_t bar_size[FW_NUM_BARS];
 static uint32_t bar_wr[FW_NUM_BARS];         // each BAR DW as the firmware left it, placed or parked
 static bool     bar_wr_set[FW_NUM_BARS];
@@ -739,13 +747,14 @@ static uint32_t AssignBars(pcieModelClass *pcie)
         snprintf(what, sizeof(what), "BAR%d address", i);
         if (fits)
         {
+            uint32_t up = (is64 && i > 0) ? FW_BAR64_HI : 0;   // Address[63:32]
             BarWr(pcie, i, FW_WINDOW_BASE + base, is64 ? FW_PARK_NS : FW_PLACE_NS, what);
             if (is64)
             {
-                BarWr(pcie, i + 1, 0, FW_PARK_HI_NS, what);
+                BarWr(pcie, i + 1, up, FW_PARK_HI_NS, what);
             }
             next = base + size;
-            bar_base[i] = FW_WINDOW_BASE + base;
+            bar_base[i] = ((uint64_t)up << 32) + FW_WINDOW_BASE + base;
             bar_size[i] = size;
             if (i == 0)
             {
@@ -1110,9 +1119,9 @@ static uint32_t UrMemAddr(void)
     uint32_t top = FW_WINDOW_BASE;
     for (int i = 0; i < FW_NUM_BARS; i++)
     {
-        if (bar_size[i] && bar_base[i] + bar_size[i] > top)
+        if (bar_size[i] && (uint32_t)bar_base[i] + bar_size[i] > top)    // also past a BAR above 4 GB's lower half
         {
-            top = bar_base[i] + bar_size[i];
+            top = (uint32_t)bar_base[i] + bar_size[i];
         }
     }
     return (top + 0xfffff) & ~0xfffffu;
@@ -1587,7 +1596,7 @@ static int burst_count  = BURST_COUNT;
 static int burst_rounds = 1;
 
 // One read of the span after the burst, waited for
-static void BurstRead(pcieModelClass *pcie, const uint32_t addr, const int len)
+static void BurstRead(pcieModelClass *pcie, const uint64_t addr, const int len)
 {
     int tag      = FreeTag();
     cpl_tag_seen = 0;
@@ -2546,32 +2555,44 @@ static void RetrainGen2(const bool g2)
 // driver and litepcie_util dma_test do, on the RC's memory.
 //   - Probe: ctrl reset, the identifier, scratch; the PHY registers against
 //     the Command register, MSI Enable and Device Control.
-//   - Prog mode, Writer IRQs only: LP_BUFS buffers through Reader, loopback
-//     and Writer, an IRQ every LP_PER_IRQ. At its n-th MSI the first
-//     n * LP_PER_IRQ RX buffers must be in memory (2.4.1: the MSI after the
+//   - Prog mode, Writer IRQs only: lp_bufs buffers through Reader, loopback
+//     and Writer, an IRQ every lp_per_irq. At its n-th MSI the first
+//     n * lp_per_irq RX buffers must be in memory (2.4.1: the MSI after the
 //     data); after each loop status read, every buffer it counts (a
 //     Completion does not pass the posted writes before it).
 //   - Loop mode, both IRQs, as dma_test: the driver's start, its interrupt
 //     handler (vector, loop status, clear), LP_LOOPS passes, its stop. Each
-//     RX buffer checked at its IRQ, its TX slot refilled with new data.
+//     RX buffer checked at its Writer IRQ; each TX slot refilled with new
+//     data once the Reader's loop status counts it read.
 //   - Loop mode again, the RC retraining the link RETRAIN_DMA_COUNT times at
 //     random moments (LpLoop()): the endpoint's MemWr and MRd and the RC's
 //     CplDs in flight.
 //   - The data: one 32-bit counter through all buffers, wrapping in Loop mode.
+//   - Where the buffers lie: A7RC_LP_BASE, the Reader's from it, the Writer's
+//     16 MB on (default 0x01000000). At or above 4 GB, as on a host with RAM
+//     there, for an endpoint with 64-bit DMA addresses (LitePCIe's
+//     DMA_ADDR_WIDTH 64): each descriptor's address [63:32] goes with its
+//     table_we write, as the driver writes it, and the MSI goes to an address
+//     above 4 GB too (LP_MSI_ADDR64).
 //-------------------------------------------------------------
 
 #include "litepcie_host.h"
 
-#define LP_BUFS               8             // descriptors a table (dma_test: 256)
-#define LP_PER_IRQ            2             // an IRQ every LP_PER_IRQ buffers (dma_test: 32)
+#define LP_RING_BYTES         65536         // a table's buffers, at least (dma_test: 2 MB)
+#define LP_BUFS_MAX           256           // descriptors a table, at most (dma_test: 256)
 #define LP_LOOPS              3             // Loop mode passes, each way
-#define LP_TX_BASE            0x01000000u   // the RC's memory: the Reader's buffers
-#define LP_RX_BASE            0x02000000u   // the Writer's
+#define LP_BASE               0x01000000ull // the RC's memory: the Reader's buffers (A7RC_LP_BASE)
+#define LP_RX_OFFSET          0x01000000ull // ... the Writer's, from there
+#define LP_MSI_ADDR64         0xffffffffcull  // the MSI's Message Address with buffers above 4 GB
 #define LP_POISON             0xdeadbeefu
 #define LP_WAIT_NS            1000000
 
 static uint32_t lp_csr   = 0;               // BAR0 + EP_LITEPCIE_CSR
 static unsigned lp_bytes = 512;             // a buffer, A7RC_LP_BYTES (dma_test: 8192)
+static unsigned lp_bufs    = 8;             // descriptors a table (dma_test: 256)
+static unsigned lp_per_irq = 2;             // an IRQ every lp_per_irq buffers, 4 a table (dma_test: 32, 8 a table)
+static uint64_t lp_tx_base = LP_BASE;       // the Reader's buffers, A7RC_LP_BASE
+static uint64_t lp_rx_base = LP_BASE + LP_RX_OFFSET;   // the Writer's
 
 static uint32_t LpRd(pcieModelClass *pcie, const uint32_t off)
 {
@@ -2588,7 +2609,7 @@ static void LpWr(pcieModelClass *pcie, const uint32_t off, const uint32_t v)
 }
 
 // The data: one 32-bit counter through every buffer of the stage, Prog mode's
-// buffers 0 to LP_BUFS - 1, then Loop mode's. It starts so that it wraps in the
+// buffers 0 to lp_bufs - 1, then Loop mode's. It starts so that it wraps in the
 // middle of Loop mode. A wrong word tells where it came from
 static uint32_t lp_seq0 = 0;
 
@@ -2602,19 +2623,19 @@ static void LpPut(pcieModelClass *pcie, const unsigned n)
 {
     for (unsigned w = 0; w < lp_bytes / 4; w++)
     {
-        pcie->writeRamWord(LP_TX_BASE + n % LP_BUFS * lp_bytes + 4 * w, LpPattern(n, w), 1);
+        pcie->writeRamWord(lp_tx_base + n % lp_bufs * lp_bytes + 4 * w, LpPattern(n, w), 1);
     }
 }
 
 // Buffers first.. into the TX slots, the RX slots poisoned
 static void LpFill(pcieModelClass *pcie, const unsigned first)
 {
-    for (unsigned b = 0; b < LP_BUFS; b++)
+    for (unsigned b = 0; b < lp_bufs; b++)
     {
         LpPut(pcie, first + b);
         for (unsigned w = 0; w < lp_bytes / 4; w++)
         {
-            pcie->writeRamWord(LP_RX_BASE + b * lp_bytes + 4 * w, LP_POISON, 1);
+            pcie->writeRamWord(lp_rx_base + b * lp_bytes + 4 * w, LP_POISON, 1);
         }
     }
 }
@@ -2623,11 +2644,11 @@ static void LpFill(pcieModelClass *pcie, const unsigned first)
 static unsigned LpRxDone(pcieModelClass *pcie, const unsigned first)
 {
     unsigned b = 0;
-    for (; b < LP_BUFS; b++)
+    for (; b < lp_bufs; b++)
     {
         for (unsigned w = 0; w < lp_bytes / 4; w++)
         {
-            if (pcie->readRamWord(LP_RX_BASE + b * lp_bytes + 4 * w, 1) != LpPattern(first + b, w))
+            if (pcie->readRamWord(lp_rx_base + b * lp_bytes + 4 * w, 1) != LpPattern(first + b, w))
             {
                 return b;
             }
@@ -2644,7 +2665,7 @@ static bool LpCheck(pcieModelClass *pcie, const unsigned n)
     unsigned       bad   = 0;
     for (unsigned w = 0; w < words; w++)
     {
-        uint32_t got = pcie->readRamWord(LP_RX_BASE + n % LP_BUFS * lp_bytes + 4 * w, 1);
+        uint32_t got = pcie->readRamWord(lp_rx_base + n % lp_bufs * lp_bytes + 4 * w, 1);
         if (got != LpPattern(n, w) && bad++ < 4)
         {
             uint32_t at = got - lp_seq0;
@@ -2652,7 +2673,7 @@ static bool LpCheck(pcieModelClass *pcie, const unsigned n)
             {
                 VPrint("**** ERROR: RC model: LitePCIe buffer %u word %u: never written\n", n, w);
             }
-            else if (at < (LP_BUFS + LP_LOOPS * LP_BUFS) * words)
+            else if (at < (lp_bufs + LP_LOOPS * lp_bufs) * words)
             {
                 VPrint("**** ERROR: RC model: LitePCIe buffer %u word %u: 0x%08x, buffer %u word %u's\n", n, w, got,
                        at / words, at % words);
@@ -2674,18 +2695,19 @@ static bool LpCheck(pcieModelClass *pcie, const unsigned n)
 
 // The driver's start of one engine (4.2 of the port spec): disable, table
 // reset, Prog mode, the descriptors, then Loop mode if 'loop', enable
-static void LpStart(pcieModelClass *pcie, const uint32_t eng, const uint32_t base, const bool loop, const bool irqs)
+static void LpStart(pcieModelClass *pcie, const uint32_t eng, const uint64_t base, const bool loop, const bool irqs)
 {
     const uint32_t b = LP_DMA0 + eng;
     LpWr(pcie, b + LP_DMA_ENABLE, 0);
     LpWr(pcie, b + LP_DMA_FLUSH, 1);
     LpWr(pcie, b + LP_DMA_LOOP_PROG_N, 0);
-    for (unsigned i = 0; i < LP_BUFS; i++)
+    for (unsigned i = 0; i < lp_bufs; i++)
     {
-        bool irq = irqs && (i % LP_PER_IRQ) == LP_PER_IRQ - 1;
+        bool     irq = irqs && (i % lp_per_irq) == lp_per_irq - 1;
+        uint64_t a   = base + (uint64_t)i * lp_bytes;
         LpWr(pcie, b + LP_DMA_TABLE_VALUE_HI, LP_DMA_LAST_DISABLE | (irq ? 0 : LP_DMA_IRQ_DISABLE) | lp_bytes);
-        LpWr(pcie, b + LP_DMA_TABLE_VALUE_LO, base + i * lp_bytes);
-        LpWr(pcie, b + LP_DMA_TABLE_WE, 0);
+        LpWr(pcie, b + LP_DMA_TABLE_VALUE_LO, (uint32_t)a);
+        LpWr(pcie, b + LP_DMA_TABLE_WE, (uint32_t)(a >> 32));   // the push; address [63:32], as the driver
     }
     LpWr(pcie, b + LP_DMA_LOOP_PROG_N, loop ? 1 : 0);
     LpWr(pcie, b + LP_DMA_ENABLE, 1);
@@ -2707,7 +2729,7 @@ static void LpStop(pcieModelClass *pcie, const uint32_t eng)
 // index counts every one retired
 static unsigned LpCount(const uint32_t ls)
 {
-    return (ls >> 16) * LP_BUFS + (ls & 0xffff) + 1;
+    return (ls >> 16) * lp_bufs + (ls & 0xffff) + 1;
 }
 
 static unsigned LpProgCount(const uint32_t ls)
@@ -2733,8 +2755,33 @@ static void LitePcie(pcieModelClass *pcie)
             lp_bytes = 512;
         }
     }
-    const uint64_t lp_wait = LP_WAIT_NS + (uint64_t)LP_LOOPS * LP_BUFS * lp_bytes * 20;   // at least 50 MB/s
-    lp_seq0 = 0u - (LP_BUFS + LP_LOOPS * LP_BUFS / 2) * (lp_bytes / 4);
+    // The table: LP_RING_BYTES at least, 8 to LP_BUFS_MAX buffers. In Loop mode
+    // LitePCIe's Reader runs on by itself; the driver refills a TX buffer
+    // after the Reader's loop status counts it read and keeps half its 256
+    // buffers ahead (litepcie_dma.c, "Writing too late" in main.c). The RC's
+    // interrupt handler takes some 30 us: a table of 8 small buffers is read
+    // again before it is refilled (4 KB in 512-byte buffers, about 30 us)
+    lp_bufs    = LP_RING_BYTES / lp_bytes;
+    lp_bufs    = (lp_bufs < 8) ? 8 : (lp_bufs > LP_BUFS_MAX) ? LP_BUFS_MAX : lp_bufs;
+    lp_per_irq = lp_bufs / 4;
+    const char *base_env = getenv("A7RC_LP_BASE");
+    if (base_env && *base_env)
+    {
+        lp_tx_base = (uint64_t)strtoull(base_env, NULL, 0);
+        if (lp_tx_base % 4096 || lp_tx_base == 0 || lp_tx_base + LP_RX_OFFSET + lp_bufs * 65536ull < lp_tx_base)
+        {
+            VPrint("**** ERROR: RC model: A7RC_LP_BASE %s: page aligned, not 0, not at the top; 0x%llx taken\n", base_env,
+                   (unsigned long long)LP_BASE);
+            errors++;
+            lp_tx_base = LP_BASE;
+        }
+        lp_rx_base = lp_tx_base + LP_RX_OFFSET;
+    }
+    const bool hi = (lp_tx_base + (uint64_t)lp_bufs * lp_bytes - 1) >> 32;   // buffers at or above 4 GB
+    VPrint("===> LitePCIe: buffers at 0x%llx (Reader) and 0x%llx (Writer)\n", (unsigned long long)lp_tx_base,
+           (unsigned long long)lp_rx_base);
+    const uint64_t lp_wait = LP_WAIT_NS + (uint64_t)LP_LOOPS * lp_bufs * lp_bytes * 20;   // at least 50 MB/s
+    lp_seq0 = 0u - (lp_bufs + LP_LOOPS * lp_bufs / 2) * (lp_bytes / 4);
     uint32_t cmd = CfgSweepRd(pcie, CFG_COMMAND);
     CfgSweepWr(pcie, CFG_COMMAND, (cmd & 0xffff) | 0x6);   // Memory Space and Bus Master Enable
 
@@ -2779,14 +2826,20 @@ static void LitePcie(pcieModelClass *pcie)
         errors++;
         return;
     }
-    bool b64 = (ctl >> 23) & 1;
-    CfgSweepWr(pcie, ptr + 4, EP_MSI_ADDR);
+    // with buffers above 4 GB, the MSI above it too (a 64-bit Message Address)
+    bool     b64      = (ctl >> 23) & 1;
+    uint64_t msi_addr = (hi && b64) ? LP_MSI_ADDR64 : EP_MSI_ADDR;
+    CfgSweepWr(pcie, ptr + 4, (uint32_t)msi_addr);
     if (b64)
     {
-        CfgSweepWr(pcie, ptr + 8, 0);
+        CfgSweepWr(pcie, ptr + 8, (uint32_t)(msi_addr >> 32));
     }
     CfgSweepWr(pcie, ptr + (b64 ? 12 : 8), EP_MSI_DATA);
     CfgSweepWr(pcie, ptr, (ctl & ~0x00700000u) | 0x00010000);
+    if (hi)
+    {
+        VPrint("===> LitePCIe: MSI to 0x%llx\n", (unsigned long long)msi_addr);
+    }
     ChkMsiExpect(0);
 
     // The PHY registers: link up, MSI and Bus Master Enable, MRRS and MPS at
@@ -2818,11 +2871,11 @@ static void LitePcie(pcieModelClass *pcie)
     // ---- Prog mode: the MSI after its data ----
     LpFill(pcie, 0);
     LpWr(pcie, LP_MSI_ENABLE, 1u << LP_WRITER_IRQ);
-    LpStart(pcie, LP_DMA_WRITER, LP_RX_BASE, false, true);
-    LpStart(pcie, LP_DMA_READER, LP_TX_BASE, false, false);
+    LpStart(pcie, LP_DMA_WRITER, lp_rx_base, false, true);
+    LpStart(pcie, LP_DMA_READER, lp_tx_base, false, false);
     unsigned msis = 0, seen = ChkMsiSeen(), done = 0, w_cnt = 0;
     uint64_t t0 = GetLinkTimeNs(rc_node);
-    while (w_cnt < LP_BUFS && GetLinkTimeNs(rc_node) < t0 + lp_wait)
+    while (w_cnt < lp_bufs && GetLinkTimeNs(rc_node) < t0 + lp_wait)
     {
         LinkIdle(10, rc_node);
         if (ChkMsiSeen() == seen + msis)
@@ -2831,8 +2884,8 @@ static void LitePcie(pcieModelClass *pcie)
         }
         msis = ChkMsiSeen() - seen;
         done = LpRxDone(pcie, 0);
-        unsigned need = msis * LP_PER_IRQ;
-        if (done < ((need < LP_BUFS) ? need : LP_BUFS))
+        unsigned need = msis * lp_per_irq;
+        if (done < ((need < lp_bufs) ? need : lp_bufs))
         {
             VPrint("**** ERROR: RC model: LitePCIe: MSI %u with %u RX buffer(s) in memory, %u expected\n", msis, done,
                    need);
@@ -2851,22 +2904,22 @@ static void LitePcie(pcieModelClass *pcie)
         }
         LpWr(pcie, LP_MSI_CLEAR, v);
     }
-    Check("LitePCIe Prog mode: RX buffers", LpRxDone(pcie, 0), LP_BUFS);
-    for (unsigned b = LpRxDone(pcie, 0); b < LP_BUFS; b++)
+    Check("LitePCIe Prog mode: RX buffers", LpRxDone(pcie, 0), lp_bufs);
+    for (unsigned b = LpRxDone(pcie, 0); b < lp_bufs; b++)
     {
         LpCheck(pcie, b);                   // what came instead
     }
     Check("LitePCIe Prog mode: Reader loop status", LpProgCount(LpRd(pcie, LP_DMA0 + LP_DMA_READER + LP_DMA_LOOP_STATUS)),
-          LP_BUFS);
-    if (msis == 0 || msis > LP_BUFS / LP_PER_IRQ)
+          lp_bufs);
+    if (msis == 0 || msis > lp_bufs / lp_per_irq)
     {
-        VPrint("**** ERROR: RC model: LitePCIe Prog mode: %u MSI(s), 1 to %u expected\n", msis, LP_BUFS / LP_PER_IRQ);
+        VPrint("**** ERROR: RC model: LitePCIe Prog mode: %u MSI(s), 1 to %u expected\n", msis, lp_bufs / lp_per_irq);
         errors++;
     }
-    VPrint("===> LitePCIe: Prog mode, %u buffers of %u bytes, %u MSI(s)\n", LP_BUFS, lp_bytes, msis);
+    VPrint("===> LitePCIe: Prog mode, %u buffers of %u bytes, %u MSI(s)\n", lp_bufs, lp_bytes, msis);
     LpStop(pcie, LP_DMA_WRITER);
     LpStop(pcie, LP_DMA_READER);
-    stim[S_LITEPCIE] += LP_BUFS;
+    stim[S_LITEPCIE] += lp_bufs;
 
     // ---- Loop mode, as dma_test; then again, with Recoveries ----
     stim[S_LITEPCIE] += LpLoop(pcie, lp_wait, 0);
@@ -2879,30 +2932,33 @@ static void LitePcie(pcieModelClass *pcie)
 }
 
 // Loop mode, both engines, as dma_test. Each buffer back is checked at its
-// Writer IRQ (the MSI after its data), and its TX slot gets the buffer LP_BUFS
-// on: what the Reader reads next pass. With 'retrains', as many Recoveries
+// Writer IRQ (the MSI after its data). A TX slot gets the buffer lp_bufs on,
+// what the Reader reads next pass, once a Reader IRQ's loop status counts it
+// read, as the driver refills it (LitePCIe's Reader retires a descriptor when
+// its last Completion is in); a slot the Reader read again before that is an
+// error of the host (the driver's "Writing too late"). With 'retrains', as many Recoveries
 // (4.2.6.5), to a random rate or none, at random moments spread over the
 // pass, while the Writer sends MemWr, the Reader MRd and the RC its CplDs: the
 // data (LpCheck()) and the counts must come through, the checker judges the
 // link (DL.SEQ, DL.NAK, DL.REPLAY, TL.CPL-ALL). Returns the buffers written
 static unsigned LpLoop(pcieModelClass *pcie, const uint64_t lp_wait, const int retrains)
 {
-    LpFill(pcie, LP_BUFS);
-    LpStart(pcie, LP_DMA_WRITER, LP_RX_BASE, true, true);
+    LpFill(pcie, lp_bufs);
+    LpStart(pcie, LP_DMA_WRITER, lp_rx_base, true, true);
     LpWr(pcie, LP_MSI_ENABLE, LpRd(pcie, LP_MSI_ENABLE) | (1u << LP_WRITER_IRQ));
-    LpStart(pcie, LP_DMA_READER, LP_TX_BASE, true, true);
+    LpStart(pcie, LP_DMA_READER, lp_tx_base, true, true);
     LpWr(pcie, LP_MSI_ENABLE, LpRd(pcie, LP_MSI_ENABLE) | (1u << LP_READER_IRQ));
-    unsigned r_hw = 0, w_hw = 0, r_msi = 0, w_msi = 0, w_chk = 0, w_bad = 0;
+    unsigned r_hw = 0, w_hw = 0, r_msi = 0, w_msi = 0, w_chk = 0, w_bad = 0, r_put = 0;
     uint64_t r_end = 0, w_end = 0;
     unsigned msis = 0;
     unsigned seen = ChkMsiSeen();
     uint64_t t0   = GetLinkTimeNs(rc_node);
     // the Recoveries: the next one up to an even share of the pass on, at 100 MB/s
     const bool     g2   = retrains && BothGen2(pcie);
-    const uint32_t gap  = (uint32_t)((uint64_t)LP_LOOPS * LP_BUFS * lp_bytes * 10 / (retrains ? retrains : 1));
+    const uint32_t gap  = (uint32_t)((uint64_t)LP_LOOPS * lp_bufs * lp_bytes * 10 / (retrains ? retrains : 1));
     int            done = 0;
     uint64_t       next = retrains ? t0 + 1000 + Rand(gap) : 0;
-    while ((r_hw < LP_LOOPS * LP_BUFS || w_hw < LP_LOOPS * LP_BUFS) && GetLinkTimeNs(rc_node) < t0 + lp_wait)
+    while ((r_hw < LP_LOOPS * lp_bufs || w_hw < LP_LOOPS * lp_bufs) && GetLinkTimeNs(rc_node) < t0 + lp_wait)
     {
         LinkIdle(10, rc_node);
         if (done < retrains && GetLinkTimeNs(rc_node) >= next)
@@ -2932,7 +2988,17 @@ static unsigned LpLoop(pcieModelClass *pcie, const uint64_t lp_wait, const int r
             }
             r_hw = c;
             r_msi++;
-            if (r_hw >= LP_LOOPS * LP_BUFS && !r_end)
+            for (; r_put < r_hw && r_put + lp_bufs < LP_LOOPS * lp_bufs; r_put++)
+            {
+                if (r_hw > r_put + lp_bufs)
+                {
+                    VPrint("**** ERROR: RC model: LitePCIe: TX slot %u refilled after the Reader read it again (%u buffers)\n",
+                           r_put % lp_bufs, r_hw);
+                    errors++;
+                }
+                LpPut(pcie, 2 * lp_bufs + r_put);
+            }
+            if (r_hw >= LP_LOOPS * lp_bufs && !r_end)
             {
                 r_end = GetLinkTimeNs(rc_node);
             }
@@ -2947,22 +3013,18 @@ static unsigned LpLoop(pcieModelClass *pcie, const uint64_t lp_wait, const int r
             }
             w_hw = c;
             w_msi++;
-            for (; w_chk < w_hw && w_chk < LP_LOOPS * LP_BUFS; w_chk++)
+            for (; w_chk < w_hw && w_chk < LP_LOOPS * lp_bufs; w_chk++)
             {
-                w_bad += !LpCheck(pcie, LP_BUFS + w_chk);
-                if (w_chk + LP_BUFS < LP_LOOPS * LP_BUFS)
-                {
-                    LpPut(pcie, 2 * LP_BUFS + w_chk);
-                }
+                w_bad += !LpCheck(pcie, lp_bufs + w_chk);
             }
-            if (w_hw >= LP_LOOPS * LP_BUFS && !w_end)
+            if (w_hw >= LP_LOOPS * lp_bufs && !w_end)
             {
                 w_end = GetLinkTimeNs(rc_node);
             }
         }
         LpWr(pcie, LP_MSI_CLEAR, v);
     }
-    if (r_hw < LP_LOOPS * LP_BUFS || w_hw < LP_LOOPS * LP_BUFS || r_msi == 0 || w_msi == 0)
+    if (r_hw < LP_LOOPS * lp_bufs || w_hw < LP_LOOPS * lp_bufs || r_msi == 0 || w_msi == 0)
     {
         VPrint("===> LitePCIe: Reader enable 0x%x status 0x%08x level %u, Writer enable 0x%x status 0x%08x level %u, "
                "MSI enable 0x%x vector 0x%x, %u RX buffers checked\n",
@@ -2971,7 +3033,7 @@ static unsigned LpLoop(pcieModelClass *pcie, const uint64_t lp_wait, const int r
                LpRd(pcie, LP_DMA0 + LP_DMA_WRITER + LP_DMA_LOOP_STATUS), LpRd(pcie, LP_DMA0 + LP_DMA_WRITER + LP_DMA_LEVEL),
                LpRd(pcie, LP_MSI_ENABLE), LpRd(pcie, LP_MSI_VECTOR), w_chk);
         VPrint("**** ERROR: RC model: LitePCIe Loop mode: Reader %u, Writer %u buffers (%u expected), %u/%u IRQs\n",
-               r_hw, w_hw, LP_LOOPS * LP_BUFS, r_msi, w_msi);
+               r_hw, w_hw, LP_LOOPS * lp_bufs, r_msi, w_msi);
         errors++;
     }
     LpWr(pcie, LP_MSI_ENABLE, 0);
@@ -2981,7 +3043,7 @@ static unsigned LpLoop(pcieModelClass *pcie, const uint64_t lp_wait, const int r
     if (retrains)
     {
         RetrainGen2(g2);
-        Check("LitePCIe Loop mode, Recoveries: RX buffers checked", w_chk, LP_LOOPS * LP_BUFS);
+        Check("LitePCIe Loop mode, Recoveries: RX buffers checked", w_chk, LP_LOOPS * lp_bufs);
         Check("LitePCIe Loop mode, Recoveries: RX buffers wrong", w_bad, 0);
         VPrint("===> LitePCIe: Loop mode with %d Recoveries, Reader %u, Writer %u buffers, %u MSI(s) (Reader %u, Writer %u)\n",
                done, r_hw, w_hw, msis, r_msi, w_msi);
@@ -2992,7 +3054,7 @@ static unsigned LpLoop(pcieModelClass *pcie, const uint64_t lp_wait, const int r
         }
         return w_hw;
     }
-    Check("LitePCIe Loop mode: RX buffers checked", w_chk, LP_LOOPS * LP_BUFS);
+    Check("LitePCIe Loop mode: RX buffers checked", w_chk, LP_LOOPS * lp_bufs);
     Check("LitePCIe Loop mode: RX buffers wrong", w_bad, 0);
     VPrint("===> LitePCIe: Loop mode, Reader %u, Writer %u buffers, %u MSI(s) (Reader %u, Writer %u)\n", r_hw, w_hw,
            msis, r_msi, w_msi);
@@ -3000,8 +3062,8 @@ static unsigned LpLoop(pcieModelClass *pcie, const uint64_t lp_wait, const int r
     // last buffer, data only. The Writer gets what the Reader read
     if (r_end > t0 && w_end > t0)
     {
-        const double lp_data = (double)LP_LOOPS * LP_BUFS * lp_bytes * 1000.0;
-        VPrint("===> LitePCIe: Loop mode, %u buffers of %u bytes: Reader %.1f MB/s, Writer %.1f MB/s\n", LP_LOOPS * LP_BUFS,
+        const double lp_data = (double)LP_LOOPS * lp_bufs * lp_bytes * 1000.0;
+        VPrint("===> LitePCIe: Loop mode, %u buffers of %u bytes: Reader %.1f MB/s, Writer %.1f MB/s\n", LP_LOOPS * lp_bufs,
                lp_bytes, lp_data / (double)(r_end - t0), lp_data / (double)(w_end - t0));
     }
     return w_hw;
@@ -3341,7 +3403,7 @@ static void Mix(pcieModelClass *pcie)
         max           = (max < span) ? max : span;
         uint32_t len  = 1 + Rand(max);
         uint32_t off  = (!(span & 0xfff) && !Rand(4)) ? span - len : Rand(span - len + 1);
-        uint32_t addr = bar_base[b] + off;
+        uint64_t addr = bar_base[b] + off;
         if ((addr & 3) + len > max)
         {
             len = max - (addr & 3);             // the Length counts DWs from addr's DW: within MPS/MRRS (2.2.2, 7.8.4)
@@ -3555,6 +3617,37 @@ static void Soak(pcieModelClass *pcie)
 
 static int stream_us = STREAM_US;
 
+// The host behind the RC, for Stream()'s CPU lines (make RC_HOST=name, A7RC_HOST;
+// each setting on its own: A7RC_HOST_RD_NS, A7RC_HOST_RD_INFLIGHT,
+// A7RC_HOST_WR_NS; README.md, Host profiles). rd_ns: what the host adds to a
+// CPU read's round trip, spent before the read leaves the RC (the CPU, its
+// interconnect and the root port); the Completion reaches the CPU at once.
+// rd_inflight: the CPU's reads in flight when it reads an array of 4- or
+// 8-byte words (a further ===> CPU line when above 1); 64-byte reads stay
+// one at a time. wr_ns: the least time from one CPU posted write to the next.
+// The first entry, an ideal host, is the default: every line as before
+struct HostProfile
+{
+    const char *name;
+    int         rd_ns;
+    int         rd_inflight;
+    int         wr_ns;
+};
+static const HostProfile host_profiles[] = {
+    {"none",    0,   1, 0},      // an ideal host
+    {"rpi_cm5", 950, 5, 204},    // a Cortex-A76 host (Raspberry Pi CM5), Gen1 x1: fitted to its board
+};
+static HostProfile host = host_profiles[0];
+
+// Waits until link time 'ns'
+static void WaitUntilNs(const uint64_t ns)
+{
+    while (GetLinkTimeNs(rc_node) < ns)
+    {
+        LinkIdle(1, rc_node);
+    }
+}
+
 static void Stream(pcieModelClass *pcie)
 {
     if (stream_us <= 0)
@@ -3579,7 +3672,7 @@ static void Stream(pcieModelClass *pcie)
         }
         return nbusy() < out;
     };
-    auto read  = [&](const uint32_t addr, const int len) {
+    auto read  = [&](const uint64_t addr, const int len) {
         int tag = 0;
         while (busy(tag))
         {
@@ -3611,6 +3704,7 @@ static void Stream(pcieModelClass *pcie)
                 continue;
             }
             uint64_t c0 = GetLinkTimeNs(rc_node);
+            uint64_t w0 = c0;                       // the last write's issue
             for (int i = 0; i < STREAM_CPU_N; i++)
             {
                 PktData_t buf[64];
@@ -3618,13 +3712,19 @@ static void Stream(pcieModelClass *pcie)
                 {
                     buf[k] = Rand(256);
                 }
+                if (i)
+                {
+                    WaitUntilNs(w0 + host.wr_ns);
+                }
+                w0 = GetLinkTimeNs(rc_node);
                 pcie->memWrite(bar_base[b] + i * len % span, buf, len, 0, FW_REQUESTER_ID, SEND);
             }
-            read(bar_base[b], 4);                   // completes behind the writes
+            read(bar_base[b], 4);                   // completes behind the writes (a probe: no host time)
             ok = room(1);
             uint64_t c1r = GetLinkTimeNs(rc_node);
             for (int i = 0; ok && i < STREAM_CPU_N; i++)
             {
+                WaitUntilNs(GetLinkTimeNs(rc_node) + host.rd_ns);
                 read(bar_base[b] + i * len % span, len);
                 ok = room(1);
             }
@@ -3636,11 +3736,51 @@ static void Stream(pcieModelClass *pcie)
                 CplLost("the CPU reads", true);
             }
             // the writes: until the 4-byte read behind them is back, less its own time
-            rd4         = (len == 4) ? (c2 - c1r) / STREAM_CPU_N : rd4;
+            uint64_t rd = (c2 - c1r) / STREAM_CPU_N;
+            rd4         = (len == 4) ? ((rd > (uint64_t)host.rd_ns) ? rd - host.rd_ns : 0) : rd4;
             uint64_t wr = c1r - c0;
             wr          = (wr > 2 * rd4) ? wr - rd4 : wr;
             VPrint("===> CPU: BAR%d, %d-byte TLPs: writes %.2f MB/s, reads one at a time %.2f MB/s\n", b, len,
                    STREAM_CPU_N * len * 1000.0 / wr, STREAM_CPU_N * len * 1000.0 / (c2 - c1r));
+
+            // An array read: host.rd_inflight reads in the CPU's hands, each
+            // leaving the RC host.rd_ns after the CPU issued it
+            if (ok && host.rd_inflight > 1 && len <= 8)
+            {
+                uint64_t due[STREAM_CPU_N];
+                int      cpu  = 0;                  // reads the CPU issued
+                int      sent = 0;                  // reads on the link
+                uint64_t c3   = GetLinkTimeNs(rc_node);
+                uint64_t last = c3;                 // the last progress
+                while (ok && (sent < STREAM_CPU_N || nbusy()))
+                {
+                    uint64_t now = GetLinkTimeNs(rc_node);
+                    if (cpu < STREAM_CPU_N && cpu - sent + nbusy() < host.rd_inflight)
+                    {
+                        due[cpu++] = now + host.rd_ns;
+                    }
+                    else if (sent < cpu && now >= due[sent])
+                    {
+                        read(bar_base[b] + sent * len % span, len);
+                        sent++;
+                        last = now;
+                    }
+                    else
+                    {
+                        LinkIdle(1, rc_node);
+                        ok = GetLinkTimeNs(rc_node) < last + FW_CPL_TIMEOUT_NS;
+                    }
+                }
+                uint64_t c4 = GetLinkTimeNs(rc_node);
+                if (!ok)
+                {
+                    VPrint("**** ERROR: RC model: CPU reads in flight on BAR%d: the endpoint went silent\n", b);
+                    errors++;
+                    CplLost("the CPU reads in flight", true);
+                }
+                VPrint("===> CPU: BAR%d, %d-byte TLPs: reads, %d in flight %.2f MB/s\n", b, len, host.rd_inflight,
+                       STREAM_CPU_N * len * 1000.0 / (c4 - c3));
+            }
         }
 
         uint64_t t0 = GetLinkTimeNs(rc_node);
@@ -3770,7 +3910,7 @@ static void RetrainBurst(pcieModelClass *pcie)
             CplLost("the bursts across Recovery", true);
         }
     };
-    auto read  = [&](const uint32_t addr) {
+    auto read  = [&](const uint64_t addr) {
         int tag = 0;
         while (busy(tag))
         {
@@ -4272,6 +4412,44 @@ extern "C" void VUserMain2(int node)
 
     const char *stream_env = getenv("A7RC_STREAM");
     stream_us              = (stream_env && *stream_env) ? (int)strtol(stream_env, NULL, 10) : STREAM_US;
+
+    // The host behind the RC (Stream()'s CPU lines): a profile, then each
+    // setting on its own. Printed only when not the ideal host
+    const char *host_env = getenv("A7RC_HOST");
+    if (host_env && *host_env)
+    {
+        bool found = false;
+        for (const HostProfile &p : host_profiles)
+        {
+            if (!strcmp(host_env, p.name))
+            {
+                host  = p;
+                found = true;
+            }
+        }
+        if (!found)
+        {
+            VPrint("**** ERROR: RC model: A7RC_HOST=%s (make RC_HOST): no such host profile\n", host_env);
+            errors++;
+        }
+    }
+    auto host_int = [](const char *var, int &val, const int min) {
+        const char *env = getenv(var);
+        if (env && *env)
+        {
+            val = (int)strtol(env, NULL, 10);
+            val = (val < min) ? min : val;
+        }
+    };
+    host_int("A7RC_HOST_RD_NS", host.rd_ns, 0);
+    host_int("A7RC_HOST_RD_INFLIGHT", host.rd_inflight, 1);
+    host_int("A7RC_HOST_WR_NS", host.wr_ns, 0);
+    host.rd_inflight = (host.rd_inflight > MIX_MAX_OUT) ? MIX_MAX_OUT : host.rd_inflight;
+    if (host.rd_ns || host.rd_inflight > 1 || host.wr_ns)
+    {
+        VPrint("===> RC model: host %s: CPU reads +%d ns, %d in flight; CPU writes at least %d ns apart\n",
+               (host_env && *host_env) ? host_env : "none", host.rd_ns, host.rd_inflight, host.wr_ns);
+    }
 
     const char *mps_env = getenv("A7RC_MPS");
     a7rc_mps_want       = (mps_env && *mps_env) ? strtoul(mps_env, NULL, 10) : (seed & 1) ? 256 : 128;

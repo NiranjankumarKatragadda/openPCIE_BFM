@@ -12,9 +12,9 @@ Every Endpoint requirement of the PCI Express Base Specification 2.1 (chapters 2
 
 | Status | Rows | lite | full | mixed |
 |---|---|---|---|---|
-| covered | 134 | 101 | 31 | 2 |
+| covered | 135 | 102 | 31 | 2 |
 | partly | 37 | 30 | 7 | 0 |
-| not covered | 39 | 33 | 5 | 1 |
+| not covered | 38 | 32 | 5 | 1 |
 | n/a | 32 | 1 | 30 | 1 |
 | all | 242 | 165 | 73 | 4 |
 
@@ -33,7 +33,7 @@ The [ranked gap list](#ranked-gaps) is at the end.
 | 2.2.2 | Length field equals the payload; receiver must check | EP Tx, EP Rx | covered | lite | passive `TL.LENGTH`; active `Malformed()` (one DW more, one less) |
 | 2.2.3 | TD without a digest, or a digest without TD: Malformed | EP Rx | covered | lite | active: `Malformed()` (MRd with TD 1, no digest) |
 | 2.2.4.1 | 32-bit address format below 4 GB, 64-bit above | EP Tx | covered | lite | passive: `TL.REQ-ADDR` |
-| 2.2.4.1 | Full 64-bit address decode for a 64-bit BAR (4 DW headers) | EP Rx | not covered | lite | the 64-bit BAR is placed below 4 GB; nothing above it |
+| 2.2.4.1 | Full 64-bit address decode for a 64-bit BAR (4 DW headers) | EP Rx | covered | lite | `A7RC_BAR64_HI` places a 64-bit BAR other than BAR0 above 4 GB; requests to it have 4-DW headers (oCP `cpu-rtl-bar-hi`) |
 | 2.2.5 | First/Last DW Byte Enables legal for the Length | EP Tx | covered | lite | passive: `TL.REQ-BE` |
 | 2.2.5 | Completer writes only enabled bytes | EP Rx | covered | lite | active: `Mix()` (any byte address, 1 byte to MPS), `TL.ORDER` |
 | 2.2.5 | Non-contiguous Byte Enables (1 DW, QW-aligned 2 DW) honoured | EP Rx | not covered | lite | `Mix()` sends contiguous ones only |
@@ -303,7 +303,7 @@ Closed since the list was first made: Hot Reset and link down, L2/L3 Ready, D3ho
 | 1 | 2.8, 6.2.7, 7.8.16 | Completion Timeout required (not before 50 µs, by 50 ms, Non-Fatal), Device Control 2 values | lite | medium | S | new |
 | 2 | 2.4.1 | Endpoint's read Completion must not pass its own earlier posted write (DMA writes, then an RC read) | lite | medium | M | new |
 | 3 | 2.2.5, 2.3.1.1 | Zero-length read (flush) and non-contiguous Byte Enables to each BAR | lite | medium | S | new |
-| 4 | 2.2.4.1 | 64-bit BAR placed above 4 GB: 4 DW requests decoded | lite | medium | S | new |
+| 4 | 2.2.4.1 | 64-bit BAR placed above 4 GB: 4 DW requests decoded | lite | medium | S | done: `A7RC_BAR64_HI` |
 | 5 | 2.2.6.2 | Endpoint tags unique while outstanding; 5-bit without Extended Tag | lite | medium | S | new |
 | 6 | 4.2.4.10, 4.2.4.9, 4.2.2, 4.2.7.1 | x4: skew, a missing lane, framing and SKP on every lane | lite | medium | L | 5 |
 | 7 | 4.2.6.4.2, 4.2.4.2 | Failed speed change fallback; EIEOS every 32 TS at 5.0 GT/s | lite | medium | M | 6 |

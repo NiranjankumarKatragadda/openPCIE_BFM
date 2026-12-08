@@ -71,7 +71,7 @@ What it adds to the upstream _pcieVHost_:
 | Soak, on request: N reads at the highest rate, all 32 tags busy (`make SOAK=N`; 20000 reads, 16 a microsecond, about 10 min) | 1 | [stimulus](3.sw/a7rc/README.md#drive-and-check) |
 | Recovery.Idle timeout, on request: the RC withholds Idle data, the EP must time out to Recovery.RcvrLock (`make IDLE_TO=1`; 2-4 ms more) | 1 | [stimulus](3.sw/a7rc/README.md#drive-and-check) |
 | Mutants: broken EP models, each must fail its rule (`make mutants`) | 50 | [the checker against broken endpoints](3.sw/a7rc/README.md#drive-and-check) |
-| PCIe 2.1 Endpoint requirements (chapters 2-7): 134 covered, 37 partly, 39 not covered, 32 n/a | 242 | [coverage and gaps](3.sw/a7rc/COVERAGE.md) |
+| PCIe 2.1 Endpoint requirements (chapters 2-7): 135 covered, 37 partly, 38 not covered, 32 n/a | 242 | [coverage and gaps](3.sw/a7rc/COVERAGE.md) |
 
 #### Fixes and new features
 > Gen2 speed change through Recovery, lane reversal and polarity, one electrical-idle rule with no X or Z, transaction taps, fault injection, co-routines in VProc (about 22 times faster), no `#` delays on register outputs (Verilator 2 to 3 times faster; [timescale and delays](2.rtl/README.md#timescale)). Details: [what we added or removed](1.upstream/README.md#pcievhost-what-we-added-or-removed), [the issues we fixed](1.upstream/README.md#simulation-issues).
