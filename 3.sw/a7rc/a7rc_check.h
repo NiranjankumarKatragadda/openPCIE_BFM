@@ -32,8 +32,8 @@
 //   The Artix-7 RC model's checker: every TLP and DLLP on the link, both
 //   ways (pcieVHost's packet monitor, SetPktMonitor()), checked against
 //   rules of the PCIe Base Specification. Each rule has an ID, a section
-//   (PCIe Base 2.1) and counts of checks and violations; ChkReport()
-//   prints the table at the end of the run.
+//   (PCIe Base 2.1), a profile (lite or full) and counts of checks and
+//   violations; ChkReport() prints the table at the end of the run.
 //==========================================================================
 
 #ifndef A7RC_CHECK_H
@@ -41,6 +41,11 @@
 
 // Starts checking the link of the model at 'node'; call after initialisePcie()
 void ChkInit(const int node);
+
+// The profile (A7RC_PROFILE, read by ChkInit()): true for lite, what a Linux
+// host uses; the full-only rules are not judged then, and the tester skips
+// the full-only stages
+bool ChkLite(void);
 
 // Max_Payload_Size from now on, 128 or 256 bytes: the RC has set it in the endpoint's Device Control
 void ChkMps(const int bytes);

@@ -65,7 +65,7 @@ What it adds to the upstream _pcieVHost_:
 
 | What it has | Count | Details |
 |---|---|---|
-| Checker rules, each with its PCIe 2.1 section | 88 | [checkers](3.sw/a7rc/README.md#drive-and-check) |
+| Checker rules, each with its PCIe 2.1 section; profiles lite (what a Linux host uses: 73) and full (88) | 88 | [checkers](3.sw/a7rc/README.md#drive-and-check), [profiles](3.sw/a7rc/README.md#profiles-lite-and-full) |
 | Host faults: 12 Data Link (`Faults()`), a framing error, 2 symbol errors on the serial line, 6 Malformed TLPs (`Malformed()`), a Receiver Overflow; requests with the memory space off or AtomicOps (`UrState()`); SKP Ordered Sets of 1 to 5 SKP, TS cut short (`RxFaults()`); odd Completions to the endpoint's reads (`CplRx()`) | 29 | [stimulus](3.sw/a7rc/README.md#drive-and-check) |
 | Stress stages: slow Acks, posted bursts, UpdateFCs held during the EP's DMA, speed changes, Recovery at random points, Recovery with bursts or the DMA in flight | 6 |
 | Soak, on request: N reads at the highest rate, all 32 tags busy (`make SOAK=N`; 20000 reads, 16 a microsecond, about 10 min) | 1 | [stimulus](3.sw/a7rc/README.md#drive-and-check) |

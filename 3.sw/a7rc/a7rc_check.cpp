@@ -199,10 +199,16 @@ enum
     R_NUM
 };
 
+// Profiles (README, Profiles: lite and full): LITE, what a Linux host uses with
+// an endpoint driver; FULL, the rest. Under A7RC_PROFILE=lite a FULL rule is
+// not judged
+enum { LITE, FULL };
+
 struct Rule
 {
     const char *id;
     const char *sec;                    // PCIe Base 2.1
+    int         profile;                // LITE or FULL
     const char *what;
     unsigned    checks = 0;
     unsigned    fails  = 0;
@@ -210,94 +216,94 @@ struct Rule
 
 static Rule rules[R_NUM] =
 {
-    {"TL.FMT-TYPE",     "2.2.1",   "Fmt/Type defined for an endpoint: no MRdLk, no Cfg, no I/O (but a Legacy Endpoint); Message routing it may use"},
-    {"TL.RSVD",         "2.2.1",   "reserved header bits 0; TH, IDO, AT 0 (not enabled)"},
-    {"TL.LENGTH",       "2.2.2",   "Length matches the payload; payload <= MPS, read <= MRRS"},
-    {"TL.ECRC",         "2.7.1",   "no ECRC (TD 0): the endpoint has no AER, so ECRC generation is off, also for requests with ECRC"},
-    {"TL.POISON",       "2.7.2.2",   "EP 1 only on a TLP with data"},
-    {"TL.REQ-ID",       "2.2.6.2", "requests carry the captured bus/device, function 0"},
-    {"TL.REQ-ADDR",     "2.2.4.1", "address bits 1:0 0; 64-bit format only above 4 GB"},
-    {"TL.REQ-4KB",      "2.2.7",   "no memory request crosses a 4 KB boundary"},
-    {"TL.REQ-BE",       "2.2.5",   "First/Last DW Byte Enables legal for the Length"},
-    {"TL.CPL-MATCH",    "2.3.2",   "Completion for an outstanding request: Requester ID, Tag"},
-    {"TL.CPL-ID",       "2.2.9", "Completer ID: the captured bus/device, function addressed"},
-    {"TL.CPL-STATUS",   "2.2.9",   "status defined; CRS only for Cfg; data only with SC, for reads"},
-    {"TL.CPL-FIELDS",   "2.2.9",   "Byte Count, Lower Address, Length; BCM 0; a split ends on the completer's RCB, 128 bytes (2.3.1.1)"},
-    {"TL.CPL-TC-ATTR",  "2.2.9",   "Completion TC and Attr as the request's"},
-    {"TL.CPL-ALL",      "2.3.1",   "every non-posted request completed"},
-    {"DL.DLLP-CRC",     "3.4.1",   "DLLP CRC good"},
-    {"DL.DLLP-TYPE",    "3.4.1",   "DLLP type defined, VC0 only"},
-    {"DL.NAK",          "3.5.3.1", "no Nak: the line is error-free, but for the RC's injected faults (and the buffer slips of a common-clock endpoint, A7RC_CLOCKING)"},
-    {"DL.LCRC",         "3.5.2.1", "TLP LCRC good, or inverted with EDB"},
-    {"DL.SEQ",          "3.5.2.1", "TLP sequence numbers from 0, one up per new TLP"},
-    {"DL.REPLAY",       "3.5.2.1", "a replay only after an RC Nak that asks for one, or once the replay timer expired, and by twice the timer"},
-    {"DL.ACK-SEQ",      "3.5.2.2", "Ack/Nak names a TLP sent, never an older one"},
-    {"DL.ACK-LAT",      "3.5.3.1", "each TLP Acked within the Ack latency limit (no tolerance), plus a TLP in progress and the link"},
-    {"FC.INIT-ORDER",   "3.3.1",   "InitFC1, then InitFC2, then UpdateFC; each set P, NP, Cpl in order; UpdateFC once FC_INIT2 can be done"},
-    {"FC.INIT-SAME",    "2.6.1.2",   "InitFC2 credits equal InitFC1"},
-    {"FC.INFINITE",     "2.6.1",   "UpdateFC of an infinite credit type carries 0"},
-    {"FC.FORWARD",      "2.6.1.2",   "UpdateFC never moves a credit limit back"},
-    {"FC.RANGE",        "2.6.1",   "at most 127 header and 2047 data credits ahead of the RC"},
-    {"FC.UPDATE-PERIOD","2.6.1.2", "UpdateFC of each finite type at most 30 us +50% apart"},
-    {"FC.TLP-EARLY",    "3.3.1",   "no TLP before the endpoint left FC_INIT2: its InitFC2 sent, or the RC's received"},
-    {"FC.EP-CREDITS",   "2.6.1.1",   "the endpoint's TLPs fit the RC's credits"},
-    {"CFG.ID",          "7.5.1",   "Vendor ID neither FFFFh nor 0000h"},
-    {"CFG.HEADER",      "7.5.1.2",   "Header Type 0, Latency Timer 0, Capabilities List 1, Capabilities Pointer >= 40h; reserved 0"},
-    {"CFG.CAP-LIST",    "7.6",   "capability chain ends, no loop; PM and PCIe Capabilities present"},
-    {"CFG.PCIE-CAP",    "7.8.2",   "PCIe Capability version 2 (1 only for a 2.5 GT/s device), Endpoint, no slot; MPS Supported defined; Role-Based Error Reporting (7.8.3)"},
-    {"CFG.LINK",        "7.8.6",   "Link Capabilities speed/width defined; Link Status = the trained link"},
-    {"CFG.EXT-CAPS",    "7.9.1",     "extended capability chain from 100h ends (all 0 if none)"},
-    {"CFG.BAR",         "7.5.2.1", "BAR sizing read: type defined, size mask contiguous"},
-    {"CFG.RO",          "7.4",     "read-only bits keep their value across a write"},
-    {"CFG.RW1C",        "7.4",     "RW1C bits that were 1: 0 after a write of 1, still 1 after a write of 0"},
-    {"CFG.FN",          "7.3.3",     "a request to a function a single-function device lacks gets UR"},
-    {"TL.ORDER",        "2.4.1",     "a read returns what the RC wrote before it (or after it: a write may pass)"},
-    {"DL.DLLP-RSVD",    "3.4.1",     "DLLP reserved fields 0"},
-    {"FC.INIT-MIN",     "2.6.1",   "initial data credits: P and Cpl >= Max_Payload_Size Supported, NP >= 1 (or infinite)"},
-    {"FC.CPL-INF",      "2.6.1",   "an endpoint advertises infinite Completion credits"},
-    {"FC.RETURN",       "2.6.1.2",   "by the end, UpdateFC returned every credit the RC's TLPs used (an expectation: the run idles 45 us first)"},
-    {"PL.FRAMING",      "4.2.2",   "no K symbol inside a packet; a DLLP is 8 symbols and ends in END"},
-    {"TL.UR",           "2.3.1",   "an unsupported non-posted request gets UR, a supported one never"},
-    {"TL.CRS",          "2.3.1",   "CRS only until the first successful Configuration Completion"},
-    {"CFG.ERR-STATUS",  "6.2.5",   "Device Status after an error, Figure 6-2 (no AER): a posted UR Non-Fatal and UR Detected; an Advisory one (non-posted UR, RBER) no severity; Bad TLP/DLLP, replay timeout Correctable; Data Link Protocol Error, Malformed TLP, Receiver Overflow Fatal"},
-    {"DL.REPLAY-ORDER", "3.5.2.1", "a replay starts at the oldest unAcked TLP (after a Nak, the one after its), in order, before any new TLP"},
-    {"DL.BAD-TLP",      "3.5.3.1", "a TLP with a bad LCRC, or with a Receiver Error (an 8b/10b disparity or code error, 4.2.1.3; one that takes its END too), is Naked with the last good sequence number, and dropped"},
-    {"DL.DUPLICATE",    "3.5.3.1", "a duplicate TLP (sent again after its Ack) is Acked within the Ack latency limit, not Naked, and dropped"},
-    {"DL.REPLAY-NUM",   "3.5.2.1", "REPLAY_NUM rolls over on the 4th replay without an Ack or Nak that advanced: that replay only after the endpoint retrained the link (its TS1)"},
-    {"TL.REQ-BME",      "7.5.1.1", "the endpoint's memory and I/O requests only with Bus Master Enable set"},
-    {"TL.ERR-MSG",      "6.2.5",   "Figure 6-2 (no AER): ERR_COR only with Correctable Error Reporting Enable, ERR_NONFATAL and ERR_FATAL only with theirs or SERR# Enable; and one within 100 us of each error the RC caused while it was on (a posted UR also needs UR Reporting Enable or SERR#)"},
-    {"PL.L0-ONLY",      "4.2.6.4", "no TLP or DLLP from the endpoint's first TS1/TS2 of a training or Recovery until it can be in L0: the RC back in L0, or 16 symbol times and a DLLP after the RC began Configuration.Idle or Recovery.Idle"},
-    {"PL.SPEED",        "4.2.6.4.3", "a speed change up only in a Recovery whose TS2s from the endpoint carried speed_change, to a rate they advertised (down to 2.5 GT/s: also the fallback, 4.2.6.4.2)"},
-    {"PL.TS-FIELDS",    "4.2.4.1", "TS1/TS2: Data Rate bit 1 set, bits 0, 3-5 0, speed_change not in Polling or Configuration, the same rates there; Training Control 0 but Disable Scrambling (bits 5-7 reserved; Hot Reset, Disable Link and Loopback judged by PL.HOT-RESET, PL.DISABLED, PL.LOOPBACK; no Compliance Receive); after Configuration, the Link and Lane Numbers it set, or PAD once Recovery.RcvrLock may have timed out to Configuration (24 ms)"},
-    {"PL.SKP",          "4.2.7.1", "SKP Ordered Sets, lane 0: in Polling, Configuration, Recovery (but while the endpoint is electrically idle there) and L0 never more than 1538 + Max_Payload_Size + 28 Symbol Times apart (4.2.7.2); in L0 one per 1180 to 1538 (give or take one per L0 period)"},
-    {"PL.EIOS",         "4.2.4.2", "EIOS from the endpoint, lane 0: only in Recovery, on the way to Recovery.Speed (after TS2s with speed_change, at 2.5 GT/s with 5.0 GT/s on both sides; or, at 5.0 GT/s or back from a changed rate, after RcvrLock timed out with TS1 only, 4.2.6.4.1, or in RcvrCfg, after its TS2, once the RC sent EIOS, 4.2.6.4.3); one at 2.5 GT/s, two in a row at 5.0 GT/s; at least 32 TS2s with speed_change before (counted from its first); then electrically idle until the RC is, and for at least 800 ns after the later EIOS, 6 us without speed_change (4.2.6.4.2)"},
-    {"PL.IDLE-TO",     "4.2.6.4.4", "Recovery.Idle without Idle data from the RC (make IDLE_TO=1): the endpoint times out after 2 ms (-5 us for its earlier start, +5%) to Recovery.RcvrLock, TS1s, not to Detect: the first timeout since L0 (idle_to_rlock_transitioned)"},
-    {"CFG.MSI-CAP",     "7.7",     "MSI Capability, if present: Multiple Message Capable <= 5, MSI Enable and Multiple Message Enable 0 after reset, reserved bits 15:9 0; Message Address bits 1:0 read 0"},
-    {"TL.MSI",          "6.1.4",   "a write to the programmed Message Address is an MSI: only with MSI Enable set, one DW, Byte Enables 1111/0000, Message Data in bits 15:0 (16 bits 0 above), 4 DW header only with a Message Upper Address; after the endpoint's earlier posted writes (2.4.1, Msi())"},
-    {"TL.PME-ACK",      "5.3.3.2.1", "after the RC's PME_Turn_Off, one PME_TO_Ack, routed Gather, without data, within 1 ms (the shortest the Root Port may wait); none unasked"},
-    {"CFG.SLOT-PWR",    "7.8.3",   "Device Capabilities read after a Set_Slot_Power_Limit: Captured Slot Power Limit Value [25:18] and Scale [27:26] are its data's [7:0] and [9:8] (2.2.8.5; the read cannot pass the posted Message, 2.4.1)"},
-    {"PL.TS-COUNT",     "4.2.6",   "the endpoint's own counts, lane 0: at least 1024 TS1 in Polling.Active, before its first TS2 (4.2.6.2.1); at least 16 TS2 after one received, before it leaves Polling.Configuration (its first TS1), Configuration.Complete or Recovery.RcvrCfg (on to L0; 4.2.6.2.3, 4.2.6.3.5, 4.2.6.4.3); at least 16 Idle data symbols after one received, before its first TLP or DLLP (4.2.6.3.6, 4.2.6.4.4). Counted from the RC's first TS2 or Idle data of the phase: the link's round trip counts too"},
-    {"TL.UR-STATE",     "2.3.1",   "memory requests with Memory Space Enable 0 (7.5.1.1) or in D3hot (5.3.1.4.1), and AtomicOps to an endpoint without AtomicOp Completer support (6.15, 7.8.15): UR; a posted one dropped, its data never read back; Configuration Requests completed in D3hot"},
-    {"PL.OS-ONLY",      "4.2.6",   "in Polling, Configuration and Recovery the endpoint sends ordered sets only, lane 0: none cut short (a TS of 16 symbols, 4.2.4.1; an SKP only at an ordered set boundary, 4.2.7.1), no symbol outside one, but Idle data after its TS2 in Configuration.Idle and Recovery.Idle (4.2.6.3.6, 4.2.6.4.4) and electrical idle after its EIOS"},
-    {"PL.SKP-RX",       "4.2.7.2", "the endpoint takes SKP Ordered Sets of COM and 1 to 5 SKP symbols: no Nak and no Recovery (its TS1) while the RC sends them, and the reads around them complete"},
-    {"TL.MALFORMED",    "2.3",     "a Malformed TLP (Length or TD not its payload, 2.2.2, 2.2.3; over Max_Payload_Size, 2.2.2; an undefined Fmt/Type, 2.3; an optional check that drops one, 6.2.3.4) is dropped: no Completion, its data never read back; Fatal (6.2.7: CFG.ERR-STATUS, TL.ERR-MSG)"},
-    {"TL.CPL-RX",       "2.3.2",   "the endpoint as Requester (7.5.1.2): a Completion with UR sets Received Master Abort, with CA Received Target Abort; a poisoned CplD Detected Parity Error, and Master Data Parity Error only with Parity Error Response (2.7.2.2); the data of a read used (written back) only once it completed with SC, in CplDs split on the RCB (2.3.1.1), never that of a failed one or of an Unexpected Completion (2.3.2)"},
-    {"PL.FRAMING-RX",   "4.2.2",   "a TLP from the RC with a framing error (its END as PAD) is a Receiver Error: dropped, Naked with the last good sequence number (3.5.3.1)"},
-    {"PL.TS-SHORT",     "4.2.6.4.1", "with the RC's TS cut short (15 symbols), the endpoint leaves Recovery.RcvrLock (its first TS2) only after eight consecutive whole TS1 or TS2 from the RC (4.2.4.1)"},
-    {"DL.DOWN",         "2.9.1",   "after LinkUp went 0 (DL_Down, 3.2.1): the endpoint's first TLP has sequence number 0 (its retry buffer discarded), nothing from before comes (no Completion for an earlier request, no Ack before the RC's first TLP), and flow control starts with InitFC1 (FC.INIT-ORDER)"},
-    {"CFG.RESET",       "6.6.1",   "after a Function reset (LinkUp lost, 2.9.1; D3hot to D0 with No_Soft_Reset 0, 5.3.1.4) the first reads show the defaults: Command 10:0 0 (7.5.1.1), Device Control enables and Max_Payload_Size 0 (7.8.4), MSI Enable 0 (7.7), PowerState D0 (7.6); with No_Soft_Reset 1, D3hot to D0 keeps Command and BAR0"},
-    {"PL.HOT-RESET",    "4.2.6.11", "after the RC's TS1s with Hot Reset (from Recovery.Idle, 4.2.6.4.4): the endpoint sends TS1 with Hot Reset and its Link and Lane numbers, and stays in Hot Reset at least 2 ms after the RC's last (its next TS1/TS2 without the bit: Detect, Polling)"},
-    {"PL.DISABLED",     "4.2.6.9", "after the RC's TS1s with Disable Link: the endpoint sends 16 to 32 TS1 with Disable Link (lane 0), then EIOS, then is electrically idle until the RC leaves Disabled; then it trains from Detect"},
-    {"PM.L1-ENTRY",     "5.3.2.1", "the endpoint in D3hot (the RC's PMCSR write completed) initiates L1: PM_Enter_L1 (the tester waits 100 us); none in D0, and no PM_Active_State_Request_L1 (ASPM L1 not enabled, 5.4.1.2)"},
-    {"PM.L1-SEQ",       "5.3.2.1", "a PM handshake (PM_Enter_L1, PM_Enter_L23, 5.3.2.3): only once every TLP of the endpoint's is Acked and the PMCSR write completed; then no new TLP; PM_Enter_* at most 32 Symbol Times apart until the RC's PM_Request_Ack; its EIOS only after that Ack; nothing from it while the RC is in L1 or L2"},
-    {"PL.L1-EXIT",      "4.2.6.7.2", "out of L1 through Recovery (5.3.2.2): the link back in L0 with LinkUp held, not through Detect"},
-    {"PM.L23",          "5.3.2.3", "after its PME_TO_Ack, the endpoint initiates L2/L3 Ready: PM_Enter_L23 (the tester waits 100 us); never without a PME_TO_Ack before"},
-    {"CFG.DEV-NUM",     "7.3.1",   "a Type 0 Configuration Request is completed whatever its Device Number (successfully, for function 0); the numbers of a write captured (2.2.6.2; TL.CPL-ID, TL.REQ-ID)"},
-    {"TL.RSVD-RX",      "2.3",     "a request with reserved header bits set (DW0 byte 1 bits 7, 3, 1) is handled as without them: values in Reserved fields must be ignored by the Receiver; the write lands, the read completes with its data"},
-    {"DL.RSVD-RX",      "3.4.1",   "an Ack with reserved bits set is taken (Receivers ignore them): the TLPs it acknowledges are not sent again"},
-    {"PL.LOOPBACK",     "4.2.6.10", "the endpoint as loopback slave, after the RC's TS1s with Loopback: retransmits what it receives: the RC's Loopback.Active TS1s (N_FTS 1, 2, ...) come back in order, none lost; on the RC's EIOS it goes electrically idle, then trains from Detect"},
-    {"PL.COMPLIANCE",   "4.2.6.2.2", "the endpoint in Polling.Active 24 ms without the RC out of electrical idle goes to Polling.Compliance: the compliance pattern (4.2.8); back to Polling.Active once the RC leaves electrical idle (make COMPLIANCE=1)"},
-    {"PL.RX-L0S",       "4.2.6.6.1", "for an endpoint that advertises L0s support only: the RC's Tx_L0s (EIOS, idle, N_FTS FTS, SKP): the endpoint's receiver takes it, also with L0s disabled in its Link Control (5.4.1.1.1): no Recovery (its TS1) and no Nak, and the reads around it complete"},
+    {"TL.FMT-TYPE",     "2.2.1",   LITE, "Fmt/Type defined for an endpoint: no MRdLk, no Cfg, no I/O (but a Legacy Endpoint); Message routing it may use"},
+    {"TL.RSVD",         "2.2.1",   LITE, "reserved header bits 0; TH, IDO, AT 0 (not enabled)"},
+    {"TL.LENGTH",       "2.2.2",   LITE, "Length matches the payload; payload <= MPS, read <= MRRS"},
+    {"TL.ECRC",         "2.7.1",   FULL, "no ECRC (TD 0): the endpoint has no AER, so ECRC generation is off, also for requests with ECRC"},
+    {"TL.POISON",       "2.7.2.2",   LITE, "EP 1 only on a TLP with data"},
+    {"TL.REQ-ID",       "2.2.6.2", LITE, "requests carry the captured bus/device, function 0"},
+    {"TL.REQ-ADDR",     "2.2.4.1", LITE, "address bits 1:0 0; 64-bit format only above 4 GB"},
+    {"TL.REQ-4KB",      "2.2.7",   LITE, "no memory request crosses a 4 KB boundary"},
+    {"TL.REQ-BE",       "2.2.5",   LITE, "First/Last DW Byte Enables legal for the Length"},
+    {"TL.CPL-MATCH",    "2.3.2",   LITE, "Completion for an outstanding request: Requester ID, Tag"},
+    {"TL.CPL-ID",       "2.2.9", LITE, "Completer ID: the captured bus/device, function addressed"},
+    {"TL.CPL-STATUS",   "2.2.9",   LITE, "status defined; CRS only for Cfg; data only with SC, for reads"},
+    {"TL.CPL-FIELDS",   "2.2.9",   LITE, "Byte Count, Lower Address, Length; BCM 0; a split ends on the completer's RCB, 128 bytes (2.3.1.1)"},
+    {"TL.CPL-TC-ATTR",  "2.2.9",   LITE, "Completion TC and Attr as the request's"},
+    {"TL.CPL-ALL",      "2.3.1",   LITE, "every non-posted request completed"},
+    {"DL.DLLP-CRC",     "3.4.1",   LITE, "DLLP CRC good"},
+    {"DL.DLLP-TYPE",    "3.4.1",   LITE, "DLLP type defined, VC0 only"},
+    {"DL.NAK",          "3.5.3.1", LITE, "no Nak: the line is error-free, but for the RC's injected faults (and the buffer slips of a common-clock endpoint, A7RC_CLOCKING)"},
+    {"DL.LCRC",         "3.5.2.1", LITE, "TLP LCRC good, or inverted with EDB"},
+    {"DL.SEQ",          "3.5.2.1", LITE, "TLP sequence numbers from 0, one up per new TLP"},
+    {"DL.REPLAY",       "3.5.2.1", LITE, "a replay only after an RC Nak that asks for one, or once the replay timer expired, and by twice the timer"},
+    {"DL.ACK-SEQ",      "3.5.2.2", LITE, "Ack/Nak names a TLP sent, never an older one"},
+    {"DL.ACK-LAT",      "3.5.3.1", LITE, "each TLP Acked within the Ack latency limit (no tolerance), plus a TLP in progress and the link"},
+    {"FC.INIT-ORDER",   "3.3.1",   LITE, "InitFC1, then InitFC2, then UpdateFC; each set P, NP, Cpl in order; UpdateFC once FC_INIT2 can be done"},
+    {"FC.INIT-SAME",    "2.6.1.2",   LITE, "InitFC2 credits equal InitFC1"},
+    {"FC.INFINITE",     "2.6.1",   LITE, "UpdateFC of an infinite credit type carries 0"},
+    {"FC.FORWARD",      "2.6.1.2",   LITE, "UpdateFC never moves a credit limit back"},
+    {"FC.RANGE",        "2.6.1",   LITE, "at most 127 header and 2047 data credits ahead of the RC"},
+    {"FC.UPDATE-PERIOD","2.6.1.2", LITE, "UpdateFC of each finite type at most 30 us +50% apart"},
+    {"FC.TLP-EARLY",    "3.3.1",   LITE, "no TLP before the endpoint left FC_INIT2: its InitFC2 sent, or the RC's received"},
+    {"FC.EP-CREDITS",   "2.6.1.1",   LITE, "the endpoint's TLPs fit the RC's credits"},
+    {"CFG.ID",          "7.5.1",   LITE, "Vendor ID neither FFFFh nor 0000h"},
+    {"CFG.HEADER",      "7.5.1.2",   LITE, "Header Type 0, Latency Timer 0, Capabilities List 1, Capabilities Pointer >= 40h; reserved 0"},
+    {"CFG.CAP-LIST",    "7.6",   LITE, "capability chain ends, no loop; PM and PCIe Capabilities present"},
+    {"CFG.PCIE-CAP",    "7.8.2",   LITE, "PCIe Capability version 2 (1 only for a 2.5 GT/s device), Endpoint, no slot; MPS Supported defined; Role-Based Error Reporting (7.8.3)"},
+    {"CFG.LINK",        "7.8.6",   LITE, "Link Capabilities speed/width defined; Link Status = the trained link"},
+    {"CFG.EXT-CAPS",    "7.9.1",     LITE, "extended capability chain from 100h ends (all 0 if none)"},
+    {"CFG.BAR",         "7.5.2.1", LITE, "BAR sizing read: type defined, size mask contiguous"},
+    {"CFG.RO",          "7.4",     LITE, "read-only bits keep their value across a write"},
+    {"CFG.RW1C",        "7.4",     LITE, "RW1C bits that were 1: 0 after a write of 1, still 1 after a write of 0"},
+    {"CFG.FN",          "7.3.3",     FULL, "a request to a function a single-function device lacks gets UR"},
+    {"TL.ORDER",        "2.4.1",     LITE, "a read returns what the RC wrote before it (or after it: a write may pass)"},
+    {"DL.DLLP-RSVD",    "3.4.1",     LITE, "DLLP reserved fields 0"},
+    {"FC.INIT-MIN",     "2.6.1",   LITE, "initial data credits: P and Cpl >= Max_Payload_Size Supported, NP >= 1 (or infinite)"},
+    {"FC.CPL-INF",      "2.6.1",   LITE, "an endpoint advertises infinite Completion credits"},
+    {"FC.RETURN",       "2.6.1.2",   LITE, "by the end, UpdateFC returned every credit the RC's TLPs used (an expectation: the run idles 45 us first)"},
+    {"PL.FRAMING",      "4.2.2",   LITE, "no K symbol inside a packet; a DLLP is 8 symbols and ends in END"},
+    {"TL.UR",           "2.3.1",   LITE, "an unsupported non-posted request gets UR, a supported one never"},
+    {"TL.CRS",          "2.3.1",   LITE, "CRS only until the first successful Configuration Completion"},
+    {"CFG.ERR-STATUS",  "6.2.5",   LITE, "Device Status after an error, Figure 6-2 (no AER): a posted UR Non-Fatal and UR Detected; an Advisory one (non-posted UR, RBER) no severity; Bad TLP/DLLP, replay timeout Correctable; Data Link Protocol Error, Malformed TLP, Receiver Overflow Fatal"},
+    {"DL.REPLAY-ORDER", "3.5.2.1", LITE, "a replay starts at the oldest unAcked TLP (after a Nak, the one after its), in order, before any new TLP"},
+    {"DL.BAD-TLP",      "3.5.3.1", LITE, "a TLP with a bad LCRC, or with a Receiver Error (an 8b/10b disparity or code error, 4.2.1.3; one that takes its END too), is Naked with the last good sequence number, and dropped"},
+    {"DL.DUPLICATE",    "3.5.3.1", LITE, "a duplicate TLP (sent again after its Ack) is Acked within the Ack latency limit, not Naked, and dropped"},
+    {"DL.REPLAY-NUM",   "3.5.2.1", LITE, "REPLAY_NUM rolls over on the 4th replay without an Ack or Nak that advanced: that replay only after the endpoint retrained the link (its TS1)"},
+    {"TL.REQ-BME",      "7.5.1.1", LITE, "the endpoint's memory and I/O requests only with Bus Master Enable set"},
+    {"TL.ERR-MSG",      "6.2.5",   FULL, "Figure 6-2 (no AER): ERR_COR only with Correctable Error Reporting Enable, ERR_NONFATAL and ERR_FATAL only with theirs or SERR# Enable; and one within 100 us of each error the RC caused while it was on (a posted UR also needs UR Reporting Enable or SERR#)"},
+    {"PL.L0-ONLY",      "4.2.6.4", LITE, "no TLP or DLLP from the endpoint's first TS1/TS2 of a training or Recovery until it can be in L0: the RC back in L0, or 16 symbol times and a DLLP after the RC began Configuration.Idle or Recovery.Idle"},
+    {"PL.SPEED",        "4.2.6.4.3", LITE, "a speed change up only in a Recovery whose TS2s from the endpoint carried speed_change, to a rate they advertised (down to 2.5 GT/s: also the fallback, 4.2.6.4.2)"},
+    {"PL.TS-FIELDS",    "4.2.4.1", LITE, "TS1/TS2: Data Rate bit 1 set, bits 0, 3-5 0, speed_change not in Polling or Configuration, the same rates there; Training Control 0 but Disable Scrambling (bits 5-7 reserved; Hot Reset, Disable Link and Loopback judged by PL.HOT-RESET, PL.DISABLED, PL.LOOPBACK; no Compliance Receive); after Configuration, the Link and Lane Numbers it set, or PAD once Recovery.RcvrLock may have timed out to Configuration (24 ms)"},
+    {"PL.SKP",          "4.2.7.1", LITE, "SKP Ordered Sets, lane 0: in Polling, Configuration, Recovery (but while the endpoint is electrically idle there) and L0 never more than 1538 + Max_Payload_Size + 28 Symbol Times apart (4.2.7.2); in L0 one per 1180 to 1538 (give or take one per L0 period)"},
+    {"PL.EIOS",         "4.2.4.2", LITE, "EIOS from the endpoint, lane 0: only in Recovery, on the way to Recovery.Speed (after TS2s with speed_change, at 2.5 GT/s with 5.0 GT/s on both sides; or, at 5.0 GT/s or back from a changed rate, after RcvrLock timed out with TS1 only, 4.2.6.4.1, or in RcvrCfg, after its TS2, once the RC sent EIOS, 4.2.6.4.3); one at 2.5 GT/s, two in a row at 5.0 GT/s; at least 32 TS2s with speed_change before (counted from its first); then electrically idle until the RC is, and for at least 800 ns after the later EIOS, 6 us without speed_change (4.2.6.4.2)"},
+    {"PL.IDLE-TO",     "4.2.6.4.4", LITE, "Recovery.Idle without Idle data from the RC (make IDLE_TO=1): the endpoint times out after 2 ms (-5 us for its earlier start, +5%) to Recovery.RcvrLock, TS1s, not to Detect: the first timeout since L0 (idle_to_rlock_transitioned)"},
+    {"CFG.MSI-CAP",     "7.7",     LITE, "MSI Capability, if present: Multiple Message Capable <= 5, MSI Enable and Multiple Message Enable 0 after reset, reserved bits 15:9 0; Message Address bits 1:0 read 0"},
+    {"TL.MSI",          "6.1.4",   LITE, "a write to the programmed Message Address is an MSI: only with MSI Enable set, one DW, Byte Enables 1111/0000, Message Data in bits 15:0 (16 bits 0 above), 4 DW header only with a Message Upper Address; after the endpoint's earlier posted writes (2.4.1, Msi())"},
+    {"TL.PME-ACK",      "5.3.3.2.1", FULL, "after the RC's PME_Turn_Off, one PME_TO_Ack, routed Gather, without data, within 1 ms (the shortest the Root Port may wait); none unasked"},
+    {"CFG.SLOT-PWR",    "7.8.3",   FULL, "Device Capabilities read after a Set_Slot_Power_Limit: Captured Slot Power Limit Value [25:18] and Scale [27:26] are its data's [7:0] and [9:8] (2.2.8.5; the read cannot pass the posted Message, 2.4.1)"},
+    {"PL.TS-COUNT",     "4.2.6",   LITE, "the endpoint's own counts, lane 0: at least 1024 TS1 in Polling.Active, before its first TS2 (4.2.6.2.1); at least 16 TS2 after one received, before it leaves Polling.Configuration (its first TS1), Configuration.Complete or Recovery.RcvrCfg (on to L0; 4.2.6.2.3, 4.2.6.3.5, 4.2.6.4.3); at least 16 Idle data symbols after one received, before its first TLP or DLLP (4.2.6.3.6, 4.2.6.4.4). Counted from the RC's first TS2 or Idle data of the phase: the link's round trip counts too"},
+    {"TL.UR-STATE",     "2.3.1",   FULL, "memory requests with Memory Space Enable 0 (7.5.1.1) or in D3hot (5.3.1.4.1), and AtomicOps to an endpoint without AtomicOp Completer support (6.15, 7.8.15): UR; a posted one dropped, its data never read back; Configuration Requests completed in D3hot"},
+    {"PL.OS-ONLY",      "4.2.6",   LITE, "in Polling, Configuration and Recovery the endpoint sends ordered sets only, lane 0: none cut short (a TS of 16 symbols, 4.2.4.1; an SKP only at an ordered set boundary, 4.2.7.1), no symbol outside one, but Idle data after its TS2 in Configuration.Idle and Recovery.Idle (4.2.6.3.6, 4.2.6.4.4) and electrical idle after its EIOS"},
+    {"PL.SKP-RX",       "4.2.7.2", LITE, "the endpoint takes SKP Ordered Sets of COM and 1 to 5 SKP symbols: no Nak and no Recovery (its TS1) while the RC sends them, and the reads around them complete"},
+    {"TL.MALFORMED",    "2.3",     LITE, "a Malformed TLP (Length or TD not its payload, 2.2.2, 2.2.3; over Max_Payload_Size, 2.2.2; an undefined Fmt/Type, 2.3; an optional check that drops one, 6.2.3.4) is dropped: no Completion, its data never read back; Fatal (6.2.7: CFG.ERR-STATUS, TL.ERR-MSG)"},
+    {"TL.CPL-RX",       "2.3.2",   LITE, "the endpoint as Requester (7.5.1.2): a Completion with UR sets Received Master Abort, with CA Received Target Abort; a poisoned CplD Detected Parity Error, and Master Data Parity Error only with Parity Error Response (2.7.2.2); the data of a read used (written back) only once it completed with SC, in CplDs split on the RCB (2.3.1.1), never that of a failed one or of an Unexpected Completion (2.3.2)"},
+    {"PL.FRAMING-RX",   "4.2.2",   LITE, "a TLP from the RC with a framing error (its END as PAD) is a Receiver Error: dropped, Naked with the last good sequence number (3.5.3.1)"},
+    {"PL.TS-SHORT",     "4.2.6.4.1", LITE, "with the RC's TS cut short (15 symbols), the endpoint leaves Recovery.RcvrLock (its first TS2) only after eight consecutive whole TS1 or TS2 from the RC (4.2.4.1)"},
+    {"DL.DOWN",         "2.9.1",   LITE, "after LinkUp went 0 (DL_Down, 3.2.1): the endpoint's first TLP has sequence number 0 (its retry buffer discarded), nothing from before comes (no Completion for an earlier request, no Ack before the RC's first TLP), and flow control starts with InitFC1 (FC.INIT-ORDER)"},
+    {"CFG.RESET",       "6.6.1",   LITE, "after a Function reset (LinkUp lost, 2.9.1; D3hot to D0 with No_Soft_Reset 0, 5.3.1.4) the first reads show the defaults: Command 10:0 0 (7.5.1.1), Device Control enables and Max_Payload_Size 0 (7.8.4), MSI Enable 0 (7.7), PowerState D0 (7.6); with No_Soft_Reset 1, D3hot to D0 keeps Command and BAR0"},
+    {"PL.HOT-RESET",    "4.2.6.11", LITE, "after the RC's TS1s with Hot Reset (from Recovery.Idle, 4.2.6.4.4): the endpoint sends TS1 with Hot Reset and its Link and Lane numbers, and stays in Hot Reset at least 2 ms after the RC's last (its next TS1/TS2 without the bit: Detect, Polling)"},
+    {"PL.DISABLED",     "4.2.6.9", FULL, "after the RC's TS1s with Disable Link: the endpoint sends 16 to 32 TS1 with Disable Link (lane 0), then EIOS, then is electrically idle until the RC leaves Disabled; then it trains from Detect"},
+    {"PM.L1-ENTRY",     "5.3.2.1", FULL, "the endpoint in D3hot (the RC's PMCSR write completed) initiates L1: PM_Enter_L1 (the tester waits 100 us); none in D0, and no PM_Active_State_Request_L1 (ASPM L1 not enabled, 5.4.1.2)"},
+    {"PM.L1-SEQ",       "5.3.2.1", FULL, "a PM handshake (PM_Enter_L1, PM_Enter_L23, 5.3.2.3): only once every TLP of the endpoint's is Acked and the PMCSR write completed; then no new TLP; PM_Enter_* at most 32 Symbol Times apart until the RC's PM_Request_Ack; its EIOS only after that Ack; nothing from it while the RC is in L1 or L2"},
+    {"PL.L1-EXIT",      "4.2.6.7.2", FULL, "out of L1 through Recovery (5.3.2.2): the link back in L0 with LinkUp held, not through Detect"},
+    {"PM.L23",          "5.3.2.3", FULL, "after its PME_TO_Ack, the endpoint initiates L2/L3 Ready: PM_Enter_L23 (the tester waits 100 us); never without a PME_TO_Ack before"},
+    {"CFG.DEV-NUM",     "7.3.1",   FULL, "a Type 0 Configuration Request is completed whatever its Device Number (successfully, for function 0); the numbers of a write captured (2.2.6.2; TL.CPL-ID, TL.REQ-ID)"},
+    {"TL.RSVD-RX",      "2.3",     LITE, "a request with reserved header bits set (DW0 byte 1 bits 7, 3, 1) is handled as without them: values in Reserved fields must be ignored by the Receiver; the write lands, the read completes with its data"},
+    {"DL.RSVD-RX",      "3.4.1",   LITE, "an Ack with reserved bits set is taken (Receivers ignore them): the TLPs it acknowledges are not sent again"},
+    {"PL.LOOPBACK",     "4.2.6.10", FULL, "the endpoint as loopback slave, after the RC's TS1s with Loopback: retransmits what it receives: the RC's Loopback.Active TS1s (N_FTS 1, 2, ...) come back in order, none lost; on the RC's EIOS it goes electrically idle, then trains from Detect"},
+    {"PL.COMPLIANCE",   "4.2.6.2.2", FULL, "the endpoint in Polling.Active 24 ms without the RC out of electrical idle goes to Polling.Compliance: the compliance pattern (4.2.8); back to Polling.Active once the RC leaves electrical idle (make COMPLIANCE=1)"},
+    {"PL.RX-L0S",       "4.2.6.6.1", FULL, "for an endpoint that advertises L0s support only: the RC's Tx_L0s (EIOS, idle, N_FTS FTS, SKP): the endpoint's receiver takes it, also with L0s disabled in its Link Control (5.4.1.1.1): no Recovery (its TS1) and no Nak, and the reads around it complete"},
 };
 
 static int PcieCapDw(void);
@@ -585,9 +591,16 @@ static uint64_t L0Now(void)
     return GetLinkTimeNs(chk_node) - GetLinkRecoveryNs(chk_node);
 }
 
+// A7RC_PROFILE=lite: the FULL rules are not judged (ChkInit())
+static bool chk_lite = false;
+
 // Counts one check of rule 'r'; on failure prints the details
 static void Check(const int r, const bool ok, const char *fmt, ...)
 {
+    if (chk_lite && rules[r].profile == FULL)
+    {
+        return;
+    }
     rules[r].checks++;
     if (ok)
     {
@@ -3183,6 +3196,16 @@ static void Monitor(const pPkt_t pkt, const int rx, const int edb, void *usrptr)
             Check(R_PM_SEQ, false, "a %s from the endpoint while the link is in %s", pkt->seq == DLLP_SEQ_ID ? "DLLP" : "TLP",
                   st == CHK_LTSSM_L1 ? "L1" : "L2/L3 Ready");
         }
+        // PL.HOT-RESET: a packet from the endpoint after the RC left Hot Reset,
+        // before any TS1/TS2 of its own: it never left L0 (judged now, as its
+        // stale flow control may stop the run before the end)
+        if (hr_open && hr_end)
+        {
+            Check(R_PL_HOT_RESET, false, "a %s from the endpoint %.3f us after the RC left Hot Reset, no training: it %s",
+                  pkt->seq == DLLP_SEQ_ID ? "DLLP" : "TLP", (Now() - hr_end) / 1000.0,
+                  hr_echo ? "left Hot Reset early" : "sent no TS1 with Hot Reset");
+            hr_open = false;
+        }
         PlEiosEnd(GetLinkTimeNs(chk_node));
         pl_ep_pkt = true;
         // The endpoint is in L0 once it has had 8 idle symbols from the RC in
@@ -3356,6 +3379,15 @@ void ChkInit(const int node)
     const char *ppm = getenv("A7RC_PPM");
     chk_ppm         = (ppm && *ppm) ? atof(ppm) : 0.0;
     chk_slips       = clk && !strcmp(clk, "common") && chk_ppm != 0.0;
+    const char *prof = getenv("A7RC_PROFILE");
+    chk_lite         = prof && !strcmp(prof, "lite");
+    if (prof && *prof && !chk_lite && strcmp(prof, "full"))
+    {
+        VPrint("**** ERROR: Checker: A7RC_PROFILE=%s: lite or full\n", prof);
+        model_errors++;
+    }
+    VPrint("===> Checker: profile %s (make PROFILE=lite|full)%s\n", chk_lite ? "lite" : "full",
+           chk_lite ? ": the full-only rules not judged" : "");
     if (CHK_POLL_TS1 != 1024)
     {
         VPrint("===> Checker: PL.TS-COUNT takes %d TS1 in Polling.Active, not 1024 (LTSSM_ABBREVIATED or CHK_POLL_TS1)\n",
@@ -3527,20 +3559,42 @@ int ChkReport(void)
                least(pl_tsc_min_idle));
     }
 
-    int fails = 0;
-    VPrint("\n===> Checker: rule             PCIe 2.1   checks  fails  what\n");
+    int fails = 0, skipped = 0;
+    VPrint("\n===> Checker: rule             PCIe 2.1   checks  fails  profile  what\n");
     for (int r = 0; r < R_NUM; r++)
     {
-        VPrint("===>   %-18s %-8s %8u %6u  %s\n", rules[r].id, rules[r].sec, rules[r].checks, rules[r].fails, rules[r].what);
+        const char *prof = (rules[r].profile == FULL) ? "full" : "lite";
+        if (chk_lite && rules[r].profile == FULL)
+        {
+            VPrint("===>   %-18s %-8s %8s %6s  %-7s  full only, not judged: %s\n", rules[r].id, rules[r].sec, "-", "-", prof,
+                   rules[r].what);
+            skipped++;
+            continue;
+        }
+        VPrint("===>   %-18s %-8s %8u %6u  %-7s  %s\n", rules[r].id, rules[r].sec, rules[r].checks, rules[r].fails, prof,
+               rules[r].what);
         fails += rules[r].fails;
     }
-    VPrint("===> Checker: %d rules, %d violations\n", R_NUM, fails);
+    if (chk_lite)
+    {
+        VPrint("===> Checker: profile lite: %d rules judged, %d full only, not judged; %d violations\n", R_NUM - skipped,
+               skipped, fails);
+    }
+    else
+    {
+        VPrint("===> Checker: profile full: %d rules, %d violations\n", R_NUM, fails);
+    }
     if (model_errors)
     {
         VPrint("===> Checker: %d model self-check errors\n", model_errors);
     }
 
     return fails + model_errors;
+}
+
+bool ChkLite(void)
+{
+    return chk_lite;
 }
 
 unsigned ChkFails(const char *id)

@@ -28,6 +28,11 @@ Usage: mutants.py [--jobs N] [--out DIR] [--ep FILE] [--need NAME=ARGS]...
            HOT_RESET=1, LOOPBACK=1, COMPLIANCE=1; the first two by default here). A mutant whose need is
            not given is not applicable here (n/a)
 
+Each mutant has a profile (lite or full, 3.sw/a7rc/README.md): full where its
+rule or the stimulus that shows it is full only. With
+PROFILE=lite in the make arguments, or A7RC_PROFILE=lite in the environment, a
+full-only mutant is n/a.
+
 Prints one line per mutant; exits 1 if a mutant passes, misses its rule, or
 gives no result.
 """
@@ -86,194 +91,195 @@ MUT_WR_LOST = '''\
         }
     }, NULL, node);'''
 
-# name, the rule it must fail, needs, edits
+# name, the rule it must fail, needs, profile ('lite' or 'full': full where the
+# rule or its stimulus is full only), edits
 MUTANTS = [
     # Physical Layer
-    ('pl-skp', 'PL.SKP', None, [
+    ('pl-skp', 'PL.SKP', None, 'lite', [
         ('ep', EP_TRAIN, '    pcie->configurePcie(CONFIG_DISABLE_SKIPS);   // MUTANT: no SKP', 'before')]),
     # no SKP from the endpoint while it is in Recovery (the TX MAC of
     # openCologne-PCIE #7): SKPs off as its LTSSM enters Recovery, on in L0.
     # Only a speed change's Recovery outlasts an SKP interval: a shorter one
     # may hold none
-    ('pl-skp-recovery', 'PL.SKP', 'gen2', [
+    ('pl-skp-recovery', 'PL.SKP', 'gen2', 'lite', [
         ('ltssm', r'^        ltssm_state = start;$',
          '        if (node == 1) ConfigurePcie(CONFIG_DISABLE_SKIPS, 0, node);   /* MUTANT: no SKP in Recovery */',
          'before'),
         ('ltssm', r'^        ltssm_cur\[node\]   = LTSSM_L0;$',
          '        if (node == 1) ConfigurePcie(CONFIG_ENABLE_SKIPS, DEFAULT_SKIP_INTERVAL, node);   /* MUTANT */',
          'after')]),
-    ('pl-ts-fields', 'PL.TS-FIELDS', None, [
+    ('pl-ts-fields', 'PL.TS-FIELDS', None, 'lite', [
         ('ep', EP_TRAIN, '    ConfigurePcieLtssm(CONFIG_LTSSM_TS_CTL, 0x10, node);   // MUTANT: reserved bit',
          'before')]),
-    ('pl-eios-count', 'PL.EIOS', 'gen2', [
+    ('pl-eios-count', 'PL.EIOS', 'gen2', 'lite', [
         ('ltssm', r'for \(int i = 0; i < ltssm_cur_gen\[node\]; i\+\+\)',
          'for (int i = 0; i < 1; i++)   /* MUTANT: one EIOS at any rate */', 'replace')]),
-    ('pl-eios-idle', 'PL.EIOS', 'gen2', [
+    ('pl-eios-idle', 'PL.EIOS', 'gen2', 'lite', [
         ('ltssm', r'SendIdle\(idle_us \* ticks_us, node\);',
          'SendIdle(100, node);   /* MUTANT: idle too short */', 'replace')]),
-    ('pl-eios-lock', 'PL.EIOS', 'gen2', [
+    ('pl-eios-lock', 'PL.EIOS', 'gen2', 'lite', [
         ('ltssm', re.escape('timeout  = RECOVERY_RCVRLOCK_TO_US * SYMCLK_TICKS_PER_US(ltssm_cur_gen[node]) / TS_TICKS;'),
          'timeout  = (ltssm_cur_gen[node] == 2) ? 4 : RECOVERY_RCVRLOCK_TO_US * SYMCLK_TICKS_PER_US(1) / TS_TICKS;'
          '   /* MUTANT: RcvrLock at 5.0 GT/s gives up long before 24 ms */', 'replace')]),
     # the endpoint's first Recovery.Idle timeout goes to Detect, not
     # Recovery.RcvrLock (upstream's LTSSM; openCologne-PCIE #34)
-    ('pl-idle-to', 'PL.IDLE-TO', 'idle-to', [
+    ('pl-idle-to', 'PL.IDLE-TO', 'idle-to', 'lite', [
         ('ltssm', r'^            if \(!ltssm_idle_to_rlock\[node\]\)$',
          '            if (node != 1 && !ltssm_idle_to_rlock[node])   /* MUTANT: the endpoint to Detect at once */',
          'replace')]),
     # the endpoint's own training counts: fewer TS1 in Polling.Active, fewer TS2
     # after one received in Polling.Configuration, Configuration.Complete and
     # Recovery.RcvrCfg, too few Idle data symbols before its first DLLP
-    ('pl-ts-count-poll', 'PL.TS-COUNT', None, [
+    ('pl-ts-count-poll', 'PL.TS-COUNT', None, 'lite', [
         ('ltssm', re.escape('(i < ltssm_poll_tx_count[node])'),
          '(i < (node == 1 ? 1000 : ltssm_poll_tx_count[node]))   /* MUTANT: 1000 TS1 */', 'replace')]),
-    ('pl-ts-count-pcfg', 'PL.TS-COUNT', None, [
+    ('pl-ts-count-pcfg', 'PL.TS-COUNT', None, 'lite', [
         ('ltssm', re.escape('} while((ts2_count[0] < 8) || (i < 16));'),
          '} while((ts2_count[0] < 8) || (i < (node == 1 ? 4 : 16)));   /* MUTANT: 4 TS2 */', 'replace')]),
-    ('pl-ts-count-complete', 'PL.TS-COUNT', None, [
+    ('pl-ts-count-complete', 'PL.TS-COUNT', None, 'lite', [
         ('ltssm', re.escape('(rc ? A7RC_COMPLETE_TS2 : 16)'), '(rc ? A7RC_COMPLETE_TS2 : 4 /* MUTANT */)', 'replace')]),
-    ('pl-ts-count-rcvrcfg', 'PL.TS-COUNT', None, [
+    ('pl-ts-count-rcvrcfg', 'PL.TS-COUNT', None, 'lite', [
         ('ltssm', re.escape('rc ? A7RC_CFG_IDLE_TS2 : 16'), 'rc ? A7RC_CFG_IDLE_TS2 : 4 /* MUTANT */', 'replace')]),
-    ('pl-ts-count-cfg-idle', 'PL.TS-COUNT', 'idle-count', [
+    ('pl-ts-count-cfg-idle', 'PL.TS-COUNT', 'idle-count', 'lite', [
         ('ltssm', re.escape('} while(i < idle_n || ts2_count[0] < 8);'),
          '} while(node == 1 ? i < 1 : (i < idle_n || ts2_count[0] < 8));   /* MUTANT: L0 after 1 Idle symbol */',
          'replace')]),
-    ('pl-ts-count-rec-idle', 'PL.TS-COUNT', 'idle-count', [
+    ('pl-ts-count-rec-idle', 'PL.TS-COUNT', 'idle-count', 'lite', [
         ('ltssm', re.escape('} while(i < more || ts2_count[0] < 8);'),
          '} while(node == 1 ? i < 1 : (i < more || ts2_count[0] < 8));   /* MUTANT: L0 after 1 Idle symbol */',
          'replace')]),
-    ('pl-eios-gen1', 'PL.EIOS', 'gen1-rc', [
+    ('pl-eios-gen1', 'PL.EIOS', 'gen1-rc', 'lite', [
         ('ltssm', re.escape('to_speed = directed && (ltssm_cur_gen[node] > 1 || '
                             '(ltssm_rate[node] & partner & TS_DATA_RATE_5G));'),
          'to_speed = directed;   /* MUTANT: Recovery.Speed at 2.5 GT/s without 5.0 GT/s (issue 47) */',
          'replace')]),
     # Data Link Layer: the hooks of pcievhost-speed.patch, from the endpoint
-    ('dl-lcrc', 'DL.LCRC', None, [
+    ('dl-lcrc', 'DL.LCRC', None, 'lite', [
         ('ep', EP_FC, '    InjectFault(FAULT_TX_BAD_LCRC, node);   // MUTANT: a TLP with a bad LCRC', 'after')]),
-    ('dl-dllp-crc', 'DL.DLLP-CRC', None, [
+    ('dl-dllp-crc', 'DL.DLLP-CRC', None, 'lite', [
         ('ep', EP_FC, '    InjectFault(FAULT_TX_BAD_DLLP, node);   // MUTANT: a DLLP with a bad CRC', 'after')]),
-    ('dl-nak', 'DL.NAK', None, [
+    ('dl-nak', 'DL.NAK', None, 'lite', [
         ('ep', EP_FC, '    InjectFault(FAULT_RX_NAK_NEXT, node);   // MUTANT: Naks a good TLP', 'after')]),
-    ('dl-ack-lat', 'DL.ACK-LAT', None, [
+    ('dl-ack-lat', 'DL.ACK-LAT', None, 'lite', [
         ('ep', EP_FC, '    pcie->configurePcie(CONFIG_ENABLE_ACK, 5000);   // MUTANT: Acks 5000 ticks late',
          'after')]),
-    ('dl-dup', 'DL.REPLAY', None, [
+    ('dl-dup', 'DL.REPLAY', None, 'lite', [
         ('ep', EP_FC, '    InjectFault(FAULT_TX_DUP, node);   // MUTANT: a TLP sent again, no Nak, no timeout',
          'after'),
         ('ep', EP_LOOP, '        SendDuplicate(node);   // MUTANT', 'after')]),
     # Transaction Layer: an endpoint that sends no error Message (ep_err_msg.h)
-    ('tl-err-msg', 'TL.ERR-MSG', None, [
+    ('tl-err-msg', 'TL.ERR-MSG', None, 'full', [
         ('ep', r'^        EpErrMsg\(pcie, node\);$', '        // MUTANT: no error Messages', 'replace')]),
     # Flow control
-    ('fc-update', 'FC.UPDATE-PERIOD', None, [
+    ('fc-update', 'FC.UPDATE-PERIOD', None, 'lite', [
         ('ep', EP_FC, '    HoldFc(50000, node);   // MUTANT: no UpdateFC for 50000 ticks (100 us at Gen2)', 'after')]),
     # MSI (the endpoint model's doorbell, ep_msi.h)
-    ('tl-msi', 'TL.MSI', None, [
+    ('tl-msi', 'TL.MSI', None, 'lite', [
         ('msi', r'^        pcie->memWrite\(EP_MSI_MARKER, mark, 4, 0, rid, SEND\);$',
          '        // MUTANT: the marker after the MSI', 'replace'),
         ('msi', r'^        pcie->memWrite\(addr, msg, 4, 0, rid, SEND\);$',
          '        pcie->memWrite(EP_MSI_MARKER, mark, 4, 0, rid, SEND);   // MUTANT', 'after')]),
-    ('tl-msi-en', 'TL.MSI', None, [
+    ('tl-msi-en', 'TL.MSI', None, 'lite', [
         ('msi', re.escape('(ctl & 0x00010000) && '), '/* MUTANT: MSI Enable ignored */ ', 'replace')]),
     # Messages (the endpoint model's ep_msg.h): no PME_TO_Ack; Set_Slot_Power_Limit
     # captured with value and scale swapped
-    ('tl-pme-ack', 'TL.PME-ACK', None, [
+    ('tl-pme-ack', 'TL.PME-ACK', None, 'full', [
         ('ep', r'^        EpMsg\(pcie, node\);$', '        // MUTANT: no PME_TO_Ack', 'replace')]),
-    ('cfg-slot-pwr', 'CFG.SLOT-PWR', None, [
+    ('cfg-slot-pwr', 'CFG.SLOT-PWR', None, 'full', [
         ('msg', re.escape('(value << 18) | (scale << 26)'), '(scale << 18) | (value << 26)   /* MUTANT */',
          'replace')]),
     # Requests the endpoint must not carry out: with the memory space off, and
     # Malformed TLPs, taken as good (pcievhost-speed.patch's broken receivers)
-    ('tl-ur-state', 'TL.UR-STATE', None, [
+    ('tl-ur-state', 'TL.UR-STATE', None, 'full', [
         ('ep', EP_FC, '    InjectFault(FAULT_RX_UR_STATE_OK, node);   // MUTANT: memory requests with Memory Space Enable 0 or in D3hot',
          'after')]),
-    ('tl-malformed', 'TL.MALFORMED', None, [
+    ('tl-malformed', 'TL.MALFORMED', None, 'lite', [
         ('ep', EP_FC, '    InjectFault(FAULT_RX_MALFORMED_OK, node);   // MUTANT: an undefined Type or over MPS taken', 'after')]),
     # The endpoint as Requester (ep_dma.h): a UR Completion sets no Received Master Abort
-    ('tl-cpl-rx', 'TL.CPL-RX', None, [
+    ('tl-cpl-rx', 'TL.CPL-RX', None, 'lite', [
         ('dma', re.escape('ep_cpl_status |= 0x20000000u;'), 'ep_cpl_status |= 0;   /* MUTANT */', 'replace')]),
     # Its transmitter: Idle data between its TS1 in Polling.Active (ltssm.c)
-    ('pl-os-only', 'PL.OS-ONLY', None, [
+    ('pl-os-only', 'PL.OS-ONLY', None, 'lite', [
         ('ltssm', r'^        SendTs\(TS1_ID, PAD, PAD, ltssm_n_fts\[node\], ltssm_ts_ctl\[node\], gen & 0x4, node\);$',
          '        if (node == 1) SendIdle(2, node);   /* MUTANT: Idle data between TS1 */', 'after')]),
     # Its receiver: SKP Ordered Sets of 3 SKP only; a TS cut short counted; a
     # framing error dropped without a Nak
-    ('pl-skp-rx', 'PL.SKP-RX', None, [
+    ('pl-skp-rx', 'PL.SKP-RX', None, 'lite', [
         ('ep', EP_FC, '    InjectFault(FAULT_RX_SKP_STRICT, node);   // MUTANT: an SKP Ordered Set but of 3 SKP: a Nak', 'after')]),
-    ('pl-ts-short', 'PL.TS-SHORT', None, [
+    ('pl-ts-short', 'PL.TS-SHORT', None, 'lite', [
         ('ep', EP_FC, '    InjectFault(FAULT_RX_TS_SHORT, node);   // MUTANT: a TS cut short counted', 'after')]),
-    ('pl-framing-rx', 'PL.FRAMING-RX', None, [
+    ('pl-framing-rx', 'PL.FRAMING-RX', None, 'lite', [
         ('ep', EP_FC, '    InjectFault(FAULT_RX_FRAME_NO_NAK, node);   // MUTANT: no Nak for a framing error', 'after')]),
     # Flow control: TLPs past the RC's credits (the RC's InitFC variants, make INITFC=N)
-    ('fc-ep-credits', 'FC.EP-CREDITS', None, [
+    ('fc-ep-credits', 'FC.EP-CREDITS', None, 'lite', [
         ('ep', EP_FC, '    SetTxFcIgnore(true, node);   // MUTANT: past the RC\'s credits', 'after')]),
     # A TLP in progress when the link leaves L0 is lost: a write of more than
     # 1 DW the endpoint took in the 2 us before a Recovery never lands (its data
     # 0). Only the tester's RetrainBurst() retrains with such writes in flight;
     # Retrain()'s are 1 DW
-    ('tl-wr-recovery', 'TL.ORDER', None, [
+    ('tl-wr-recovery', 'TL.ORDER', None, 'lite', [
         ('ep', EP_FC, MUT_WR_LOST, 'after')]),
     # Link down (Hot Reset, Disabled, Loopback, L2/L3 Ready): the retry buffer and
     # sequence numbers kept (pcievhost-speed.patch's broken Data Link Layer); the
     # Function not reset (ep_msg.h)
-    ('dl-down', 'DL.DOWN', None, [
+    ('dl-down', 'DL.DOWN', None, 'lite', [
         ('ep', EP_FC, '    InjectFault(FAULT_DLL_KEEP, node);   // MUTANT: the retry buffer and sequence numbers kept', 'after')]),
-    ('cfg-reset', 'CFG.RESET', None, [
+    ('cfg-reset', 'CFG.RESET', None, 'lite', [
         ('msg', re.escape('    EpCfgRestore("LinkUp lost (DL_Down, 2.9.1, 6.6.1)");'), '    // MUTANT: no Function reset on LinkUp lost',
          'replace')]),
     # D3hot to D0 with No_Soft_Reset 0 (the mutant clears it): no Function reset
-    ('cfg-d0-reset', 'CFG.RESET', None, [
+    ('cfg-d0-reset', 'CFG.RESET', None, 'lite', [
         ('msg', r'^                ep_pm_reg = ptr \+ 4;$',
          '                pcie->writeConfigSpace(ep_pm_reg, pcie->readConfigSpace(ep_pm_reg) & ~8u); ep_cfg_reset[ep_pm_reg / 4] &= ~8u;   // MUTANT: No_Soft_Reset 0',
          'after'),
         ('msg', re.escape('if (ep_ps == 3 && ps == 0 && !(pmcsr & 8))'), 'if (false)   /* MUTANT: D3hot to D0 without the reset */',
          'replace')]),
     # The directed states: the bit in the RC's TS1s ignored in Recovery.Idle (ltssm.c)
-    ('pl-hot-reset', 'PL.HOT-RESET', 'hot-reset', [
+    ('pl-hot-reset', 'PL.HOT-RESET', 'hot-reset', 'lite', [
         ('ltssm', re.escape('ctl_run[k] = (ts_status.control & bit[k]) ? ctl_run[k] + ts1_count[0] : 0;'),
          'ctl_run[k] = ((ts_status.control & bit[k]) && !(node == 1 && k == 0)) ? ctl_run[k] + ts1_count[0] : 0;   /* MUTANT */',
          'replace')]),
-    ('pl-disabled', 'PL.DISABLED', None, [
+    ('pl-disabled', 'PL.DISABLED', None, 'full', [
         ('ltssm', re.escape('ctl_run[k] = (ts_status.control & bit[k]) ? ctl_run[k] + ts1_count[0] : 0;'),
          'ctl_run[k] = ((ts_status.control & bit[k]) && !(node == 1 && k == 1)) ? ctl_run[k] + ts1_count[0] : 0;   /* MUTANT */',
          'replace')]),
-    ('pl-loopback', 'PL.LOOPBACK', 'loopback', [
+    ('pl-loopback', 'PL.LOOPBACK', 'loopback', 'full', [
         ('ltssm', re.escape('ctl_run[k] = (ts_status.control & bit[k]) ? ctl_run[k] + ts1_count[0] : 0;'),
          'ctl_run[k] = ((ts_status.control & bit[k]) && !(node == 1 && k == 2)) ? ctl_run[k] + ts1_count[0] : 0;   /* MUTANT */',
          'replace')]),
     # PM (ep_msg.h): no L1 in D3hot; PM_Enter_* with TLPs not Acked; no L2/L3
     # Ready; L1 left through Detect (ltssm.c)
-    ('pm-l1-entry', 'PM.L1-ENTRY', None, [
+    ('pm-l1-entry', 'PM.L1-ENTRY', None, 'full', [
         ('msg', re.escape('if (ps && tx_idle && GetLinkTimeNs(node) >= ep_l1_after)'), 'if (false)   /* MUTANT: no L1 in D3hot */',
          'replace')]),
-    ('pm-l1-seq', 'PM.L1-SEQ', None, [
+    ('pm-l1-seq', 'PM.L1-SEQ', None, 'full', [
         ('msg', re.escape('bool tx_idle = GetTxIdle(node) && !GetTxTlpQueued(node);'),
          'bool tx_idle = true;   /* MUTANT: PM_Enter_* with its TLPs not Acked */', 'replace')]),
-    ('pm-l23', 'PM.L23', None, [
+    ('pm-l23', 'PM.L23', None, 'full', [
         ('msg', re.escape('if (ep_l23_due && tx_idle)'), 'if (false)   /* MUTANT: no L2/L3 Ready */', 'replace')]),
-    ('pl-l1-exit', 'PL.L1-EXIT', None, [
+    ('pl-l1-exit', 'PL.L1-EXIT', None, 'full', [
         ('ltssm', re.escape('start                  = (ltssm_rest[node] == LTSSM_L1) ? LTSSM_RECOVERY : LTSSM_DETECT;'),
          'start                  = (ltssm_rest[node] == LTSSM_L1 && node != 1) ? LTSSM_RECOVERY : LTSSM_DETECT;   /* MUTANT */',
          'replace')]),
     # Receive rules (pcievhost-speed.patch's broken receivers): a Type 0 Cfg to a
     # Device Number but 0 a UR; a reserved header bit Malformed; an Ack with
     # reserved bits dropped; a PM Message on TC 1-7 taken
-    ('cfg-dev-num', 'CFG.DEV-NUM', None, [
+    ('cfg-dev-num', 'CFG.DEV-NUM', None, 'full', [
         ('ep', EP_FC, '    InjectFault(FAULT_RX_CFG_DEV0_ONLY, node);   // MUTANT: Type 0 Cfg to a Device Number but 0: UR', 'after')]),
-    ('tl-rsvd-rx', 'TL.RSVD-RX', None, [
+    ('tl-rsvd-rx', 'TL.RSVD-RX', None, 'lite', [
         ('ep', EP_FC, '    InjectFault(FAULT_RX_RSVD_STRICT, node);   // MUTANT: a reserved header bit set: Malformed', 'after')]),
-    ('dl-rsvd-rx', 'DL.RSVD-RX', None, [
+    ('dl-rsvd-rx', 'DL.RSVD-RX', None, 'lite', [
         ('ep', EP_FC, '    InjectFault(FAULT_RX_DLLP_RSVD_STRICT, node);   // MUTANT: an Ack with reserved bits dropped', 'after')]),
-    ('tl-msg-tc', 'TL.MALFORMED', None, [
+    ('tl-msg-tc', 'TL.MALFORMED', None, 'full', [
         ('ep', EP_FC, '    InjectFault(FAULT_RX_MSG_TC_OK, node);   // MUTANT: a PM Message on TC 1-7 taken', 'after')]),
     # Rx_L0s: an EIOS in L0 taken for a Recovery (ltssm.c)
-    ('pl-rx-l0s', 'PL.RX-L0S', None, [
+    ('pl-rx-l0s', 'PL.RX-L0S', None, 'full', [
         ('ltssm', re.escape('            if (!ts1_count[0] && !ts2_count[0])\n            {\n                n = (left'),
          '            if (node == 1) { uint32_t m_idl[MAX_LINK_WIDTH]; ReadEventCount(IDL, m_idl, node); ts1_count[0] |= m_idl[0]; }'
          '   /* MUTANT: an EIOS in L0 taken for a Recovery */\n            if (!ts1_count[0] && !ts2_count[0])\n            {\n'
          '                n = (left', 'replace')]),
     # Polling.Compliance without the compliance pattern (ltssm.c; make COMPLIANCE=1)
-    ('pl-compliance', 'PL.COMPLIANCE', 'compliance', [
+    ('pl-compliance', 'PL.COMPLIANCE', 'compliance', 'full', [
         ('ltssm', re.escape('                SendCompliance(1, node);'), '                SendIdle(4, node);   /* MUTANT: no compliance pattern */',
          'replace')]),
 ]
@@ -297,9 +303,11 @@ def edit(path, anchor, insert, where):
 
 
 def run(mutant, cfg):
-    name, rule, need, edits = mutant
+    name, rule, need, profile, edits = mutant
     if need and need not in cfg.need:
         return f'mutant {name}: n/a here (needs {need})'
+    if profile == 'full' and cfg.lite:
+        return f'mutant {name}: n/a here (full only, PROFILE=lite)'
     d = cfg.out / name
     d.mkdir(parents=True, exist_ok=True)
     subprocess.run(['rsync', '-a', '--delete', '--delete-excluded'] + [f'--exclude={e}' for e in EXCLUDES] +
@@ -360,6 +368,7 @@ def main():
     cfg.bfm = BFM.relative_to(cfg.root)
     cfg.out = (here / cfg.out).resolve()
     cfg.make = cfg.make or ['run']
+    cfg.lite = 'PROFILE=lite' in cfg.make or os.environ.get('A7RC_PROFILE') == 'lite'
     todo = [m for m in MUTANTS if not cfg.only or m[0] in cfg.only.split(',')]
     with ThreadPoolExecutor(max_workers=cfg.jobs) as ex:
         lines = list(ex.map(lambda m: run(m, cfg), todo))

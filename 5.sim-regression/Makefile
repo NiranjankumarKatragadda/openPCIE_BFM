@@ -55,6 +55,7 @@
 # LOOPBACK 0: the tester's Loopback left out (default 1: 2 ms of link time)
 # COMPLIANCE 1: Hot Reset, then the RC electrically idle 60 ms: the endpoint's
 #        Polling.Compliance (PL.COMPLIANCE; default 0, off), read at run time
+# PROFILE lite or full (default): lite judges only what a Linux host uses
 # RUN_US time limit in us (default 8000; 12000 with IDLE_TO=1 or IFACE=serial, 35000 with
 #        LOCK_TO=1, 70000 with COMPLIANCE=1)
 # SEEDS  make regress: seeds 1 to SEEDS (default 10), REGRESS_JOBS at a time
@@ -122,6 +123,13 @@ LOOPBACK ?= 1
 export A7RC_LOOPBACK = $(LOOPBACK)
 COMPLIANCE ?= 0
 export A7RC_COMPLIANCE = $(COMPLIANCE)
+
+# PROFILE: lite, what a Linux host uses with an endpoint driver: the full-only
+# rules not judged, the full-only stimulus left out; full, everything (default
+# here; another project's run is full unless it sets A7RC_PROFILE). Read at run
+# time (3.sw/a7rc/README.md, Profiles: lite and full)
+PROFILE ?= full
+export A7RC_PROFILE = $(PROFILE)
 RUN_US ?= $(if $(filter 1,$(COMPLIANCE)),70000,$(if $(filter 1,$(LOCK_TO)),35000,$(if $(filter 1,$(IDLE_TO))$(filter serial,$(IFACE)),12000,8000)))
 WAVES  ?= 0
 IFACE  ?= pipe

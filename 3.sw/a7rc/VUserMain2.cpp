@@ -37,7 +37,8 @@
 //   through the hard macro. It checks every Completion: tag, Requester ID,
 //   status, byte count, and the values read back. With A7RC=1 one request
 //   is outstanding at a time, as with the firmware; the tester also sends
-//   them back to back.
+//   them back to back. make PROFILE=lite (A7RC_PROFILE) leaves out the
+//   stimulus a Linux host never sends (FullOnly()).
 //==========================================================================
 
 #include <stdio.h>
@@ -257,6 +258,19 @@ static std::mt19937 rng;
 static uint32_t Rand(const uint32_t n)
 {
     return rng() % n;
+}
+
+// Profiles (make PROFILE=lite|full, A7RC_PROFILE; README, Profiles: lite and
+// full): true, with a line, where the stimulus 'what' is full only and the
+// profile is lite: the caller leaves it out
+static inline bool FullOnly(const char *what)
+{
+    if (!ChkLite())
+    {
+        return false;
+    }
+    VPrint("===> RC model: %s not tried: full profile only (PROFILE=lite)\n", what);
+    return true;
 }
 
 // Stimulus coverage: how often each kind ran, printed at the end
@@ -896,8 +910,9 @@ static void CfgSweep(pcieModelClass *pcie)
         ptr = (hdr[ptr / 4] >> 8) & 0xfc;
     }
 
-    // Function 1 of a single-function device
-    if (!(hdr[3] & 0x00800000))
+    // Function 1 of a single-function device (full: Linux reads no function
+    // but 0 of a single-function device, pci_scan_slot())
+    if (!(hdr[3] & 0x00800000) && !FullOnly("a read of function 1"))
     {
         ChkExpectUr(tx_tag & 0x1f);              // a function the device lacks: UR (CFG.FN, TL.UR)
         Request(pcie, TL_CFGRD0, FW_EP | (1 << 16), 0, NULL, 0, "function 1");
@@ -1128,24 +1143,36 @@ static void Unsupported(pcieModelClass *pcie)
         CfgSweepRd(pcie, ds);
     }
 
+    // Lite: only a read and a write outside the BARs, which a Root Port's
+    // window (1 MB granular) lets through. Full: also IO, MRdLk, Type 1
+    // Configuration and Vendor-Defined Messages, which Linux never sends to an
+    // endpoint without an IO BAR
+    const bool full = !FullOnly("IO, MRdLk, Type 1 Configuration and Vendor-Defined Message requests");
+
     // Non-posted: each gets UR
-    tag = UrTag(); pcie->ioRead(UR_IO_ADDR, 4, tag, FW_REQUESTER_ID, SEND);            UrWait(tag, "IO read");
-    tag = UrTag(); pcie->ioWrite(UR_IO_ADDR, d4, 4, tag, FW_REQUESTER_ID, SEND);       UrWait(tag, "IO write");
-    tag = UrTag(); pcie->memRead(FW_WINDOW_BASE, 4, tag, FW_REQUESTER_ID, SEND, false, true);
-    UrWait(tag, "MRdLk");
+    if (full)
+    {
+        tag = UrTag(); pcie->ioRead(UR_IO_ADDR, 4, tag, FW_REQUESTER_ID, SEND);            UrWait(tag, "IO read");
+        tag = UrTag(); pcie->ioWrite(UR_IO_ADDR, d4, 4, tag, FW_REQUESTER_ID, SEND);       UrWait(tag, "IO write");
+        tag = UrTag(); pcie->memRead(FW_WINDOW_BASE, 4, tag, FW_REQUESTER_ID, SEND, false, true);
+        UrWait(tag, "MRdLk");
+    }
     tag = UrTag(); pcie->memRead(ur_mem, 4, tag, FW_REQUESTER_ID, SEND);               UrWait(tag, "memory read outside the BARs");
 
     // Type 1: built as a Type 0 read, queued, its type changed, the CRCs again
-    tag = UrTag();
-    PktData_t *p = pcie->cfgRead(FW_EP | 0x00, 4, tag, FW_REQUESTER_ID, true);
-    p[TLP_TYPE_BYTE_OFFSET] = (p[TLP_TYPE_BYTE_OFFSET] & 0xe0) | 0x05;
-    if (TLP_HAS_DIGEST(p))
+    if (full)
     {
-        CalcEcrc(p);
+        tag = UrTag();
+        PktData_t *p = pcie->cfgRead(FW_EP | 0x00, 4, tag, FW_REQUESTER_ID, true);
+        p[TLP_TYPE_BYTE_OFFSET] = (p[TLP_TYPE_BYTE_OFFSET] & 0xe0) | 0x05;
+        if (TLP_HAS_DIGEST(p))
+        {
+            CalcEcrc(p);
+        }
+        CalcLcrc(p);
+        pcie->sendPacket();
+        UrWait(tag, "Type 1 Configuration Read");
     }
-    CalcLcrc(p);
-    pcie->sendPacket();
-    UrWait(tag, "Type 1 Configuration Read");
     if (ds)
     {
         DevStatusCheck(pcie, ds);
@@ -1160,20 +1187,23 @@ static void Unsupported(pcieModelClass *pcie)
     {
         DevStatusCheck(pcie, ds);
     }
-    pcie->message(MSG_VENDOR_0, NULL, 0, 0, FW_REQUESTER_ID, 0);
-    ChkUrPosted();
-    stim[S_UR_P]++;
-    LinkIdle(200, rc_node);
-    if (ds)
+    if (full)
     {
-        DevStatusCheck(pcie, ds);
-    }
-    pcie->message(MSG_VENDOR_1, NULL, 0, 0, FW_REQUESTER_ID, 0);
-    stim[S_VDM1]++;
-    LinkIdle(200, rc_node);
-    if (ds)
-    {
-        DevStatusCheck(pcie, ds);                               // clear: the checker expects 0
+        pcie->message(MSG_VENDOR_0, NULL, 0, 0, FW_REQUESTER_ID, 0);
+        ChkUrPosted();
+        stim[S_UR_P]++;
+        LinkIdle(200, rc_node);
+        if (ds)
+        {
+            DevStatusCheck(pcie, ds);
+        }
+        pcie->message(MSG_VENDOR_1, NULL, 0, 0, FW_REQUESTER_ID, 0);
+        stim[S_VDM1]++;
+        LinkIdle(200, rc_node);
+        if (ds)
+        {
+            DevStatusCheck(pcie, ds);                           // clear: the checker expects 0
+        }
     }
 
     // Still working
@@ -1249,6 +1279,19 @@ static void Messages(pcieModelClass *pcie)
         CfgSweepRd(pcie, ds - 4);               // Device Capabilities: the checker judges (CFG.SLOT-PWR)
     }
 
+    // Lite: Set_Slot_Power_Limit only, which a Root Port with a slot sends at
+    // every DL_Up, whatever the OS (the captured value is full: CFG.SLOT-PWR).
+    // Full: Unlock and the Ignored Messages (Linux sends neither), PME_Turn_Off
+    // and L2/L3 Ready (system suspend, PM_Enter_L23)
+    if (FullOnly("Unlock, the Ignored Messages, PME_Turn_Off and L2/L3 Ready"))
+    {
+        LinkIdle(200, rc_node);
+        uint32_t v;
+        Request(pcie, TL_MRD32, FW_WINDOW_BASE, 0, &v, 0, "a read after the Messages");
+        DevStatusCheck(pcie, ds);
+        return;
+    }
+
     // Unlock, and the Ignored Messages: built as an Unlock, queued, then the
     // code and routing changed, the LCRC again
     pcie->message(MSG_UNLOCK, NULL, 0, 0, FW_REQUESTER_ID, 0);
@@ -1318,6 +1361,12 @@ static void Messages(pcieModelClass *pcie)
 
 static void Odd(pcieModelClass *pcie)
 {
+    // full: a Linux host's MMIO is TC0, no ECRC (AER only), no RO/NS, never
+    // poisoned, and it never poisons a Configuration Write
+    if (FullOnly("Odd() (ECRC, poisoned requests, TC 1-7, RO/NS)"))
+    {
+        return;
+    }
     const uint32_t a = bar_base[0] + 0x10;      // inside every scratch span
     PktData_t      w[8], pw[4] = {0xde, 0xad, 0xbe, 0xef};
     int            tag;
@@ -1681,7 +1730,9 @@ static void Faults(pcieModelClass *pcie)
     stim[S_SEQ_SKIP]++;
 
     // A read with a bad ECRC (the LCRC good): without AER, ECRC checking
-    // cannot be enabled, so the endpoint answers it as usual (2.7.1)
+    // cannot be enabled, so the endpoint answers it as usual (2.7.1). Full:
+    // Linux turns ECRC on only with AER (pcie_set_ecrc_checking())
+    if (!FullOnly("a read with a bad ECRC"))
     {
         FaultMark("the RC sends a read with a bad ECRC");
         int        tag = NewTag();
@@ -1876,6 +1927,12 @@ static void LinkCounters(pcieModelClass *pcie)
 
 static void UrState(pcieModelClass *pcie)
 {
+    // full: Linux sends no memory request with Memory Space Enable 0 or in
+    // D3hot (its driver suspended first), nor an AtomicOp to an endpoint
+    if (FullOnly("UrState() (Memory Space Enable 0, D3hot, AtomicOps)"))
+    {
+        return;
+    }
     const int      ds = DevCtlDw(pcie);
     const uint32_t a  = bar_base[0] + 0x20;
     if (!ds || bar_size[0] < 0x40)
@@ -2102,35 +2159,40 @@ static void Malformed(pcieModelClass *pcie)
     p[TLP_TYPE_BYTE_OFFSET] = 0x1b;
     MalSend(pcie, p, "an MRd of undefined Fmt/Type 1Bh (Malformed)");
 
-    // PM and Error Messages on a TC other than 0 (2.2.8.2, 2.2.8.3: receivers
-    // must check): Malformed; a PME_Turn_Off so is not acted on (no PME_TO_Ack)
-    p = pcie->message(MSG_PME_OFF, NULL, 0, 0, FW_REQUESTER_ID, 0, true);
-    p[TLP_TYPE_BYTE_OFFSET + 1] = (p[TLP_TYPE_BYTE_OFFSET + 1] & 0x8f) | 0x10;
-    MalSend(pcie, p, "a PME_Turn_Off on TC 1 (Malformed: PM Messages use TC0 only)");
-    p = pcie->message(MSG_ERR_NONFATAL, NULL, 0, 0, FW_REQUESTER_ID, 0, true);
-    p[TLP_TYPE_BYTE_OFFSET + 1] = (p[TLP_TYPE_BYTE_OFFSET + 1] & 0x8f) | 0x30;
-    MalSend(pcie, p, "an ERR_NONFATAL on TC 3 (Malformed: Error Messages use TC0 only)");
-    stim[S_MSG_TC] += 2;
+    // Full from here: PME_Turn_Off and error Messages are full, and Linux sends
+    // Configuration Requests on TC0 only
+    if (!FullOnly("PM and Error Messages on TC 1-7, a Configuration Read on TC 1"))
+    {
+        // PM and Error Messages on a TC other than 0 (2.2.8.2, 2.2.8.3: receivers
+        // must check): Malformed; a PME_Turn_Off so is not acted on (no PME_TO_Ack)
+        p = pcie->message(MSG_PME_OFF, NULL, 0, 0, FW_REQUESTER_ID, 0, true);
+        p[TLP_TYPE_BYTE_OFFSET + 1] = (p[TLP_TYPE_BYTE_OFFSET + 1] & 0x8f) | 0x10;
+        MalSend(pcie, p, "a PME_Turn_Off on TC 1 (Malformed: PM Messages use TC0 only)");
+        p = pcie->message(MSG_ERR_NONFATAL, NULL, 0, 0, FW_REQUESTER_ID, 0, true);
+        p[TLP_TYPE_BYTE_OFFSET + 1] = (p[TLP_TYPE_BYTE_OFFSET + 1] & 0x8f) | 0x30;
+        MalSend(pcie, p, "an ERR_NONFATAL on TC 3 (Malformed: Error Messages use TC0 only)");
+        stim[S_MSG_TC] += 2;
 
-    // Optional: a Configuration Read with Traffic Class 1
-    FaultMark("a Configuration Read with TC 1 (Malformed by an optional check)");
-    tag = NewTag();
-    cpl_tag_seen = 0;
-    p   = pcie->cfgRead(FW_EP | 0x00, 4, tag, FW_REQUESTER_ID, true);
-    p[TLP_TYPE_BYTE_OFFSET + 1] = (p[TLP_TYPE_BYTE_OFFSET + 1] & 0x8f) | 0x10;
-    CalcLcrc(p);
-    pcie->sendPacket();
-    uint64_t t0 = GetLinkTimeNs(rc_node);
-    while (!(cpl_tag_seen & (1u << (tag & 0x1f))) && GetLinkTimeNs(rc_node) < t0 + 50000)
-    {
-        LinkIdle(10, rc_node);
+        // Optional: a Configuration Read with Traffic Class 1
+        FaultMark("a Configuration Read with TC 1 (Malformed by an optional check)");
+        tag = NewTag();
+        cpl_tag_seen = 0;
+        p   = pcie->cfgRead(FW_EP | 0x00, 4, tag, FW_REQUESTER_ID, true);
+        p[TLP_TYPE_BYTE_OFFSET + 1] = (p[TLP_TYPE_BYTE_OFFSET + 1] & 0x8f) | 0x10;
+        CalcLcrc(p);
+        pcie->sendPacket();
+        uint64_t t0 = GetLinkTimeNs(rc_node);
+        while (!(cpl_tag_seen & (1u << (tag & 0x1f))) && GetLinkTimeNs(rc_node) < t0 + 50000)
+        {
+            LinkIdle(10, rc_node);
+        }
+        VPrint("===> RC model: a Configuration Read with TC 1: %s\n", (cpl_tag_seen & (1u << (tag & 0x1f))) ? "completed" : "dropped");
+        if (!(cpl_tag_seen & (1u << (tag & 0x1f))))
+        {
+            ChkMalformedDropped(tag);
+        }
+        stim[S_MAL_OPT]++;
     }
-    VPrint("===> RC model: a Configuration Read with TC 1: %s\n", (cpl_tag_seen & (1u << (tag & 0x1f))) ? "completed" : "dropped");
-    if (!(cpl_tag_seen & (1u << (tag & 0x1f))))
-    {
-        ChkMalformedDropped(tag);
-    }
-    stim[S_MAL_OPT]++;
 
     Request(pcie, TL_CFGRD0, FW_EP | 0x00, 0, &v, 0, "a read after the Malformed TLPs");
     DevStatusCheck(pcie, dc);
@@ -2234,6 +2296,11 @@ static void CplRx(pcieModelClass *pcie)
 
 static void Overflow(pcieModelClass *pcie)
 {
+    // full: an optional check (2.6.1.2); a Root Port keeps to the credits
+    if (FullOnly("Overflow() (posted writes past the credits)"))
+    {
+        return;
+    }
     unsigned hdr, data;
     if (!ChkEpPostCredits(&hdr, &data) || hdr == 0 || bar_size[0] < 4)
     {
@@ -3152,7 +3219,7 @@ static void LockTimeout(pcieModelClass *pcie)
 static void NoSkp(pcieModelClass *pcie)
 {
     const char *env = getenv("A7RC_NO_SKP");
-    if (!env || strtol(env, NULL, 10) == 0)
+    if (!env || strtol(env, NULL, 10) == 0 || FullOnly("no SKP from the RC"))   // full: optional (4.2.6.5); a Root Port sends SKP
     {
         return;
     }
@@ -3872,21 +3939,25 @@ static void RxRules(pcieModelClass *pcie)
     {
         return;
     }
-    FaultMark("Type 0 Configuration Requests to Device Numbers 7 and 5: answered, the write's number captured");
-    tag = NewTag();
-    pcie->cfgRead(FW_EP | (7 << 19), 4, tag, FW_REQUESTER_ID, SEND);
-    WaitForCpl(tag, 4, "a Configuration Read to device 7");
-    uint32_t il = CfgSweepRd(pcie, 0x3c);
-    PktData_t ilb[4] = {(PktData_t)(il & 0xff), (PktData_t)((il >> 8) & 0xff), (PktData_t)((il >> 16) & 0xff), (PktData_t)(il >> 24)};
-    tag = NewTag();
-    pcie->cfgWrite(FW_EP | (5 << 19) | 0x3c, ilb, 4, tag, FW_REQUESTER_ID, SEND);
-    WaitForCpl(tag, 0, "a Configuration Write to device 5");
-    tag = NewTag();
-    pcie->cfgRead(FW_EP | (5 << 19), 4, tag, FW_REQUESTER_ID, SEND);
-    WaitForCpl(tag, 4, "a Configuration Read to device 5");
-    Request(pcie, TL_MRD32, bar_base[0] + 0x10, 0, &v, 0, "a read, device 5 captured");
-    Request(pcie, TL_CFGWR0, FW_EP | 0x3c, il, NULL, 0, "Interrupt Line, device 0 again");
-    stim[S_DEV_NUM] += 3;
+    // full: below a Root Port Linux scans Device 0 only (pci_scan_slot(), only_one_child())
+    if (!FullOnly("Type 0 Configuration Requests to Device Numbers 7 and 5"))
+    {
+        FaultMark("Type 0 Configuration Requests to Device Numbers 7 and 5: answered, the write's number captured");
+        tag = NewTag();
+        pcie->cfgRead(FW_EP | (7 << 19), 4, tag, FW_REQUESTER_ID, SEND);
+        WaitForCpl(tag, 4, "a Configuration Read to device 7");
+        uint32_t il = CfgSweepRd(pcie, 0x3c);
+        PktData_t ilb[4] = {(PktData_t)(il & 0xff), (PktData_t)((il >> 8) & 0xff), (PktData_t)((il >> 16) & 0xff), (PktData_t)(il >> 24)};
+        tag = NewTag();
+        pcie->cfgWrite(FW_EP | (5 << 19) | 0x3c, ilb, 4, tag, FW_REQUESTER_ID, SEND);
+        WaitForCpl(tag, 0, "a Configuration Write to device 5");
+        tag = NewTag();
+        pcie->cfgRead(FW_EP | (5 << 19), 4, tag, FW_REQUESTER_ID, SEND);
+        WaitForCpl(tag, 4, "a Configuration Read to device 5");
+        Request(pcie, TL_MRD32, bar_base[0] + 0x10, 0, &v, 0, "a read, device 5 captured");
+        Request(pcie, TL_CFGWR0, FW_EP | 0x3c, il, NULL, 0, "Interrupt Line, device 0 again");
+        stim[S_DEV_NUM] += 3;
+    }
 
     FaultMark("a write and a read with reserved header bits set (DW0 byte 1 bits 7, 3, 1): handled as without them");
     const uint32_t a  = bar_base[0] + 0x18;
@@ -3926,6 +3997,11 @@ static void RxRules(pcieModelClass *pcie)
 
 static void RxL0s(pcieModelClass *pcie)
 {
+    // full: Linux enables L0s only where both ends advertise it (pcie_aspm)
+    if (FullOnly("Rx_L0s"))
+    {
+        return;
+    }
     // optional (project decision: no L0s in a minimal endpoint): only for an
     // endpoint whose Link Capabilities advertise L0s support (ASPM Support bit 0)
     int pc = Cap(pcie, 0x10);
@@ -3957,7 +4033,9 @@ static void RxL0s(pcieModelClass *pcie)
 // PM.L1-SEQ). A while in L1; then the Configuration Write back to D0, which
 // takes the link out of L1 through Recovery first (5.3.2.2, PL.L1-EXIT). With
 // No_Soft_Reset 0 the Function is reset by it (5.3.1.4): enumerated again
-// (CFG.RESET); with 1, Command and BAR0 kept
+// (CFG.RESET); with 1, Command and BAR0 kept. Lite: the same stimulus, as
+// Linux's pci_set_power_state() on suspend and unbind; its L1 rules (PM.L1-ENTRY,
+// PM.L1-SEQ, PL.L1-EXIT) are full only, not judged
 //-------------------------------------------------------------
 
 static void PmL1(pcieModelClass *pcie)
@@ -4029,6 +4107,11 @@ static void LinkReset(pcieModelClass *pcie, const bool hot)
     {
         return;
     }
+    // Link Disable is full: Linux sets it only in pciehp, on a hot-plug slot
+    if (!hot && FullOnly("Link Disable"))
+    {
+        return;
+    }
     const char *dis = getenv("A7RC_DISABLE");    // Link Disable: on unless set 0 (an endpoint that never trains again after it)
     if (!hot && dis && *dis && strtol(dis, NULL, 10) == 0)
     {
@@ -4082,7 +4165,7 @@ static void LinkReset(pcieModelClass *pcie, const bool hot)
 
 static void LoopbackStage(pcieModelClass *pcie)
 {
-    if (!StageOn("A7RC_LOOPBACK", "Loopback", "LOOPBACK=1"))
+    if (FullOnly("Loopback") || !StageOn("A7RC_LOOPBACK", "Loopback", "LOOPBACK=1"))
     {
         return;
     }
@@ -4121,7 +4204,7 @@ static void LoopbackStage(pcieModelClass *pcie)
 static void Compliance(pcieModelClass *pcie)
 {
     const char *env = getenv("A7RC_COMPLIANCE");
-    if (!env || strtol(env, NULL, 10) == 0)
+    if (!env || strtol(env, NULL, 10) == 0 || FullOnly("Polling.Compliance"))
     {
         return;
     }
