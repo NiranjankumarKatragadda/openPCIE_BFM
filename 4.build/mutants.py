@@ -23,7 +23,9 @@ Usage: mutants.py [--jobs N] [--out DIR] [--ep FILE] [--need NAME=ARGS]...
            Recovery.Idle timeout test runs: IDLE_TO=1), idle-count (the
            endpoint model's PIPE carries 2 symbols a clock, so a short run
            of Idle data shows: at 8, as in openCologne-PCIE, one pass of the
-           model's loop already sends more than 16). A mutant whose need is
+           model's loop already sends more than 16), hot-reset, loopback,
+           compliance (the Hot Reset, Loopback, Polling.Compliance stages run:
+           HOT_RESET=1, LOOPBACK=1, COMPLIANCE=1; the first two by default here). A mutant whose need is
            not given is not applicable here (n/a)
 
 Prints one line per mutant; exits 1 if a mutant passes, misses its rule, or
@@ -94,7 +96,7 @@ MUTANTS = [
     # Only a speed change's Recovery outlasts an SKP interval: a shorter one
     # may hold none
     ('pl-skp-recovery', 'PL.SKP', 'gen2', [
-        ('ltssm', r'^        ltssm_state = LTSSM_RECOVERY;$',
+        ('ltssm', r'^        ltssm_state = start;$',
          '        if (node == 1) ConfigurePcie(CONFIG_DISABLE_SKIPS, 0, node);   /* MUTANT: no SKP in Recovery */',
          'before'),
         ('ltssm', r'^        ltssm_cur\[node\]   = LTSSM_L0;$',
@@ -211,6 +213,69 @@ MUTANTS = [
     # Retrain()'s are 1 DW
     ('tl-wr-recovery', 'TL.ORDER', None, [
         ('ep', EP_FC, MUT_WR_LOST, 'after')]),
+    # Link down (Hot Reset, Disabled, Loopback, L2/L3 Ready): the retry buffer and
+    # sequence numbers kept (pcievhost-speed.patch's broken Data Link Layer); the
+    # Function not reset (ep_msg.h)
+    ('dl-down', 'DL.DOWN', None, [
+        ('ep', EP_FC, '    InjectFault(FAULT_DLL_KEEP, node);   // MUTANT: the retry buffer and sequence numbers kept', 'after')]),
+    ('cfg-reset', 'CFG.RESET', None, [
+        ('msg', re.escape('    EpCfgRestore("LinkUp lost (DL_Down, 2.9.1, 6.6.1)");'), '    // MUTANT: no Function reset on LinkUp lost',
+         'replace')]),
+    # D3hot to D0 with No_Soft_Reset 0 (the mutant clears it): no Function reset
+    ('cfg-d0-reset', 'CFG.RESET', None, [
+        ('msg', r'^                ep_pm_reg = ptr \+ 4;$',
+         '                pcie->writeConfigSpace(ep_pm_reg, pcie->readConfigSpace(ep_pm_reg) & ~8u); ep_cfg_reset[ep_pm_reg / 4] &= ~8u;   // MUTANT: No_Soft_Reset 0',
+         'after'),
+        ('msg', re.escape('if (ep_ps == 3 && ps == 0 && !(pmcsr & 8))'), 'if (false)   /* MUTANT: D3hot to D0 without the reset */',
+         'replace')]),
+    # The directed states: the bit in the RC's TS1s ignored in Recovery.Idle (ltssm.c)
+    ('pl-hot-reset', 'PL.HOT-RESET', 'hot-reset', [
+        ('ltssm', re.escape('ctl_run[k] = (ts_status.control & bit[k]) ? ctl_run[k] + ts1_count[0] : 0;'),
+         'ctl_run[k] = ((ts_status.control & bit[k]) && !(node == 1 && k == 0)) ? ctl_run[k] + ts1_count[0] : 0;   /* MUTANT */',
+         'replace')]),
+    ('pl-disabled', 'PL.DISABLED', None, [
+        ('ltssm', re.escape('ctl_run[k] = (ts_status.control & bit[k]) ? ctl_run[k] + ts1_count[0] : 0;'),
+         'ctl_run[k] = ((ts_status.control & bit[k]) && !(node == 1 && k == 1)) ? ctl_run[k] + ts1_count[0] : 0;   /* MUTANT */',
+         'replace')]),
+    ('pl-loopback', 'PL.LOOPBACK', 'loopback', [
+        ('ltssm', re.escape('ctl_run[k] = (ts_status.control & bit[k]) ? ctl_run[k] + ts1_count[0] : 0;'),
+         'ctl_run[k] = ((ts_status.control & bit[k]) && !(node == 1 && k == 2)) ? ctl_run[k] + ts1_count[0] : 0;   /* MUTANT */',
+         'replace')]),
+    # PM (ep_msg.h): no L1 in D3hot; PM_Enter_* with TLPs not Acked; no L2/L3
+    # Ready; L1 left through Detect (ltssm.c)
+    ('pm-l1-entry', 'PM.L1-ENTRY', None, [
+        ('msg', re.escape('if (ps && tx_idle && GetLinkTimeNs(node) >= ep_l1_after)'), 'if (false)   /* MUTANT: no L1 in D3hot */',
+         'replace')]),
+    ('pm-l1-seq', 'PM.L1-SEQ', None, [
+        ('msg', re.escape('bool tx_idle = GetTxIdle(node) && !GetTxTlpQueued(node);'),
+         'bool tx_idle = true;   /* MUTANT: PM_Enter_* with its TLPs not Acked */', 'replace')]),
+    ('pm-l23', 'PM.L23', None, [
+        ('msg', re.escape('if (ep_l23_due && tx_idle)'), 'if (false)   /* MUTANT: no L2/L3 Ready */', 'replace')]),
+    ('pl-l1-exit', 'PL.L1-EXIT', None, [
+        ('ltssm', re.escape('start                  = (ltssm_rest[node] == LTSSM_L1) ? LTSSM_RECOVERY : LTSSM_DETECT;'),
+         'start                  = (ltssm_rest[node] == LTSSM_L1 && node != 1) ? LTSSM_RECOVERY : LTSSM_DETECT;   /* MUTANT */',
+         'replace')]),
+    # Receive rules (pcievhost-speed.patch's broken receivers): a Type 0 Cfg to a
+    # Device Number but 0 a UR; a reserved header bit Malformed; an Ack with
+    # reserved bits dropped; a PM Message on TC 1-7 taken
+    ('cfg-dev-num', 'CFG.DEV-NUM', None, [
+        ('ep', EP_FC, '    InjectFault(FAULT_RX_CFG_DEV0_ONLY, node);   // MUTANT: Type 0 Cfg to a Device Number but 0: UR', 'after')]),
+    ('tl-rsvd-rx', 'TL.RSVD-RX', None, [
+        ('ep', EP_FC, '    InjectFault(FAULT_RX_RSVD_STRICT, node);   // MUTANT: a reserved header bit set: Malformed', 'after')]),
+    ('dl-rsvd-rx', 'DL.RSVD-RX', None, [
+        ('ep', EP_FC, '    InjectFault(FAULT_RX_DLLP_RSVD_STRICT, node);   // MUTANT: an Ack with reserved bits dropped', 'after')]),
+    ('tl-msg-tc', 'TL.MALFORMED', None, [
+        ('ep', EP_FC, '    InjectFault(FAULT_RX_MSG_TC_OK, node);   // MUTANT: a PM Message on TC 1-7 taken', 'after')]),
+    # Rx_L0s: an EIOS in L0 taken for a Recovery (ltssm.c)
+    ('pl-rx-l0s', 'PL.RX-L0S', None, [
+        ('ltssm', re.escape('            if (!ts1_count[0] && !ts2_count[0])\n            {\n                n = (left'),
+         '            if (node == 1) { uint32_t m_idl[MAX_LINK_WIDTH]; ReadEventCount(IDL, m_idl, node); ts1_count[0] |= m_idl[0]; }'
+         '   /* MUTANT: an EIOS in L0 taken for a Recovery */\n            if (!ts1_count[0] && !ts2_count[0])\n            {\n'
+         '                n = (left', 'replace')]),
+    # Polling.Compliance without the compliance pattern (ltssm.c; make COMPLIANCE=1)
+    ('pl-compliance', 'PL.COMPLIANCE', 'compliance', [
+        ('ltssm', re.escape('                SendCompliance(1, node);'), '                SendIdle(4, node);   /* MUTANT: no compliance pattern */',
+         'replace')]),
 ]
 
 
@@ -270,6 +335,9 @@ def run(mutant, cfg):
         return f'mutant {name}: fails {rule}, as it must ({", ".join(fails)}) ({log})'
     if 'RC MODEL RESULT: PASS' in s:
         return f'mutant {name}: MISSED, the run passes ({log})'
+    # the rule failed, then the broken model stopped the run (a fatal of its own, the time limit)
+    if rule in fails:
+        return f'mutant {name}: fails {rule}, as it must, then the run stopped ({", ".join(fails)}) ({log})'
     if 'RC MODEL RESULT' in s:
         return f'mutant {name}: MISSED, fails {", ".join(fails) or "the tester"}, not {rule} ({log})'
     return f'mutant {name}: no result ({log})'

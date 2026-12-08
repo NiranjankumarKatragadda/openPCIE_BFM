@@ -223,7 +223,7 @@ static void ConfigureType0PcieCfg (pcieModelClass *pcie, const int node)
     // Construct PCI compatible structure value, and set writable bits where appropriate
     type0.type0_struct.vendor_id               = 0x14fc;
     type0.type0_struct.device_id               = 0x0002;
-    type0.type0_struct.command                 = 0x0006;     type0_mask.type0_struct.command = 0xfab8;
+    type0.type0_struct.command                 = 0x0000;     type0_mask.type0_struct.command = 0xfab8;   // 0 after reset (7.5.1.1; upstream 6)
     type0.type0_struct.status                  = 0x0010;
     type0.type0_struct.revision_id             = 0x01;
     type0.type0_struct.prog_if                 = 0x00;       // don't care
@@ -329,7 +329,11 @@ static void ConfigureType0PcieCfg (pcieModelClass *pcie, const int node)
     pwr_mgmnt_caps.pwr_mgmnt_caps_struct.cap_id                   = 0x01;
     pwr_mgmnt_caps.pwr_mgmnt_caps_struct.next_cap_ptr             = 0x00; // last capability
     pwr_mgmnt_caps.pwr_mgmnt_caps_struct.pwr_mgmnt_caps           = 0x0003;
-    pwr_mgmnt_caps.pwr_mgmnt_caps_struct.pwr_mgmnt_control_status = 0x0008;  pwr_mgmnt_caps_mask.pwr_mgmnt_caps_struct.pwr_mgmnt_control_status = 0xe0fc;
+    // No_Soft_Reset 1, but 0 for even seeds (make SEED=N): D3hot to D0 then
+    // resets the Function (5.3.1.4, ep_msg.h), and the RC enumerates it again
+    const char *nsr_env = getenv("A7RC_SEED");
+    const bool  nsr     = (nsr_env ? strtoul(nsr_env, NULL, 10) : 1) % 2;
+    pwr_mgmnt_caps.pwr_mgmnt_caps_struct.pwr_mgmnt_control_status = nsr ? 0x0008 : 0x0000;  pwr_mgmnt_caps_mask.pwr_mgmnt_caps_struct.pwr_mgmnt_control_status = 0xe0fc;
 
     for (int idx = 0; idx < (CFG_PWR_MGMT_CAPS_SIZE_BYTES/4); idx++)
     {

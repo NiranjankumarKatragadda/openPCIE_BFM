@@ -238,6 +238,18 @@ static int      errors     = 0;
 // The BARs the firmware placed in the window: base and size (0: not placed)
 static uint32_t bar_base[FW_NUM_BARS];
 static uint32_t bar_size[FW_NUM_BARS];
+static uint32_t bar_wr[FW_NUM_BARS];         // each BAR DW as the firmware left it, placed or parked
+static bool     bar_wr_set[FW_NUM_BARS];
+
+static void CfgWr32(pcieModelClass *pcie, const int reg, const uint32_t val, const int wait_ns, const char *what);
+
+// The firmware's last write of a BAR DW, for Reenumerate()
+static void BarWr(pcieModelClass *pcie, const int i, const uint32_t val, const int wait_ns, const char *what)
+{
+    CfgWr32(pcie, CFG_BAR0 + 4 * i, val, wait_ns, what);
+    bar_wr[i]     = val;
+    bar_wr_set[i] = true;
+}
 
 // Random stimulus: one seed for all of it, make SEED=N (A7RC_SEED)
 static std::mt19937 rng;
@@ -257,6 +269,8 @@ enum
     S_MSI, S_LITEPCIE, S_LINK_CNT, S_LOCK_TO, S_NO_SKP, S_MSG_PME, S_MSG_SSPL, S_MSG_IGNORED,
     S_UR_MSE, S_UR_D3, S_UR_ATOMIC, S_SKP_LEN, S_TS_SHORT, S_BAD_FRAME, S_MAL_KIND, S_MAL_OPT, S_CPL_RX,
     S_RETRAIN_BURST, S_RETRAIN_DMA,
+    S_DISABLE, S_HOT_RESET, S_LOOPBACK, S_COMPLIANCE, S_REENUM, S_D3_L1, S_L1_EXIT, S_L23, S_TX_L0S, S_DEV_NUM,
+    S_RSVD_TLP, S_RSVD_ACK, S_MSG_TC,
     S_NUM
 };
 
@@ -281,6 +295,10 @@ static const char *stim_name[S_NUM] =
     "SKP Ordered Sets of 1, 2, 4, 5 SKP", "Recoveries with TS cut short", "TLPs with a framing error",
     "Malformed TLPs (must be dropped)", "Malformed by an optional check", "the endpoint's reads: odd Completions",
     "Recovery, bursts in flight", "Recovery, the LitePCIe DMA running",
+    "Link Disable (Disabled, Detect)", "Hot Reset", "Loopback, the RC as master", "Polling.Compliance (COMPLIANCE=1)",
+    "enumerated again after a reset", "D3hot: L1 entered (PM_Enter_L1)", "L1 left for a TLP (Recovery)",
+    "L2/L3 Ready (PM_Enter_L23)", "the RC's Tx_L0s", "Type 0 Cfg to Device Numbers 7, 5",
+    "requests with reserved bits set", "Acks with reserved bits set", "PM/Error Messages on TC 1-7 (Malformed)",
 };
 
 static unsigned stim[S_NUM];
@@ -678,7 +696,7 @@ static uint32_t AssignBars(pcieModelClass *pcie)
         }
         if (lo & 1)                            // I/O: left unassigned
         {
-            CfgWr32(pcie, reg, 0, FW_PLACE_NS, what);
+            BarWr(pcie, i, 0, FW_PLACE_NS, what);
             wait = FW_NEXT_PLACED_NS;
             continue;
         }
@@ -707,10 +725,10 @@ static uint32_t AssignBars(pcieModelClass *pcie)
         snprintf(what, sizeof(what), "BAR%d address", i);
         if (fits)
         {
-            CfgWr32(pcie, reg, FW_WINDOW_BASE + base, is64 ? FW_PARK_NS : FW_PLACE_NS, what);
+            BarWr(pcie, i, FW_WINDOW_BASE + base, is64 ? FW_PARK_NS : FW_PLACE_NS, what);
             if (is64)
             {
-                CfgWr32(pcie, reg + 4, 0, FW_PARK_HI_NS, what);
+                BarWr(pcie, i + 1, 0, FW_PARK_HI_NS, what);
             }
             next = base + size;
             bar_base[i] = FW_WINDOW_BASE + base;
@@ -724,13 +742,13 @@ static uint32_t AssignBars(pcieModelClass *pcie)
         else if (is64)
         {
             // Base = size (aligned to itself), but never below 4 GB
-            CfgWr32(pcie, reg, 0, FW_PARK_NS, what);
-            CfgWr32(pcie, reg + 4, (hi == 0xffffffff) ? 1 : ~hi + 1, FW_PARK_HI_NS, what);
+            BarWr(pcie, i, 0, FW_PARK_NS, what);
+            BarWr(pcie, i + 1, (hi == 0xffffffff) ? 1 : ~hi + 1, FW_PARK_HI_NS, what);
             wait = FW_NEXT_PARKED_NS;
         }
         else
         {
-            CfgWr32(pcie, reg, 0, FW_PLACE_NS, what);
+            BarWr(pcie, i, 0, FW_PLACE_NS, what);
             wait = FW_NEXT_PLACED_NS;
         }
 
@@ -1181,6 +1199,37 @@ static void Unsupported(pcieModelClass *pcie)
 #define MSG_PME_ACK_NS        1000000       // the shortest wait the Root Port may give it
 #define MSG_ATTN_IND_ON       0x41          // Ignored Messages (2.2.8.7), routed Local
 #define MSG_ATTN_BUTTON       0x48
+#define PM_ENTER_WAIT_NS      100000        // the wait for an endpoint's PM_Enter_L1 or PM_Enter_L23
+#define CHK_LTSSM_L1_ST       9             // GetLtssmState() (ltssm.c): L1, L2
+#define CHK_LTSSM_L2_ST       10
+
+static void Reenumerate(pcieModelClass *pcie, const char *why);
+
+// Waits up to PM_ENTER_WAIT_NS for the endpoint's PM_Enter_L1 (L1) or
+// PM_Enter_L23 (L2): ltssm.c's PmRespond() answers it, as a Root Port, and the
+// link goes to that state. True once there; else the checker is told
+static bool PmEnterWait(const int l23)
+{
+    const int      want = l23 ? CHK_LTSSM_L2_ST : CHK_LTSSM_L1_ST;
+    const uint32_t n0   = GetPmRx(l23 ? DL_PM_ENTER_L23 : DL_PM_ENTER_L1, rc_node);
+    const uint64_t t0   = GetLinkTimeNs(rc_node);
+    while (GetLtssmState(rc_node) != want && GetLinkTimeNs(rc_node) < t0 + PM_ENTER_WAIT_NS)
+    {
+        LinkIdle(10, rc_node);
+    }
+    if (GetLtssmState(rc_node) == want)
+    {
+        VPrint("===> RC model: the link in %s, %.1f us after the endpoint's first PM_Enter_%s\n", l23 ? "L2/L3 Ready" : "L1",
+               (GetLinkTimeNs(rc_node) - t0) / 1000.0, l23 ? "L23" : "L1");
+        return true;
+    }
+    if (GetPmRx(l23 ? DL_PM_ENTER_L23 : DL_PM_ENTER_L1, rc_node) == n0)
+    {
+        ChkPmMissing(l23);
+    }
+    VPrint("===> RC model: no %s within %d us\n", l23 ? "L2/L3 Ready" : "L1", PM_ENTER_WAIT_NS / 1000);
+    return false;
+}
 
 static void Messages(pcieModelClass *pcie)
 {
@@ -1230,6 +1279,19 @@ static void Messages(pcieModelClass *pcie)
     if (pme_acks != acks)                       // the checker judges it (TL.PME-ACK)
     {
         VPrint("===> RC model: PME_TO_Ack after %.1f us\n", (GetLinkTimeNs(rc_node) - t0) / 1000.0);
+
+        // L2/L3 Ready next (5.3.2.3): PM_Enter_L23, the RC's PM_Request_Ack,
+        // electrical idle (PM.L23, PM.L1-SEQ). Then, as the platform would after
+        // removing power and giving it back, the RC leaves electrical idle:
+        // Detect, LinkUp 0 (2.9.1), the Function reset, enumerated again
+        if (PmEnterWait(1))
+        {
+            stim[S_L23]++;
+            LinkIdle(1000, rc_node);            // in L2/L3 Ready a while
+            RetrainLink(rc_node);
+            LinkIdle(1, rc_node);               // Detect, training, flow control
+            Reenumerate(pcie, "power back after L2/L3 Ready");
+        }
     }
 #endif
 
@@ -2039,6 +2101,16 @@ static void Malformed(pcieModelClass *pcie)
     p   = pcie->memRead(a, 4, tag, FW_REQUESTER_ID, true);      // Fmt 000 Type 11011: undefined
     p[TLP_TYPE_BYTE_OFFSET] = 0x1b;
     MalSend(pcie, p, "an MRd of undefined Fmt/Type 1Bh (Malformed)");
+
+    // PM and Error Messages on a TC other than 0 (2.2.8.2, 2.2.8.3: receivers
+    // must check): Malformed; a PME_Turn_Off so is not acted on (no PME_TO_Ack)
+    p = pcie->message(MSG_PME_OFF, NULL, 0, 0, FW_REQUESTER_ID, 0, true);
+    p[TLP_TYPE_BYTE_OFFSET + 1] = (p[TLP_TYPE_BYTE_OFFSET + 1] & 0x8f) | 0x10;
+    MalSend(pcie, p, "a PME_Turn_Off on TC 1 (Malformed: PM Messages use TC0 only)");
+    p = pcie->message(MSG_ERR_NONFATAL, NULL, 0, 0, FW_REQUESTER_ID, 0, true);
+    p[TLP_TYPE_BYTE_OFFSET + 1] = (p[TLP_TYPE_BYTE_OFFSET + 1] & 0x8f) | 0x30;
+    MalSend(pcie, p, "an ERR_NONFATAL on TC 3 (Malformed: Error Messages use TC0 only)");
+    stim[S_MSG_TC] += 2;
 
     // Optional: a Configuration Read with Traffic Class 1
     FaultMark("a Configuration Read with TC 1 (Malformed by an optional check)");
@@ -3705,6 +3777,366 @@ static void RetrainBurst(pcieModelClass *pcie)
 }
 #endif
 
+#if !A7RC_LITERAL
+//-------------------------------------------------------------
+// Reenumerate()
+//
+// The tester, after a Function reset (LinkUp lost: Hot Reset, Disabled,
+// Loopback, L2/L3 Ready, 2.9.1; or D3hot to D0 with No_Soft_Reset 0, 5.3.1.4):
+// the link back at Gen2 if both sides have it, the ID read (CRS retried, as
+// after any reset), the registers a reset sets to defaults read first
+// (CFG.RESET: Command, Device Control, MSI, PMCSR), the BARs placed where they
+// were, Command on, Max_Payload_Size as before; then a write and a read at BAR0
+//-------------------------------------------------------------
+
+#define REENUM_DATA           0x5e7e0000u
+
+static int Cap(pcieModelClass *pcie, const uint32_t id)
+{
+    for (uint32_t ptr = CfgSweepRd(pcie, 0x34) & 0xfc, n = 0; n < 48 && ptr >= 0x40; n++)
+    {
+        uint32_t cap = CfgSweepRd(pcie, ptr);
+        if ((cap & 0xff) == id)
+        {
+            return ptr;
+        }
+        ptr = (cap >> 8) & 0xfc;
+    }
+    return 0;
+}
+
+static void Reenumerate(pcieModelClass *pcie, const char *why)
+{
+    static unsigned n = 0;
+    VPrint("===> RC model: %s: the endpoint enumerated again\n", why);
+    RetrainGen2(BothGen2(pcie));
+    a7rc_mps = 128;                             // Device Control back to its default
+    SetMaxPayload(128, rc_node);
+
+    uint32_t v;
+    if (Request(pcie, TL_CFGRD0, FW_EP | CFG_ID, 0, &v, 0, "Vendor/Device ID, enumerated again") != CPL_SUCCESS)
+    {
+        VPrint("**** ERROR: RC model: no Vendor/Device ID after the reset\n");
+        errors++;
+        return;
+    }
+    CfgSweepRd(pcie, CFG_COMMAND);
+    for (uint32_t id : {0x10u, 0x05u, 0x01u})   // Device Control, MSI Message Control, PMCSR
+    {
+        int c = Cap(pcie, id);
+        if (c)
+        {
+            CfgSweepRd(pcie, c + ((id == 0x10) ? 8 : (id == 0x01) ? 4 : 0));
+        }
+    }
+    for (int i = 0; i < FW_NUM_BARS; i++)       // placed or parked, as the firmware left them
+    {
+        if (bar_wr_set[i])
+        {
+            Request(pcie, TL_CFGWR0, FW_EP | (CFG_BAR0 + 4 * i), bar_wr[i], NULL, 0, "BAR placed again");
+        }
+    }
+    Request(pcie, TL_CFGWR0, FW_EP | CFG_COMMAND, CMD_MEM_BUS_MASTER, NULL, 0, "Command, enumerated again");
+    SetMps(pcie);
+    stim[S_REENUM]++;
+
+    // traffic: a write and its read at BAR0
+    uint32_t  d      = REENUM_DATA | (n++ & 0xffff);
+    PktData_t buf[4] = {(PktData_t)(d >> 24), (PktData_t)((d >> 16) & 0xff), (PktData_t)((d >> 8) & 0xff), (PktData_t)(d & 0xff)};
+    pcie->memWrite(bar_base[0] + 0x10, buf, 4, 0, FW_REQUESTER_ID, SEND);
+    if (Request(pcie, TL_MRD32, bar_base[0] + 0x10, 0, &v, 0, "a read at BAR0, enumerated again") == CPL_SUCCESS)
+    {
+        Check("BAR0 data, enumerated again", v, d);
+    }
+}
+
+//-------------------------------------------------------------
+// RxRules()
+//
+// The tester: what an endpoint's receiver must take as it is:
+//   - Type 0 Configuration Requests to Device Numbers 7 and 5 (7.3.1:
+//     answered whatever the number); the write's numbers captured (2.2.6.2),
+//     so a Completion after it carries device 5 (TL.CPL-ID); back to device 0
+//     (CFG.DEV-NUM).
+//   - A write and a read with reserved header bits set (2.3: Receivers ignore
+//     them): the read returns the write's data (TL.RSVD-RX).
+//   - An Ack with reserved bits set (3.4.1): taken, so what it Acks is not
+//     sent again past the replay timer (DL.RSVD-RX).
+//-------------------------------------------------------------
+
+static void RxRules(pcieModelClass *pcie)
+{
+    uint32_t v;
+    int      tag;
+    if (bar_size[0] < 0x20)
+    {
+        return;
+    }
+    FaultMark("Type 0 Configuration Requests to Device Numbers 7 and 5: answered, the write's number captured");
+    tag = NewTag();
+    pcie->cfgRead(FW_EP | (7 << 19), 4, tag, FW_REQUESTER_ID, SEND);
+    WaitForCpl(tag, 4, "a Configuration Read to device 7");
+    uint32_t il = CfgSweepRd(pcie, 0x3c);
+    PktData_t ilb[4] = {(PktData_t)(il & 0xff), (PktData_t)((il >> 8) & 0xff), (PktData_t)((il >> 16) & 0xff), (PktData_t)(il >> 24)};
+    tag = NewTag();
+    pcie->cfgWrite(FW_EP | (5 << 19) | 0x3c, ilb, 4, tag, FW_REQUESTER_ID, SEND);
+    WaitForCpl(tag, 0, "a Configuration Write to device 5");
+    tag = NewTag();
+    pcie->cfgRead(FW_EP | (5 << 19), 4, tag, FW_REQUESTER_ID, SEND);
+    WaitForCpl(tag, 4, "a Configuration Read to device 5");
+    Request(pcie, TL_MRD32, bar_base[0] + 0x10, 0, &v, 0, "a read, device 5 captured");
+    Request(pcie, TL_CFGWR0, FW_EP | 0x3c, il, NULL, 0, "Interrupt Line, device 0 again");
+    stim[S_DEV_NUM] += 3;
+
+    FaultMark("a write and a read with reserved header bits set (DW0 byte 1 bits 7, 3, 1): handled as without them");
+    const uint32_t a  = bar_base[0] + 0x18;
+    PktData_t      w4[4] = {0x2b, 0x3c, 0x4d, 0x5e};
+    PktData_t     *p  = pcie->memWrite(a, w4, 4, 0, FW_REQUESTER_ID, true);
+    p[TLP_TYPE_BYTE_OFFSET + 1] |= 0x8a;
+    CalcLcrc(p);
+    pcie->sendPacket();
+    tag = NewTag();
+    p   = pcie->memRead(a, 4, tag, FW_REQUESTER_ID, true);
+    p[TLP_TYPE_BYTE_OFFSET + 1] |= 0x8a;
+    CalcLcrc(p);
+    pcie->sendPacket();
+    int  st = WaitForCpl(tag, 4, "a read with reserved bits set");
+    bool ok = st == CPL_SUCCESS && cpl_data[0] == 0x2b && cpl_data[1] == 0x3c && cpl_data[2] == 0x4d && cpl_data[3] == 0x5e;
+    ChkRsvdRx(ok, ok ? "" : "a write and a read with reserved bits set: the read did not return the write's data with SC");
+    stim[S_RSVD_TLP] += 2;
+
+    FaultMark("an Ack with reserved bits set: taken, what it Acks not sent again");
+    ChkFault(FAULT_TX_ACK_RSVD);
+    InjectFault(FAULT_TX_ACK_RSVD, rc_node);
+    FaultReads(pcie, 1, "a read whose Completion the RC Acks with reserved bits set");
+    LinkIdle(4 * RplSym(), rc_node);            // past the endpoint's replay timer
+    ChkAckRsvd();
+    stim[S_RSVD_ACK]++;
+}
+
+//-------------------------------------------------------------
+// RxL0s()
+//
+// The tester: the RC's transmitter in L0s, 3 times, reads before and after
+// (4.2.6.6.2: EIOS, electrical idle, N_FTS FTS, an SKP Ordered Set). The
+// endpoint's receiver must take it (Rx_L0s, 4.2.6.6.1), also with L0s
+// disabled in its own Link Control (5.4.1.1.1): no Recovery, no Nak
+// (PL.RX-L0S)
+//-------------------------------------------------------------
+
+static void RxL0s(pcieModelClass *pcie)
+{
+    // optional (project decision: no L0s in a minimal endpoint): only for an
+    // endpoint whose Link Capabilities advertise L0s support (ASPM Support bit 0)
+    int pc = Cap(pcie, 0x10);
+    if (!pc || !((CfgSweepRd(pcie, pc + 12) >> 10) & 1))
+    {
+        VPrint("===> RC model: Rx_L0s not tried: the endpoint advertises no L0s support (ASPM Support)\n");
+        return;
+    }
+    FaultMark("the RC's transmitter in and out of L0s, 3 times (EIOS, idle, FTS, SKP)");
+    ChkRxL0s(true);
+    for (int r = 0; r < 3; r++)
+    {
+        FaultReads(pcie, 2, "a read before the RC's L0s");
+        LinkIdle(a7rc_ack_ticks + 100, rc_node);    // the Acks out first
+        LinkTxL0s(200 + Rand(400), rc_node);
+        stim[S_TX_L0S]++;
+    }
+    FaultReads(pcie, 2, "a read after the RC's L0s");
+    LinkIdle(1000, rc_node);
+    ChkRxL0s(false);
+}
+
+//-------------------------------------------------------------
+// PmL1()
+//
+// The tester: the endpoint to D3hot (PMCSR PowerState 11b). It must initiate
+// L1 (5.3.2.1: PM_Enter_L1 once its TLPs are Acked), ltssm.c's PmRespond()
+// answers with PM_Request_Ack, and both sides go electrically idle (PM.L1-ENTRY,
+// PM.L1-SEQ). A while in L1; then the Configuration Write back to D0, which
+// takes the link out of L1 through Recovery first (5.3.2.2, PL.L1-EXIT). With
+// No_Soft_Reset 0 the Function is reset by it (5.3.1.4): enumerated again
+// (CFG.RESET); with 1, Command and BAR0 kept
+//-------------------------------------------------------------
+
+static void PmL1(pcieModelClass *pcie)
+{
+    int pm = Cap(pcie, 0x01);
+    if (!pm)
+    {
+        return;
+    }
+    uint32_t pmcsr = CfgSweepRd(pcie, pm + 4);
+    bool     nsr   = (pmcsr & 8) != 0;
+    FaultMark(nsr ? "D3hot: the endpoint must enter L1; back to D0 through Recovery (No_Soft_Reset 1: kept)"
+                  : "D3hot: the endpoint must enter L1; back to D0 through Recovery (No_Soft_Reset 0: reset)");
+    Request(pcie, TL_CFGWR0, FW_EP | (pm + 4), (pmcsr & 0x0000fffc & ~0x8000u) | 3, NULL, 0, "PowerState D3hot");
+    if (PmEnterWait(0))
+    {
+        stim[S_D3_L1]++;
+        LinkIdle(500, rc_node);                 // in L1 a while
+        stim[S_L1_EXIT]++;
+    }
+    Request(pcie, TL_CFGWR0, FW_EP | (pm + 4), pmcsr & 0x0000fffc & ~0x8000u, NULL, 0, "PowerState D0, out of L1");
+    LinkIdle(1000, rc_node);                    // the recovery time after D3hot (5.3.1.4: 10 ms; here 2-4 us)
+    if (!nsr)
+    {
+        ChkFnReset();
+        Reenumerate(pcie, "D3hot to D0, No_Soft_Reset 0");
+        return;
+    }
+    ChkFnKeep();
+    CfgSweepRd(pcie, CFG_COMMAND);
+    CfgSweepRd(pcie, CFG_BAR0);
+    uint32_t v;
+    Request(pcie, TL_MRD32, bar_base[0] + 0x10, 0, &v, 0, "a read after D3hot and L1");
+}
+
+//-------------------------------------------------------------
+// LinkReset()
+//
+// The tester: the RC directs Link Disable (4.2.6.9) or Hot Reset (4.2.6.11),
+// from Recovery.Idle, with two reads' Completions in the endpoint's retry
+// buffer (the RC's Acks held). LinkUp goes 0: DL_Down (2.9.1, 3.2.1), the
+// endpoint's retry buffer, its pending requests and flow control gone; its
+// Function reset (6.6.1). The link trains again from Detect, flow control
+// starts again, and the RC enumerates it again (PL.DISABLED, PL.HOT-RESET,
+// DL.DOWN, CFG.RESET, FC.INIT-ORDER). Hot Reset takes 2 ms of the endpoint's,
+// at least: make HOT_RESET=0 (A7RC_HOT_RESET) leaves it out
+//-------------------------------------------------------------
+
+#define CHK_ST_DISABLED       4             // GetLtssmState() (ltssm.c), ChkDirected()
+
+// A stage of 2 ms or more of link time, on only where its environment variable
+// is set nonzero (this repo's Makefile sets them; another project's run, with
+// its own time limit, leaves them out unless asked): a line says so
+static bool StageOn(const char *var, const char *what, const char *how)
+{
+    const char *env = getenv(var);
+    if (env && *env && strtol(env, NULL, 10) != 0)
+    {
+        return true;
+    }
+    VPrint("===> RC model: %s not tried (2 ms or more of link time): make %s (%s=1)\n", what, how, var);
+    return false;
+}
+#define CHK_ST_HOTRESET       5
+
+static void LinkReset(pcieModelClass *pcie, const bool hot)
+{
+    if (hot && !StageOn("A7RC_HOT_RESET", "Hot Reset", "HOT_RESET=1"))
+    {
+        return;
+    }
+    const char *dis = getenv("A7RC_DISABLE");    // Link Disable: on unless set 0 (an endpoint that never trains again after it)
+    if (!hot && dis && *dis && strtol(dis, NULL, 10) == 0)
+    {
+        VPrint("===> RC model: Link Disable not tried (A7RC_DISABLE=0)\n");
+        return;
+    }
+    FaultMark(hot ? "the RC directs Hot Reset, Completions waiting in the endpoint's retry buffer"
+                  : "the RC directs Link Disable, Completions waiting in the endpoint's retry buffer");
+    if (hot)
+    {
+        if (GetLinkSpeed(rc_node) == 2)     // at 2.5 GT/s: the 2 ms are 2 ms on both sides
+        {
+            RetrainNow(1, S_SPEED);
+        }
+    }
+    pcie->configurePcie(CONFIG_ENABLE_ACK, 4 * RplSym());
+    for (int i = 0; i < 2; i++)
+    {
+        pcie->memRead(bar_base[0] + 0x10, 4, FreeTag(), FW_REQUESTER_ID, SEND);
+    }
+    LinkIdle(300, rc_node);                     // the Completions in, not Acked
+    ChkDirected(hot ? CHK_ST_HOTRESET : CHK_ST_DISABLED);
+    uint32_t downs = GetLinkDowns(rc_node);
+    if (hot)
+    {
+        HotResetLink(rc_node);
+    }
+    else
+    {
+        DisableLink(rc_node);
+    }
+    LinkIdle(1, rc_node);                       // Recovery, the state, Detect, training, flow control
+    pcie->configurePcie(CONFIG_ENABLE_ACK, a7rc_ack_ticks);
+    stim[hot ? S_HOT_RESET : S_DISABLE]++;
+    if (GetLinkDowns(rc_node) == downs)
+    {
+        VPrint("**** ERROR: RC model: LinkUp never went 0 in the %s\n", hot ? "Hot Reset" : "Link Disable");
+        errors++;
+    }
+    Reenumerate(pcie, hot ? "Hot Reset" : "Link Disable");
+}
+
+//-------------------------------------------------------------
+// LoopbackStage()
+//
+// The tester: the RC as loopback master (4.2.6.10), from Recovery.Idle: TS1
+// with Loopback, then numbered TS1s in Loopback.Active, which the endpoint, the
+// slave, must echo; then EIOS and 2 ms of electrical idle, both, to Detect;
+// LinkUp 0 (PL.LOOPBACK, DL.DOWN, CFG.RESET). Enumerated again
+//-------------------------------------------------------------
+
+static void LoopbackStage(pcieModelClass *pcie)
+{
+    if (!StageOn("A7RC_LOOPBACK", "Loopback", "LOOPBACK=1"))
+    {
+        return;
+    }
+#ifdef SIM_SERIAL
+    // the endpoint model's echo (SetLoopback()) sends the symbols it decoded, encoded
+    // again: not the received 10-bit codes 4.2.6.10.2 asks for, so not on the serial line
+    VPrint("===> RC model: Loopback not tried: the endpoint model echoes at the PIPE only\n");
+    return;
+#endif
+    FaultMark("the RC as loopback master: the endpoint must echo it");
+    if (GetLinkSpeed(rc_node) == 2)         // at 2.5 GT/s: its 2 ms of idle are 2 ms on both sides
+    {
+        RetrainNow(1, S_SPEED);
+    }
+    ChkLoopback(true, A7RC_N_FTS);
+    LoopbackLink(rc_node);
+    LinkIdle(1, rc_node);                       // Recovery, Loopback, Detect, training, flow control
+    ChkLoopback(false, GetLtssmLoopbackTs(rc_node));
+    stim[S_LOOPBACK]++;
+    Reenumerate(pcie, "Loopback");
+}
+
+//-------------------------------------------------------------
+// Compliance()
+//
+// make COMPLIANCE=1 (A7RC_COMPLIANCE, read at run time; off by default: 60 ms
+// of link time): Hot Reset, then the RC electrically idle 60 ms in Detect. The
+// endpoint's Detect and Polling.Active (24 ms, 4.2.6.2.1) find no exit from
+// electrical idle: Polling.Compliance, the compliance pattern (4.2.6.2.2,
+// 4.2.8), until the RC leaves electrical idle; then Polling.Active again and
+// on to L0 (PL.COMPLIANCE). Enumerated again
+//-------------------------------------------------------------
+
+#define COMPLIANCE_HOLD_US    60000
+
+static void Compliance(pcieModelClass *pcie)
+{
+    const char *env = getenv("A7RC_COMPLIANCE");
+    if (!env || strtol(env, NULL, 10) == 0)
+    {
+        return;
+    }
+    FaultMark("Hot Reset, then the RC electrically idle 60 ms: the endpoint's Polling.Compliance");
+    ChkDirected(CHK_ST_HOTRESET);
+    ChkCompliance(true);
+    SetLtssmDetectHold(COMPLIANCE_HOLD_US, rc_node);
+    HotResetLink(rc_node);
+    LinkIdle(1, rc_node);
+    ChkCompliance(false);
+    stim[S_COMPLIANCE]++;
+    Reenumerate(pcie, "Polling.Compliance");
+}
+#endif
+
 //-------------------------------------------------------------
 // VUserMain2()
 //-------------------------------------------------------------
@@ -3953,6 +4385,13 @@ extern "C" void VUserMain2(int node)
             LinkCounters(pcie);
 #endif
             RxFaults(pcie);                  // after the link counters: Receiver Errors of their own
+            RxRules(pcie);                   // Device Numbers, reserved bits
+            RxL0s(pcie);                     // the RC's Tx_L0s
+            PmL1(pcie);                      // D3hot, L1, D0
+            LinkReset(pcie, false);          // Link Disable: LinkUp 0, enumerated again
+            LinkReset(pcie, true);           // Hot Reset (make HOT_RESET=0 leaves it out)
+            LoopbackStage(pcie);             // the RC as loopback master
+            Compliance(pcie);                // make COMPLIANCE=1; off by default
             Malformed(pcie);                 // late: the credits are not judged after some
             Overflow(pcie);                // last: the credits are not defined after it
 #endif

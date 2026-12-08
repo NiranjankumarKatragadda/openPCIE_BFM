@@ -51,7 +51,12 @@
 #        0 skips it), read at run time
 # BURST_ROUNDS  R rounds of the burst, each read back (default 1)
 # ACK    the RC's Ack delay, symbol times (default: the profile's, 92 at x1)
-# RUN_US time limit in us (default 3000; 7000 with IDLE_TO=1, 30000 with LOCK_TO=1)
+# HOT_RESET 0: the tester's Hot Reset left out (default 1: 2 ms of link time)
+# LOOPBACK 0: the tester's Loopback left out (default 1: 2 ms of link time)
+# COMPLIANCE 1: Hot Reset, then the RC electrically idle 60 ms: the endpoint's
+#        Polling.Compliance (PL.COMPLIANCE; default 0, off), read at run time
+# RUN_US time limit in us (default 8000; 12000 with IDLE_TO=1 or IFACE=serial, 35000 with
+#        LOCK_TO=1, 70000 with COMPLIANCE=1)
 # SEEDS  make regress: seeds 1 to SEEDS (default 10), REGRESS_JOBS at a time
 #        (default 4), by ../4.build/regress.sh; Verilator or Icarus
 # WAVES  1: make run also writes the waveform, work/waves/<SIM>.<config>.fst,
@@ -107,7 +112,17 @@ export A7RC_INITFC = $(INITFC)
 # 60; 0: none)
 STREAM ?=
 export A7RC_STREAM = $(STREAM)
-RUN_US ?= $(if $(filter 1,$(LOCK_TO)),30000,$(if $(filter 1,$(IDLE_TO)),7000,3000))
+
+# HOT_RESET, LOOPBACK: 0 leaves the tester's Hot Reset, Loopback out (2 ms of
+# link time each; off unless set, so off in another project's runs);
+# COMPLIANCE: 1 adds Polling.Compliance (60 ms); read at run time
+HOT_RESET ?= 1
+export A7RC_HOT_RESET = $(HOT_RESET)
+LOOPBACK ?= 1
+export A7RC_LOOPBACK = $(LOOPBACK)
+COMPLIANCE ?= 0
+export A7RC_COMPLIANCE = $(COMPLIANCE)
+RUN_US ?= $(if $(filter 1,$(COMPLIANCE)),70000,$(if $(filter 1,$(LOCK_TO)),35000,$(if $(filter 1,$(IDLE_TO))$(filter serial,$(IFACE)),12000,8000)))
 WAVES  ?= 0
 IFACE  ?= pipe
 PPM    ?= 0
@@ -375,7 +390,7 @@ lint:
 # must fail the rule it breaks. x1, at the PIPE, without a PHY
 MUTANT_JOBS ?= 3
 mutants:
-	@$(PYTHON) $(BFM)/4.build/mutants.py --jobs $(MUTANT_JOBS) --out work/mutants --need gen2= --need idle-to=IDLE_TO=1 --need idle-count= -- run SIM=$(SIM)
+	@$(PYTHON) $(BFM)/4.build/mutants.py --jobs $(MUTANT_JOBS) --out work/mutants --need gen2= --need idle-to=IDLE_TO=1 --need idle-count= --need hot-reset= --need loopback= --need compliance="COMPLIANCE=1 RUN_US=70000" -- run SIM=$(SIM) RUN_US=30000
 
 sanity:
 	@bash run-sanity.sh

@@ -91,4 +91,15 @@ typedef struct
 ChkLinkCnt ChkLinkCounts(void);
 bool ChkCreditsReturned(void);   // the endpoint has returned every credit the RC's TLPs used
 
+// Link down, resets, power states (LinkUp lost: ltssm.c tells the checker itself)
+void ChkFnReset(void);                              // the Function reset (D3hot to D0, No_Soft_Reset 0): the next reads show defaults (CFG.RESET)
+void ChkFnKeep(void);                               // D3hot to D0, No_Soft_Reset 1: Command and BAR0 as before (CFG.RESET)
+void ChkDirected(const int state);                  // the RC directs Hot Reset (5) or Disabled (4) next (PL.HOT-RESET, PL.DISABLED)
+void ChkPmMissing(const int l23);                   // no PM_Enter_L1 (0) / PM_Enter_L23 (1) came within 100 us (PM.L1-ENTRY, PM.L23)
+void ChkRxL0s(const bool on);                       // the RC goes in and out of L0s from now; false: judged (PL.RX-L0S)
+void ChkLoopback(const bool on, const unsigned n);  // on: the RC as loopback master, its Loopback.Entry TS1s with N_FTS n; off: n TS1 sent in Loopback.Active (PL.LOOPBACK)
+void ChkCompliance(const bool on);                  // the RC electrically idle from its next LinkUp 0; false: judged (PL.COMPLIANCE)
+void ChkRsvdRx(const bool ok, const char *what);    // requests with reserved bits set handled as without (TL.RSVD-RX)
+void ChkAckRsvd(void);                              // the RC's Ack with reserved bits set (FAULT_TX_ACK_RSVD): no replay of what it Acked by now (DL.RSVD-RX)
+
 #endif

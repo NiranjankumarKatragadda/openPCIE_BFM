@@ -99,6 +99,20 @@ EXTERN uint64_t GetLtssmIdleToNs (const int node);   // ... the partner's TS1s, 
 EXTERN void SetLtssmLockBreak    (const int node);   // the next Recovery.RcvrLock: never 8 good TS1 in a row
 EXTERN uint64_t GetLtssmLockToNs (const int node);   // ... the partner in Configuration, so long after it began (0: never)
 
+// Link down, directed states, power states (openPCIE)
+typedef void (*link_down_cb_t)(const int node, void *usrptr);
+EXTERN void SetLinkDownMonitor   (const link_down_cb_t cb, void *usrptr, const int node);   // called as LinkUp goes 0
+EXTERN uint32_t GetLinkDowns     (const int node);   // LinkUp lost so many times (Hot Reset, Disabled, L2, Detect)
+EXTERN void HotResetLink         (const int node);   // the next LinkIdle(): Recovery, then Hot Reset (4.2.6.11)
+EXTERN void DisableLink          (const int node);   // ... then Disabled (4.2.6.9), back to Detect
+EXTERN void LoopbackLink         (const int node);   // ... then Loopback as its master (4.2.6.10)
+EXTERN void LinkEnterL1          (const int node);   // EIOS, electrical idle: L1 (4.2.6.7), until the partner leaves it or a TLP waits
+EXTERN void LinkEnterL2          (const int node);   // ... L2/L3 Ready (4.2.6.8): until the partner leaves it (or RetrainLink(), a Root Port)
+EXTERN void LinkTxL0s            (const int ticks,             const int node);   // Tx_L0s for 'ticks' (4.2.6.6.2): EIOS, idle, N_FTS FTS, SKP
+EXTERN void SetLtssmDetectHold   (const int us,                const int node);   // the next Detect electrically idle for so long first
+EXTERN uint32_t GetLtssmLoopbackTs(const int node);  // loopback master: TS1s sent in Loopback.Active (N_FTS 1, 2, ...)
+EXTERN uint64_t GetLtssmComplianceNs(const int node);   // its last Polling.Compliance began (GetLinkTimeNs()), 0: none
+
 // Link profile (openPCIE): the link partner this node plays
 #define LTSSM_PROFILE_EP          0
 #define LTSSM_PROFILE_ARTIX7_RC   1

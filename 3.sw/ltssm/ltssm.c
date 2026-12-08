@@ -214,6 +214,51 @@ static uint64_t ltssm_idle_to_ns     [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] =
 static bool     ltssm_lock_break     [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = false};
 static uint64_t ltssm_lock_to_ns     [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = 0};
 
+// openPCIE: LinkUp (4.2.6), and its loss: a count, and a monitor
+// (SetLinkDownMonitor()). The Data Link Layer goes with it (ResetDll(), 3.2.1),
+// and LinkIdle() initialises flow control again once back in L0
+static bool           ltssm_link_up  [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = false};
+static uint32_t       ltssm_downs    [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = 0};
+static link_down_cb_t ltssm_down_cb  [VP_MAX_NODES];
+static void          *ltssm_down_usr [VP_MAX_NODES];
+// openPCIE: a state the next Recovery goes to from Recovery.Idle, directed
+// (HotResetLink(), DisableLink(), LoopbackLink()), else LTSSM_L0; and whether
+// the state now in was directed or entered on the partner's TS1s
+static int      ltssm_directed       [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = LTSSM_L0};
+static bool     ltssm_dir_now        [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = false};
+// openPCIE: the low-power state LinkIdle() rests in, L1 or L2 (L2/L3 Ready),
+// else LTSSM_L0; and the partner seen electrically idle there since
+static int      ltssm_rest           [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = LTSSM_L0};
+static bool     ltssm_rest_idle      [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = false};
+// openPCIE: the next Detect stays electrically idle so long first, us
+// (SetLtssmDetectHold()); a loopback master's TS1s in Loopback.Active; the
+// last Polling.Compliance's start
+static int      ltssm_detect_hold    [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = 0};
+static uint32_t ltssm_loopback_ts    [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = 0};
+static uint64_t ltssm_compliance_ns  [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = 0};
+
+// openPCIE: the 2 ms of Hot Reset, Loopback.Exit and Disabled (4.2.6.11,
+// 4.2.6.10.3, 4.2.6.9), in link time (GetLinkTimeNs()); a node whose clocks
+// follow the partner's rate counts it at its own last rate, so a partner's
+// change down to 2.5 GT/s (its Detect) only makes them longer
+#define TIMER_2MS_NS                 2000000ull
+// Disabled, the side that directed it: electrically idle so long, then Detect
+#define DISABLED_IDLE_TICKS          2500
+// A loopback master: TS1 in Loopback.Active, N_FTS 1 to this, which the slave echoes
+#define LOOPBACK_ACTIVE_TS           64
+// Polling.Active: 24 ms without the partner out of electrical idle, then
+// Polling.Compliance (4.2.6.2.1)
+#define POLLING_ACTIVE_TO_NS         24000000ull
+// Recovery.RcvrLock: so many TS1 with Link and Lane PAD in a row, and none with
+// our Link number: the partner went to Detect, and so do we (not waiting 24 ms)
+#define RCVRLOCK_PAD_TS              16
+// The Artix-7 RC: from L0 to its first InitFC1, after a link down too
+#define A7RC_REINIT_FC_TICKS         105
+// L1, L2/L3 Ready: Idle data after the EIOS, before electrical idle
+#define EIOS_DRAIN_TICKS             16
+
+static void LinkDown(const int node);
+
 // Link time (openPCIE): ns up to the symbol clock tick ltssm_time_tick, for
 // GetLinkTimeNs(). A tick is 4 ns at Gen1, 2 ns at Gen2
 static uint64_t ltssm_time_ns        [VP_MAX_NODES] = { [0 ... VP_MAX_NODES-1] = 0};
@@ -258,6 +303,7 @@ static int Detect (const int link_width, const int node)
     int    i = 0;
     uint32_t rcvr_idle_status;
 
+    LinkDown(node);                // openPCIE: LinkUp 0 (no-op at power-up)
     ltssm_max_link_width[node] = link_width;
     ltssm_max_link_mask[node]  = ((1 << ltssm_max_link_width[node])-1) & 0xffff;
     LinkTimeUpdate(node);
@@ -271,6 +317,19 @@ static int Detect (const int link_width, const int node)
 
     // Quiet
     if (!ltssm_disable_disp_state[node]) VPrint("---> Detect Quiet (node %d)\n", node);
+
+    // openPCIE: SetLtssmDetectHold(): electrically idle a while first (the
+    // partner's Polling.Active without it, 4.2.6.2.1); once
+    if (ltssm_detect_hold[node])
+    {
+        if (!ltssm_disable_disp_state[node]) VPrint("---> Detect Quiet held %d us (node %d)\n", ltssm_detect_hold[node], node);
+        VWrite(LINK_STATE, 0xffff, 1, node);
+        for (uint64_t t0 = GetLinkTimeNs(node); GetLinkTimeNs(node) - t0 < (uint64_t)ltssm_detect_hold[node] * 1000; )
+        {
+            SendIdle(SYMCLK_TICKS_PER_US(1), node);
+        }
+        ltssm_detect_hold[node] = 0;
+    }
 
     // The Artix-7 RC profile: Quiet and Active take a fixed time. Without
     // electrical idle on the PIPE, the partner's receivers never look idle,
@@ -337,8 +396,31 @@ static int Polling(int *active_lanes, const int gen, const int node)
     if (!ltssm_disable_disp_state[node]) VPrint("---> Polling Active (node %d)\n", node);
     i = 0;
     VWrite(LINK_STATE, (~ltssm_max_link_mask[node]) & 0xffff, 1, node);
+    uint64_t active_ns = GetLinkTimeNs(node);
+    bool     eidle_out = false;
     do
     {
+        // openPCIE: 24 ms with the partner electrically idle all along:
+        // Polling.Compliance, the compliance pattern until it leaves electrical
+        // idle, then Polling.Active again (4.2.6.2.1, 4.2.6.2.2). Upstream waited
+        uint32_t rx_idle = 0;
+        VRead(LINK_STATE, &rx_idle, 1, node);
+        eidle_out |= (rx_idle & ltssm_max_link_mask[node]) != ltssm_max_link_mask[node];
+        if (!eidle_out && GetLinkTimeNs(node) - active_ns >= POLLING_ACTIVE_TO_NS)
+        {
+            if (!ltssm_disable_disp_state[node]) VPrint("---> Polling Compliance (node %d)\n", node);
+            ltssm_compliance_ns[node] = GetLinkTimeNs(node);
+            do
+            {
+                SendCompliance(1, node);
+                VRead(LINK_STATE, &rx_idle, 1, node);
+            } while ((rx_idle & ltssm_max_link_mask[node]) == ltssm_max_link_mask[node]);
+            if (!ltssm_disable_disp_state[node]) VPrint("---> Polling Active, after Polling Compliance (node %d)\n", node);
+            eidle_out = true;
+            ResetEventCount(TS1_ID, node);
+            ResetEventCount(TS2_ID, node);
+            i = 0;
+        }
         SendTs(TS1_ID, PAD, PAD, ltssm_n_fts[node], ltssm_ts_ctl[node], gen & 0x4, node);
         ReadEventCount(TS1_ID, ts1_count, node);
         ReadEventCount(TS2_ID, ts2_count, node);
@@ -675,6 +757,7 @@ static int Configuration(const int active_lanes, const int gen, const int target
 
     if (!ltssm_disable_disp_state[node]) VPrint("---> Configuration exit to L0 (node %d)\n", node);
     ltssm_idle_to_rlock[node] = false;
+    ltssm_link_up[node]       = true;   // openPCIE: LinkUp (4.2.6.3.6)
     SetTxEnabled(node);     // openPCIE: held since a Recovery that came this way
 
     // L0: clear the TS counts LinkIdle() watches
@@ -811,6 +894,9 @@ static int Recovery (const int gen, const int target_state, const int node)
     // Hold TLPs and DLLPs until the link is back in L0
     SetTxDisabled(node);
 
+    // openPCIE: out of electrical idle, from L1 (4.2.6.7.2)
+    VWrite(LINK_STATE, ~ltssm_max_link_mask[node] & 0xffff, 1, node);
+
     ltssm_rec_ns[node] = GetLinkTimeNs(node);
 
     // openPCIE: a disturbed link (SetLtssmLockBreak()): every LOCK_BREAK_TS1th
@@ -869,9 +955,19 @@ static int Recovery (const int gen, const int target_state, const int node)
             locked   = false;
             seen     = false;
             timeout  = RECOVERY_RCVRLOCK_TO_US * SYMCLK_TICKS_PER_US(ltssm_cur_gen[node]) / TS_TICKS;
+            int pad_run = 0;
 
             for (i = 0; !locked && i < timeout; i++)
             {
+                // openPCIE: the partner's TS1 with Link and Lane PAD, many in a
+                // row, and never our Link number: it is in Polling (from
+                // Detect), and so we go there too, not waiting out the 24 ms
+                if (pad_run >= RCVRLOCK_PAD_TS && !seen)
+                {
+                    if (!ltssm_disable_disp_state[node]) VPrint("---> Recovery Lock: the partner in Polling, to Detect (node %d)\n", node);
+                    SetTxEnabled(node);
+                    return LTSSM_DETECT;
+                }
                 RecoveryStuck(entry_ns, &told, "RcvrLock", node);
                 // The Artix-7 RC holds the speed_change bit for its first TS1 at the old rate
                 sc = directed && !(rc && !changed && tx_count < (autonomous ? A7RC_LOCK_HOLD_OWN : A7RC_LOCK_HOLD_PARTNER));
@@ -889,6 +985,7 @@ static int Recovery (const int gen, const int target_state, const int node)
                     // openPCIE: the Link number must be ours (4.2.6.4.1); upstream did not look
                     bool match = (ts_status.linknum == ltssm_linknum[node]);
                     seen     |= match;
+                    pad_run   = (ts1_count[0] && ts_status.linknum == PAD && ts_status.lanenum == PAD) ? pad_run + ts1_count[0] : 0;
                     rx_count  = (match && ((ts_status.datarate & TS_DATA_RATE_CHANGE_SPEED) != 0) == directed) ? rx_count + ts1_count[0] + ts2_count[0] : 0;
                     ResetEventCount(TS1_ID, node);
                     ResetEventCount(TS2_ID, node);
@@ -1089,6 +1186,16 @@ static int Recovery (const int gen, const int target_state, const int node)
         }
     }
 
+    // openPCIE: directed (HotResetLink(), DisableLink(), LoopbackLink()): from
+    // Recovery.Idle to that state, a Downstream Port (4.2.6.4.4)
+    if (ltssm_directed[node] != LTSSM_L0)
+    {
+        int d = ltssm_directed[node];
+        ltssm_directed[node] = LTSSM_L0;
+        ltssm_dir_now[node]  = true;
+        return d;
+    }
+
     // --- Idle ---
     if (!ltssm_disable_disp_state[node]) VPrint("---> Recovery Idle (node %d)\n", node);
     ltssm_idle_ns[node]      = GetLinkTimeNs(node);
@@ -1131,8 +1238,32 @@ static int Recovery (const int gen, const int target_state, const int node)
     }
 
     ResetEventCount(0, node);
+    ResetEventCount(TS1_ID, node);
+    int ctl_run[3] = {0, 0, 0};     // TS1 in a row with Hot Reset, Disable Link, Loopback
     do
     {
+        // openPCIE: two TS1 in a row with Hot Reset, Disable Link or Loopback:
+        // that state, not directed (4.2.6.4.4: an Upstream Port, or the
+        // loopback slave). Upstream ignored the bits
+        ReadEventCount(TS1_ID, ts1_count, node);
+        if (ts1_count[0])
+        {
+            ts_status = GetTS(0, node);
+            static const int bit[3] = {TS_CTL_HOT_RESET, TS_CTL_DISABLE, TS_CTL_LOOPBACK};
+            static const int st[3]  = {LTSSM_HOTRESET, LTSSM_DISABLED, LTSSM_LOOPBACK};
+            ResetEventCount(TS1_ID, node);
+            for (int k = 0; k < 3; k++)
+            {
+                ctl_run[k] = (ts_status.control & bit[k]) ? ctl_run[k] + ts1_count[0] : 0;
+                if (ctl_run[k] >= 2)
+                {
+                    ltssm_idle_ns[node] = 0;
+                    ltssm_dir_now[node] = false;
+                    return st[k];
+                }
+            }
+        }
+
         if (timeout-- == 0)
         {
             // openPCIE: first to Recovery.RcvrLock, then Detect (4.2.6.4.4);
@@ -1171,178 +1302,350 @@ static int Recovery (const int gen, const int target_state, const int node)
 }
 
 // -------------------------------------------------------------------------
+// LinkDown()
+//
+// openPCIE: LinkUp goes 0 (4.2.6): the Data Link Layer to DL_Inactive, its
+// retry buffer and flow control reset (3.2.1, ResetDll()), the monitor told
+// (SetLinkDownMonitor()). Once only, until LinkUp again
+//
+// -------------------------------------------------------------------------
+
+static void LinkDown(const int node)
+{
+    if (!ltssm_link_up[node])
+    {
+        return;
+    }
+    ltssm_link_up[node] = false;
+    ltssm_downs[node]++;
+    if (!ltssm_disable_disp_state[node]) VPrint("---> LinkUp = 0 (node %d)\n", node);
+    ResetDll(node);
+    if (ltssm_down_cb[node] != NULL)
+    {
+        ltssm_down_cb[node](node, ltssm_down_usr[node]);
+    }
+}
+
+// -------------------------------------------------------------------------
+// WaitEios()
+//
+// openPCIE: electrically idle, watching for the partner's EIOS for up to 'ns'
+// of link time; true once one came (since the IDL count was last reset)
+//
+// -------------------------------------------------------------------------
+
+static bool WaitEios(const uint64_t ns, const int node)
+{
+    uint32_t idl_count[MAX_LINK_WIDTH];
+    for (uint64_t t0 = GetLinkTimeNs(node); GetLinkTimeNs(node) - t0 < ns; )
+    {
+        ReadEventCount(IDL, idl_count, node);
+        if (idl_count[0])
+        {
+            return true;
+        }
+        SendIdle(1, node);
+    }
+    return false;
+}
+
+// openPCIE: electrically idle, the clocks to 2.5 GT/s, if not there: a PIPE
+// rate change only with the transmitter idle (pipe_mac_adapter.sv)
+static void ToGen1(const int node)
+{
+    if (ltssm_cur_gen[node] == 1)
+    {
+        return;
+    }
+    SendIdle(SPEED_EIOS_DRAIN_TICKS + 14, node);
+    LinkTimeUpdate(node);
+    VWrite(GEN2_CLK, 0, 1, node);
+    ltssm_cur_gen[node] = 1;
+}
+
+// openPCIE: idle symbols (electrically idle, if so set) for 'ns' of link time
+static void IdleFor(const uint64_t ns, const int node)
+{
+    for (uint64_t t0 = GetLinkTimeNs(node); GetLinkTimeNs(node) - t0 < ns; )
+    {
+        SendIdle(L0_POLL_TICKS, node);
+    }
+}
+
+// openPCIE: the partner out of electrical idle on any lane
+static bool RxIdleExit(const int node)
+{
+    uint32_t st = 0;
+    VRead(LINK_STATE, &st, 1, node);
+    return (st & ltssm_max_link_mask[node]) != ltssm_max_link_mask[node];
+}
+
+// -------------------------------------------------------------------------
 // Disabled()
+//
+// openPCIE: 16 TS1 with Disable Link, EIOS, electrical idle (4.2.6.9). With an
+// EIOS received: LinkUp 0. The side that directed it (the Downstream Port, an
+// upstream component in the spec's words) goes to Detect when directed: here
+// after DISABLED_IDLE_TICKS; the other when its receiver sees electrical idle
+// exit, or after 2 ms without an EIOS. Upstream waited for the EIOS, then a
+// fixed time
+//
 // -------------------------------------------------------------------------
 
 static int Disabled (const int gen, const int node)
 {
-    int i, rand_idle;
-    uint32_t idl_count[MAX_LINK_WIDTH];
+    const bool directed = ltssm_dir_now[node];
+    (void)gen;
 
-    if (!ltssm_disable_disp_state[node]) VPrint("---> Disabled (node %d)\n", node);
+    if (!ltssm_disable_disp_state[node]) VPrint("---> Disabled%s (node %d)\n", directed ? ", directed" : "", node);
 
     ResetEventCount(IDL, node);
-    // Transmit 16 TS1 OS's with disabled set
-    for (i=0; i < 16; i++)
+    for (int i = 0; i < 16; i++)
     {
-       SendTs(TS1_ID, ENABLE_LANENUMS, ltssm_linknum[node], ltssm_n_fts[node], TS_CNTL_DISABLE_LINK, gen & 0x4, node);
+        SendTsGen(TS1_ID, ENABLE_LANENUMS, ltssm_linknum[node], ltssm_n_fts[node], ltssm_ts_ctl[node] | TS_CTL_DISABLE,
+                  ltssm_rate[node], node);
     }
-
-    // Tx EIOS
     SendEios(node);
-
-    // Shut down the lanes
     VWrite(LINK_STATE, 0xffff, 1, node);
 
-    // Wait for an EIOS from unit
-    do
+    bool got = WaitEios(TIMER_2MS_NS, node);
+    LinkDown(node);
+    ToGen1(node);                               // Detect next, at 2.5 GT/s: this side's clocks now (serial)
+    if (directed)
     {
-        ReadEventCount(IDL, idl_count, node);
-        DebugVPrint("---> idl_count[0] = %d (node %d)\n", idl_count[0], node);
-        SendIdle(1, node);
-    } while (!idl_count[0]);
-
-    //Send a random amount of idles (i.e. wait for a set time---this link is electrically idle)
-    //rand_idle = (PcieRand(node) % 1000) + 25;
-    rand_idle = 100;
-
-    if (!ltssm_disable_disp_state[node]) VPrint("---> Waiting for %d ticks (node %d)\n", rand_idle, node);
-    SendIdle(rand_idle, node);
-
-    if (!ltssm_disable_disp_state[node]) VPrint("---> Leaving Disabled for Detect (node %d)\n", node);
-
+        SendIdle(DISABLED_IDLE_TICKS, node);
+    }
+    else if (got)
+    {
+        // electrical idle exit, or the partner's TS1s (a serial line shows no electrical idle)
+        uint32_t ts1_count[MAX_LINK_WIDTH];
+        ResetEventCount(TS1_ID, node);
+        do
+        {
+            SendIdle(1, node);
+            ReadEventCount(TS1_ID, ts1_count, node);
+        } while (!RxIdleExit(node) && !ts1_count[0]);
+    }
+    if (!ltssm_disable_disp_state[node]) VPrint("---> Leaving Disabled for Detect%s (node %d)\n", got ? "" : ", no EIOS", node);
     return LTSSM_DETECT;
 }
 
 // -------------------------------------------------------------------------
 // Loopback()
+//
+// openPCIE (4.2.6.10). The master (directed): TS1 with Loopback until two
+// come back with it, then LOOPBACK_ACTIVE_TS TS1 with N_FTS 1, 2, ..., which
+// the slave echoes, then EIOS and 2 ms of electrical idle, then Detect. The
+// slave (two TS1 with Loopback received): retransmits what it receives
+// (SetLoopback()) until an EIOS comes, then electrical idle for 2 ms, then
+// Detect. LinkUp is 0 from Loopback.Entry. Upstream sent TS1s of its own as
+// the slave, with no echo
+//
 // -------------------------------------------------------------------------
 
 static int Loopback (const int gen, const int node)
 {
-    int i, rand_idle;
-    TS_t ts_status;
     uint32_t count[MAX_LINK_WIDTH];
+    TS_t     ts_status;
+    const bool master = ltssm_dir_now[node];
+    (void)gen;
 
-    if (!ltssm_disable_disp_state[node]) VPrint("---> Loopback (node %d)\n", node);
+    if (!ltssm_disable_disp_state[node]) VPrint("---> Loopback Entry, %s (node %d)\n", master ? "master" : "slave", node);
+    LinkDown(node);
 
-    // ---- Loopback.Entry ----
-
-    ResetEventCount(TS1_ID, node);
-
-    // Transmit TS1s OS's with loopback set until a TS1 with loopback set is received
-    do
+    if (master)
     {
-        SendTs(TS1_ID, ENABLE_LANENUMS, ltssm_linknum[node], ltssm_n_fts[node], TS_CTL_LOOPBACK, gen & 0x4, node);
-        ReadEventCount(TS1_ID, count, node);
-        ts_status = GetTS(0, node);
-        if (!ltssm_disable_disp_state[node]) VPrint("count[0] = %x ts_status.control = %x\n", count[0], ts_status.control);
-    } while (count[0] == 0 || !(ts_status.control & TS_CNTL_LOOPBACK));
-
-    // ---- Loopback.Active ----
-    if (!ltssm_disable_disp_state[node]) VPrint("---> Loopback.Active (node %d)\n", node);
-
-    // Stay in Loopback.Active for a while
-    for (i = 0; i < 64; i++)
-    {
-        SendTs(TS1_ID, ENABLE_LANENUMS, ltssm_linknum[node], ltssm_n_fts[node], TS_CTL_LOOPBACK, gen & 0x4, node);
+        // Loopback.Entry: until two TS1 with Loopback come back (100 ms at most: 1 ms here)
+        int run = 0;
+        ResetEventCount(TS1_ID, node);
+        for (int i = 0; run < 2 && i < 1000 * SYMCLK_TICKS_PER_US(2) / TS_TICKS; i++)
+        {
+            SendTsGen(TS1_ID, ENABLE_LANENUMS, ltssm_linknum[node], ltssm_n_fts[node], ltssm_ts_ctl[node] | TS_CTL_LOOPBACK,
+                      ltssm_rate[node], node);
+            ReadEventCount(TS1_ID, count, node);
+            if (count[0])
+            {
+                ts_status = GetTS(0, node);
+                run       = (ts_status.control & TS_CTL_LOOPBACK) ? run + count[0] : 0;
+                ResetEventCount(TS1_ID, node);
+            }
+        }
+        // Loopback.Active: the test pattern, TS1s numbered by their N_FTS
+        if (!ltssm_disable_disp_state[node]) VPrint("---> Loopback Active, master%s (node %d)\n", run < 2 ? ": no echo" : "", node);
+        ltssm_loopback_ts[node] = 0;
+        for (int i = 1; run >= 2 && i <= LOOPBACK_ACTIVE_TS; i++)
+        {
+            SendTsGen(TS1_ID, ENABLE_LANENUMS, ltssm_linknum[node], i, ltssm_ts_ctl[node] | TS_CTL_LOOPBACK, ltssm_rate[node], node);
+            ltssm_loopback_ts[node]++;
+        }
+        // ... and the slave's echo of the last ones
+        for (int i = 0; i < 4; i++)
+        {
+            SendTsGen(TS1_ID, ENABLE_LANENUMS, ltssm_linknum[node], ltssm_n_fts[node], ltssm_ts_ctl[node] | TS_CTL_LOOPBACK,
+                      ltssm_rate[node], node);
+        }
+        // Loopback.Exit
+        if (!ltssm_disable_disp_state[node]) VPrint("---> Loopback Exit, master (node %d)\n", node);
+        SendEios(node);
+        VWrite(LINK_STATE, 0xffff, 1, node);
+        IdleFor(TIMER_2MS_NS, node);
     }
-
-    // ---- Loopback.Exit ----
-
-    if (!ltssm_disable_disp_state[node]) VPrint("---> Loopback.Exit (node %d)\n", node);
-    ResetEventCount(IDL, node);
-
-    // Send and Electrical Idle
-    SendEios(node);
-
-    // Shut down the lanes
-    VWrite(LINK_STATE, 0xffff, 1, node);
-
-    // Wait for the idle to be returned
-    do
+    else
     {
-        ReadEventCount(IDL, count, node);
-        DebugVPrint("---> count[0] = %d (node %d)\n", count[0], node);
-        SendIdle(1, node);
-    } while (!count[0]);
-
-    //Send a random amount of idles (i.e. wait for a set time---this link is electrically idle)
-    //rand_idle = (PcieRand(node) % 1000) + 25;
-    rand_idle = 1000;
-
-    if (!ltssm_disable_disp_state[node]) VPrint("---> Waiting for %d ticks (node %d)\n", rand_idle, node);
-    SendIdle(rand_idle, node);
-
-    if (!ltssm_disable_disp_state[node]) VPrint("---> Leaving Loopback for Detect (node %d)\n", node);
-
+        // Loopback.Active: echo until an EIOS (2.5 GT/s: one is enough), then
+        // what came before the idle, a few symbols
+        if (!ltssm_disable_disp_state[node]) VPrint("---> Loopback Active, slave (node %d)\n", node);
+        SetTxDisabled(node);
+        SetLoopback(true, node);
+        ResetEventCount(IDL, node);
+        do
+        {
+            SendIdle(1, node);
+            ReadEventCount(IDL, count, node);
+        } while (!count[0]);
+        SendIdle(8, node);
+        SetLoopback(false, node);
+        if (!ltssm_disable_disp_state[node]) VPrint("---> Loopback Exit, slave (node %d)\n", node);
+        VWrite(LINK_STATE, 0xffff, 1, node);
+        IdleFor(TIMER_2MS_NS, node);
+    }
     return LTSSM_DETECT;
 }
 
 // -------------------------------------------------------------------------
 // HotReset()
+//
+// openPCIE (4.2.6.11): TS1 with Hot Reset and the Link and Lane numbers. The
+// side that directed it goes to Detect once two such come back, or after 2 ms;
+// the other (LinkUp 0 at once) after 2 ms without two in a row. Upstream sent
+// two TS1 and went to Detect
+//
 // -------------------------------------------------------------------------
 
-static int HotReset (const int HotResetTO, const int gen, const int node)
+static int HotReset (const int gen, const int node)
 {
-    int loops = HotResetTO;
-    int i;
+    uint32_t ts1_count[MAX_LINK_WIDTH];
+    TS_t     ts_status;
+    const bool directed = ltssm_dir_now[node];
+    int      run  = 0;
+    uint64_t last = GetLinkTimeNs(node);
+    (void)gen;
 
-    if (loops < 2)
+    if (!ltssm_disable_disp_state[node]) VPrint("---> Hot Reset%s (node %d)\n", directed ? ", directed" : "", node);
+    if (!directed)
     {
-       loops = 2;
+        LinkDown(node);
     }
-
-    for (i=0; i < loops; i++)
+    ResetEventCount(TS1_ID, node);
+    while (GetLinkTimeNs(node) - last < TIMER_2MS_NS)
     {
-        SendTs(TS1_ID, 0, ltssm_linknum[node], ltssm_n_fts[node], TS_CNTL_HOT_RESET, gen & 0x4, node);
+        SendTsGen(TS1_ID, ENABLE_LANENUMS, ltssm_linknum[node], ltssm_n_fts[node], ltssm_ts_ctl[node] | TS_CTL_HOT_RESET,
+                  ltssm_rate[node], node);
+        ReadEventCount(TS1_ID, ts1_count, node);
+        if (ts1_count[0])
+        {
+            ts_status = GetTS(0, node);
+            run       = ((ts_status.control & TS_CTL_HOT_RESET) && ts_status.linknum == ltssm_linknum[node]) ? run + ts1_count[0] : 0;
+            ResetEventCount(TS1_ID, node);
+        }
+        if (run >= 2)
+        {
+            if (directed)
+            {
+                break;
+            }
+            last = GetLinkTimeNs(node);     // the 2 ms again
+            run  = 0;
+        }
     }
-
+    LinkDown(node);
+    if (!ltssm_disable_disp_state[node]) VPrint("---> Leaving Hot Reset for Detect (node %d)\n", node);
     return LTSSM_DETECT;
 }
 
 // -------------------------------------------------------------------------
-// L1()
+// LinkEnterLow()
+//
+// openPCIE: L1 or L2 (L2/L3 Ready), on the PM handshake's end (5.3.2.1,
+// 5.3.2.3): TLPs and DLLPs held, EIOS, electrical idle; LinkIdle() rests
+// there until the partner leaves electrical idle (or, from L1, a TLP waits or
+// RetrainLink(); from L2 a Root Port's RetrainLink(): power back), then
+// Recovery (L1, 4.2.6.7.2) or Detect (L2, 4.2.6.8.1). Time there is not L0
+// time (GetLinkRecoveryNs()). Upstream had L1 and L2 for a fixed time only
+//
 // -------------------------------------------------------------------------
 
-static int L1 (const int time_in_l1_param, const int node)
+static void LinkEnterLow(const int state, const int node)
 {
-    int time_in_l1 = time_in_l1_param;
-
-    if (time_in_l1 < 30)
-    {
-        time_in_l1 = 30;
-    }
-
-    // Shut down the lanes
+    SetTxDisabled(node);
+    SendEios(node);
+    SendIdle(EIOS_DRAIN_TICKS, node);   // the EIOS through a PHY's pipeline before TxElecIdle (oCP IFACE=phy lost it)
     VWrite(LINK_STATE, 0xffff, 1, node);
-
-    // Stay in L1 state for a minimum amount of time
-    SendIdle(time_in_l1, node);
-
-    return LTSSM_RECOVERY;
+    if (!ltssm_disable_disp_state[node]) VPrint("---> %s (node %d)\n", state == LTSSM_L1 ? "L1" : "L2 (L2/L3 Ready)", node);
+    ltssm_recovery_from[node]  = GetLinkTimeNs(node);
+    ltssm_recovery_tfrom[node] = GetCycleCount(node);
+    ltssm_in_recovery[node]    = true;
+    ltssm_rest[node]           = state;
+    ltssm_rest_idle[node]      = false;
+    ltssm_cur[node]            = state;
+    ResetEventCount(TS1_ID, node);
+    ResetEventCount(TS2_ID, node);
+    // L2/L3 Ready ends in Detect, at 2.5 GT/s: each side's clocks there now (a
+    // serial line's do not follow the partner's: 4.2.6.1)
+    if (state == LTSSM_L2)
+    {
+        ToGen1(node);
+    }
 }
 
 // -------------------------------------------------------------------------
-// L2()
+// PmRespond()
+//
+// openPCIE: a Downstream Port's side of a PM handshake (5.3.2.1 steps 6-10,
+// 5.3.2.3), from LinkIdle(): on the partner's PM_Enter_L1 or PM_Enter_L23, new
+// TLPs held, its own TLPs Acked first (replays go on), then PM_Request_Ack, one
+// after another, until the partner's EIOS; then L1, or L2 (L2/L3 Ready).
+// Without an EIOS within PM_ACK_MAX_TICKS the TLPs go again, L0
+//
 // -------------------------------------------------------------------------
 
-static int L2 (const int time_in_l2_param, const int node)
+#define PM_ACK_MAX_TICKS             (20 * SYMCLK_TICKS_PER_US(2))
+static uint32_t ltssm_pm_seen        [VP_MAX_NODES][2];
+
+static void PmRespond(const int node)
 {
-    int time_in_l2 = time_in_l2_param;
-
-    if (time_in_l2 < 10)
+    uint32_t l1  = GetPmRx(DL_PM_ENTER_L1, node), l23 = GetPmRx(DL_PM_ENTER_L23, node);
+    bool     to2 = l23 != ltssm_pm_seen[node][1];
+    uint32_t idl_count[MAX_LINK_WIDTH];
+    if (l1 == ltssm_pm_seen[node][0] && !to2)
     {
-        time_in_l2 = 10;
+        return;
     }
-
-    // Shut down the lanes
-    VWrite(LINK_STATE, 0xffff, 1, node);
-
-    // Stay in L2 state for a minimum amount of time
-    SendIdle(time_in_l2, node);
-
-    return LTSSM_DETECT;
+    ltssm_pm_seen[node][0] = l1;
+    ltssm_pm_seen[node][1] = l23;
+    if (!ltssm_disable_disp_state[node]) VPrint("---> PM_Enter_%s received: PM_Request_Ack (node %d)\n", to2 ? "L23" : "L1", node);
+    SetTlpHold(true, node);
+    int t = 0;
+    for (; !GetTxIdle(node) && t < PM_ACK_MAX_TICKS; t++)
+    {
+        SendIdle(1, node);
+    }
+    ResetEventCount(IDL, node);
+    const bool was_out = RxIdleExit(node);    // (a serial line shows electrical idle never: false)
+    for (; t < PM_ACK_MAX_TICKS; t += 4)
+    {
+        SendPM(DL_PM_REQ_ACK, false, node);
+        ReadEventCount(IDL, idl_count, node);
+        if (idl_count[0] || (was_out && !RxIdleExit(node)))   // its EIOS, or its lanes gone electrically idle (5.3.2.1 step 10)
+        {
+            LinkEnterLow(to2 ? LTSSM_L2 : LTSSM_L1, node);
+            ltssm_pm_seen[node][0] = GetPmRx(DL_PM_ENTER_L1, node);   // those sent meanwhile: answered
+            ltssm_pm_seen[node][1] = GetPmRx(DL_PM_ENTER_L23, node);
+            return;
+        }
+    }
+    if (!ltssm_disable_disp_state[node]) VPrint("---> PM_Request_Ack: no EIOS from the partner, L0 (node %d)\n", node);
+    SetTlpHold(false, node);
 }
 
 // -------------------------------------------------------------------------
@@ -1383,17 +1686,10 @@ static int LinkState (const int ltssm_state, const int target_state, const int l
         break;
 
     case LTSSM_HOTRESET:
-        return HotReset(LTSSM_SET_MINIMUM, gen, node);
+        return HotReset(gen, node);
         break;
 
-    case LTSSM_L1:
-        return L1(LTSSM_SET_MINIMUM, node);
-        break;
-
-    case LTSSM_L2:
-        return L2(LTSSM_SET_MINIMUM, node);
-        break;
-
+    // openPCIE: L1 and L2 are LinkIdle()'s resting states (LinkEnterL1/L2())
     case LTSSM_RECOVERY:
         return Recovery(gen, target_state, node);
         break;
@@ -1450,9 +1746,45 @@ void LinkIdle(const int ticks, const int node)
 
     while (left > 0)
     {
-        // Look before sending, so that nothing more goes out once the partner is in Recovery
-        if (!ltssm_speed_req[node] && !ltssm_retrain_req[node])
+        int start = LTSSM_RECOVERY;
+
+        // openPCIE: resting in L1 or L2 (LinkEnterL1/L2()): electrically idle until
+        // the partner leaves electrical idle, after it was seen idle (4.2.6.7.2,
+        // 4.2.6.8.1); from L1 also for a TLP of ours or RetrainLink(), from L2
+        // for a Root Port's RetrainLink() (power back: Detect)
+        if (ltssm_rest[node] != LTSSM_L0)
         {
+            bool out  = RxIdleExit(node);
+            bool want = ltssm_retrain_req[node] || ltssm_speed_req[node] ||
+                        ((ltssm_rest[node] == LTSSM_L1 || ltssm_profile[node] == LTSSM_PROFILE_ARTIX7_RC) && GetTxTlpQueued(node));
+            ReadEventCount(TS1_ID, ts1_count, node);   // or its TS1/TS2 (a serial line shows no electrical idle)
+            ReadEventCount(TS2_ID, ts2_count, node);
+            ltssm_rest_idle[node] |= !out;
+            if (!(out && ltssm_rest_idle[node]) && !want && !ts1_count[0] && !ts2_count[0])
+            {
+                n = (left < L0_POLL_TICKS) ? left : L0_POLL_TICKS;
+                SendIdle(n, node);
+                left -= n;
+                continue;
+            }
+            if (!ltssm_disable_disp_state[node]) VPrint("---> Leaving %s%s (node %d)\n", ltssm_rest[node] == LTSSM_L1 ? "L1" : "L2",
+                                                        want ? ", directed" : ": the partner out of electrical idle", node);
+            start                  = (ltssm_rest[node] == LTSSM_L1) ? LTSSM_RECOVERY : LTSSM_DETECT;
+            ltssm_rest[node]       = LTSSM_L0;
+            ltssm_retrain_req[node] = false;
+        }
+        // Look before sending, so that nothing more goes out once the partner is in Recovery
+        else if (!ltssm_speed_req[node] && !ltssm_retrain_req[node])
+        {
+            // openPCIE: a Downstream Port answers a PM handshake (PmRespond())
+            if (ltssm_profile[node] == LTSSM_PROFILE_ARTIX7_RC)
+            {
+                PmRespond(node);
+                if (ltssm_rest[node] != LTSSM_L0)
+                {
+                    continue;
+                }
+            }
             ReadEventCount(TS1_ID, ts1_count, node);
             ReadEventCount(TS2_ID, ts2_count, node);
             if (!ts1_count[0] && !ts2_count[0])
@@ -1464,13 +1796,16 @@ void LinkIdle(const int ticks, const int node)
             }
         }
 
-        uint64_t recovery_start = GetLinkTimeNs(node);
-        uint32_t recovery_tick  = GetCycleCount(node);
-        ltssm_recovery_from[node]  = recovery_start;
-        ltssm_recovery_tfrom[node] = recovery_tick;
-        ltssm_in_recovery[node]   = true;
+        // the time out of L0 counts from here, or from L1/L2 entry (LinkEnterLow())
+        if (!ltssm_in_recovery[node])
+        {
+            ltssm_recovery_from[node]  = GetLinkTimeNs(node);
+            ltssm_recovery_tfrom[node] = GetCycleCount(node);
+            ltssm_in_recovery[node]    = true;
+        }
+        uint32_t downs = ltssm_downs[node];
 
-        ltssm_state = LTSSM_RECOVERY;
+        ltssm_state = start;
         do
         {
             ltssm_state = LinkState(ltssm_state, LTSSM_L0, ltssm_max_link_width[node], ltssm_rate[node], node);
@@ -1478,9 +1813,21 @@ void LinkIdle(const int ticks, const int node)
         ltssm_cur[node]   = LTSSM_L0;
         ltssm_l0_ns[node] = GetLinkTimeNs(node);
 
-        ltssm_recovery_ns[node]    += GetLinkTimeNs(node) - recovery_start;
-        ltssm_recovery_ticks[node] += GetCycleCount(node) - recovery_tick;
+        ltssm_recovery_ns[node]    += GetLinkTimeNs(node) - ltssm_recovery_from[node];
+        ltssm_recovery_ticks[node] += GetCycleCount(node) - ltssm_recovery_tfrom[node];
         ltssm_in_recovery[node]     = false;
+        SetTlpHold(false, node);    // openPCIE: held since a PM handshake (5.3.2.1)
+
+        // openPCIE: LinkUp came back after it was lost: flow control again (3.3.1)
+        if (downs != ltssm_downs[node])
+        {
+            if (!ltssm_disable_disp_state[node]) VPrint("---> LinkUp = 1 again: flow control initialised again (node %d)\n", node);
+            if (ltssm_profile[node] == LTSSM_PROFILE_ARTIX7_RC)
+            {
+                SendIdle(A7RC_REINIT_FC_TICKS, node);   // as after its first training (VUserMain2.cpp)
+            }
+            InitFc(node);
+        }
     }
 }
 
@@ -1664,6 +2011,79 @@ void SetLtssmLockBreak(const int node)
 uint64_t GetLtssmLockToNs(const int node)
 {
     return ltssm_lock_to_ns[node];
+}
+
+// -------------------------------------------------------------------------
+// Link down, directed states, power states (openPCIE)
+//
+// SetLinkDownMonitor(): 'cb' is called as LinkUp goes 0 (after ResetDll());
+// GetLinkDowns() counts those. HotResetLink(), DisableLink(), LoopbackLink():
+// the next LinkIdle() takes the link through Recovery to that state, directed
+// (a Downstream Port's: 4.2.6.4.4), then on through Detect, back to L0 and
+// flow control. LinkEnterL1/L2(): the end of a PM handshake (5.3.2). Tx_L0s:
+// LinkTxL0s(). SetLtssmDetectHold(): the next Detect idle for 'us' first
+//
+// -------------------------------------------------------------------------
+
+void SetLinkDownMonitor(const link_down_cb_t cb, void *usrptr, const int node)
+{
+    ltssm_down_cb[node]  = cb;
+    ltssm_down_usr[node] = usrptr;
+}
+
+uint32_t GetLinkDowns(const int node)
+{
+    return ltssm_downs[node];
+}
+
+void HotResetLink(const int node)
+{
+    ltssm_directed[node]    = LTSSM_HOTRESET;
+    ltssm_retrain_req[node] = true;
+}
+
+void DisableLink(const int node)
+{
+    ltssm_directed[node]    = LTSSM_DISABLED;
+    ltssm_retrain_req[node] = true;
+}
+
+void LoopbackLink(const int node)
+{
+    ltssm_directed[node]    = LTSSM_LOOPBACK;
+    ltssm_retrain_req[node] = true;
+}
+
+void LinkEnterL1(const int node)
+{
+    LinkEnterLow(LTSSM_L1, node);
+}
+
+void LinkEnterL2(const int node)
+{
+    LinkEnterLow(LTSSM_L2, node);
+}
+
+void LinkTxL0s(const int ticks, const int node)
+{
+    ltssm_cur[node] = LTSSM_L0s;
+    TxL0s(LTSSM_L0, ltssm_max_link_mask[node], ticks, node);
+    ltssm_cur[node] = LTSSM_L0;
+}
+
+void SetLtssmDetectHold(const int us, const int node)
+{
+    ltssm_detect_hold[node] = us;
+}
+
+uint32_t GetLtssmLoopbackTs(const int node)
+{
+    return ltssm_loopback_ts[node];
+}
+
+uint64_t GetLtssmComplianceNs(const int node)
+{
+    return ltssm_compliance_ns[node];
 }
 
 // -------------------------------------------------------------------------

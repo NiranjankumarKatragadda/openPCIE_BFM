@@ -322,7 +322,7 @@
      this->dlfsr = DEFAULTLFSRVALUE;
 --- a/src/pcie.h
 +++ b/src/pcie.h
-@@ -178,6 +178,44 @@
+@@ -178,6 +178,53 @@
  #define MAX_RAW_PKT_SIZE                  4125
  #define NULLACK                           9999
  
@@ -345,6 +345,13 @@
 +#define FAULT_RX_FRAME_NO_NAK             0x2000 // a TLP with a framing error dropped without a Nak (3.5.3.1)
 +#define FAULT_RX_MALFORMED_OK             0x4000 // an endpoint takes a TLP of an undefined Type, or over Max_Payload_Size, as good (2.2.2, 2.3)
 +#define FAULT_RX_UR_STATE_OK              0x8000 // an endpoint completes memory requests with Memory Space Enable 0 or in D3hot (7.5.1.1, 5.3.1.4.1)
++#define FAULT_RX_MSG_TC_OK                0x01000000 // an endpoint takes a PM or Error Message on TC 1-7 as good (2.2.8.2, 2.2.8.3: Malformed)
++#define FAULT_RX_RSVD_STRICT              0x02000000 // an endpoint drops a request with reserved header bits set as Malformed (2.3: ignored)
++#define FAULT_RX_DLLP_RSVD_STRICT         0x04000000 // an Ack or Nak with reserved bits set dropped (3.4.1: ignored)
++#define FAULT_RX_CFG_DEV0_ONLY            0x08000000 // a Type 0 Configuration Request to a Device Number but 0: UR (7.3.1: answered)
++#define FAULT_DLL_KEEP                    0x20000000 // a link down keeps the retry buffer and the sequence numbers (3.2.1: discarded, reset)
++// openPCIE: one-shot, from the RC model
++#define FAULT_TX_ACK_RSVD                 0x10000000 // the next Ack goes with its reserved bits set (3.4.1)
 +
 +// openPCIE: ordered set events of SetOsMonitor() besides the received ones, and
 +// ReadEventCount()'s count of the first: an ordered set cut short (a TS of
@@ -352,6 +359,8 @@
 +// symbol outside any ordered set or packet, right after an ordered set
 +#define OS_CUT                            0x400
 +#define OS_STRAY                          0x401
++// openPCIE: the compliance pattern, COM D21.5 COM D10.2 (4.2.8), received
++#define OS_COMPLIANCE                     0x402
 +
 +// openPCIE: the replay timer, in symbol times: the Max_Payload_Size 128
 +// values of 3.5.2.1, x1 and x4 (Tables 3-4/3-5)
@@ -367,7 +376,7 @@
  #define FC_POST                           0
  #define FC_NONPOST                        1
  #define FC_CMPL                           2
-@@ -331,6 +369,9 @@
+@@ -331,6 +378,9 @@
  }
  
  #define GET_DLLP_SEQ(_PKT) ((((_PKT)[DLLP_SEQ_OFFSET] & LO_NIBBLE_MASK) << 8) | ((_PKT)[DLLP_SEQ_OFFSET+1]))
@@ -377,7 +386,7 @@
  
  #define GET_TLP_TYPE(_PKT)    ((_PKT)[TLP_TYPE_BYTE_OFFSET] & BYTE_MASK)
  #define GET_TLP_LENGTH_RAW(_PKT)  ((((_PKT)[TLP_LENGTH_OFFSET] & 0x3) << 8) | ((_PKT)[TLP_LENGTH_OFFSET+1] & BYTE_MASK))
-@@ -396,6 +437,11 @@
+@@ -396,6 +446,11 @@
  typedef void (*callback_t)(pPkt_t, int, void *);
  typedef void (*os_callback_t)(int, int, pTS_t, void *);
  
@@ -389,7 +398,7 @@
  enum config_e {
      CONFIG_FC_HDR_RATE                         = 0,
      CONFIG_FC_DATA_RATE,
-@@ -556,6 +602,19 @@
+@@ -556,6 +611,19 @@
  EXTERN void       WaitForCompletionN      (const uint32_t count,          const int node);
  EXTERN void       InitialisePcie          (const callback_t    cb_func, void *usrptr, const int node);
  EXTERN void       RegisterOsCallback      (const os_callback_t cb_func, const int node);
@@ -409,7 +418,7 @@
  EXTERN uint32_t   GetCycleCount           (const int node);
  EXTERN void       ConfigurePcie           (const config_t type, const int value, const int node);
  
-@@ -569,6 +628,20 @@
+@@ -569,6 +637,28 @@
  EXTERN void       PcieSeed                (const uint32_t seed, const int node);
  EXTERN void       SetTxEnabled            (const int      node);
  EXTERN void       SetTxDisabled           (const int      node);
@@ -427,6 +436,14 @@
 +EXTERN void       GetTsShort              (uint32_t *cut, uint32_t *run8, const int node);       // openPCIE: ... when the last cut one went, and its 8th whole one after (GetCycleCount())
 +EXTERN void       SendDuplicate           (const int      node);
 +EXTERN uint32_t   GetCompleterId          (const int      node);
++// openPCIE: LinkUp lost (3.2.1): the Data Link Layer to DL_Inactive, its retry
++// buffer, queue, sequence numbers and flow control reset; InitFc() again
++EXTERN void       ResetDll                (const int      node);
++EXTERN uint32_t   GetPmRx                 (const int      type,  const int node);   // openPCIE: PM DLLPs of 'type' (DL_PM_*) received
++EXTERN bool       GetTxTlpQueued          (const int      node);   // openPCIE: a TLP waits to go out the first time
++EXTERN void       SetTlpHold              (const bool     on,    const int node);   // openPCIE: no new TLP goes out (DLLPs and replays do): a PM handshake (5.3.2.1)
++EXTERN void       SetLoopback             (const bool     on,    const int node);   // openPCIE: with the transmitter disabled, it echoes the receiver (4.2.6.10.2)
++EXTERN void       SendCompliance          (const int      n,     const int node);   // openPCIE: n compliance patterns on every lane (4.2.8)
  EXTERN void       getPcieVersionString    (char*          sbuf, const int bufsize);
  EXTERN void       SelectGen1Clock         (const int      node);
  EXTERN void       SelectGen2Clock         (const int      node);
@@ -441,7 +458,15 @@
  } LinkEventCount_t, *pLinkEventCount_t;
  
  ////////////////////////
-@@ -224,6 +226,8 @@
+@@ -196,6 +198,7 @@
+     uint32_t     fc_init_count         [NUM_VIRTUAL_CHANNELS];
+     uint32_t     fc_state              [NUM_VIRTUAL_CHANNELS];
+     uint32_t     rx_fc_state           [NUM_VIRTUAL_CHANNELS];
++    bool         reinit;               // openPCIE: initialised again after a link down (ResetDll()): FI2 as the Artix-7 RC's
+ 
+ } FlowControl_t, *pFlowControl_t;
+ 
+@@ -224,6 +227,8 @@
  
      // AckNak state
      pPkt_t           ack_to_send_p;
@@ -450,7 +475,7 @@
      pPkt_t           nak_to_send_p;
      int              curr_ack;
      int              curr_nak;
-@@ -248,6 +252,29 @@
+@@ -248,6 +253,29 @@
  
      // Input OS State
      os_callback_t    vuser_os_cb;
@@ -480,7 +505,7 @@
  
      // Ordered set and Training sequence reception state
      LinkEventCount_t linkevent;
-@@ -261,6 +288,41 @@
+@@ -261,6 +289,46 @@
      bool             draining_queue;
      bool             tx_disabled;
  
@@ -518,11 +543,16 @@
 +    int              skp_len;                     // openPCIE: SetSkpLen(): SKP symbols in an SKP Ordered Set (0: 3)
 +    int              ts_short_every, ts_short_n, ts_short_cnt, ts_run;   // openPCIE: SetTsShort()
 +    uint32_t         ts_short_tick, ts_run8_tick;                     // ... GetTsShort()
++    uint32_t         pm_rx[5];                    // openPCIE: PM DLLPs received, DL_PM_ENTER_L1 to DL_PM_REQ_ACK (GetPmRx())
++    bool             tlp_hold;                    // openPCIE: SetTlpHold(): no new TLP goes out (a PM handshake, 5.3.2.1)
++    bool             loopback;                    // openPCIE: SetLoopback(): the transmitter echoes the receiver
++    PktData_t        last_rx[MAX_LINK_WIDTH];     // ... the last symbol received, per lane
++    uint64_t         cp_hist[MAX_LINK_WIDTH];     // openPCIE: the last 4 symbols received, per lane (OS_COMPLIANCE)
 +
  } PcieModelState_t, *pPcieModelState_t;
  
  // -------------------------------------------------------------------------
-@@ -287,6 +349,7 @@
+@@ -287,6 +355,7 @@
  void        AddPktToQueue        (const pPcieModelState_t const state, const pPkt_t const packet);
  void        AddPktToQueueDelay   (const pPcieModelState_t const state, const pPkt_t const packet);
  void        ExtractPhyInput      (const pPcieModelState_t const state, const uint32_t* const rawlinkin);
@@ -779,23 +809,26 @@
  void SendPacket(const int node)
  {
      int lanes = 0, idx = 0;
-@@ -84,40 +280,33 @@
+@@ -84,40 +280,36 @@
  
      this->draining_queue = true;
  
 -    // If we have outstanding Acks, clear the head of the queue for the
 -    // acknowledged packets
 -    if (!usrconf->DisableAck)
+-    {
+-        // Service received  acknowledges
+-
+-        if (this->curr_ack != NULLACK)
 +    // openPCIE: while the transmitter is disabled (SetTxDisabled), send one
 +    // stripe of logical idle and keep the queue, Acks and Naks for later.
 +    // A SKP Ordered Set due goes first: Recovery.Idle may last its 2 ms
 +    // timeout (4.2.7.1)
 +    if (this->tx_disabled)
-     {
--        // Service received  acknowledges
--
--        if (this->curr_ack != NULLACK)
-+        while (this->SkipScheduled && !usrconf->DisableSkips)
++    {
++        // openPCIE: a loopback slave (SetLoopback()) sends no SKP of its own: it
++        // echoes the receiver (4.2.6.10.2)
++        while (this->SkipScheduled && !usrconf->DisableSkips && !this->loopback)
          {
 -            while ((this->head_p != NULL && this->head_p != this->send_p) &&
 -                   ((this->head_p->seq != DLLP_SEQ_ID && this->head_p->seq <= this->curr_ack) ||
@@ -816,6 +849,7 @@
 -
 -        // If we have received a NAK, reset the send pointer to the NAK'ed packet
 -        if (this->curr_nak != NULLACK)
++        this->SkipScheduled = this->loopback ? 0 : this->SkipScheduled;
 +        for (lanes = 0; lanes < this->LinkWidth; lanes++)
          {
 -            this->send_p = this->head_p;
@@ -824,7 +858,7 @@
 -                this->send_p = this->send_p->NextPkt;
 -            }
 -            this->curr_nak = NULLACK;
-+            LinkOut[lanes] = 0;
++            LinkOut[lanes] = this->loopback ? this->last_rx[lanes] : 0;
 +            code           = Encode(LinkOut[lanes], usrconf->DisableScrambling, usrconf->Disable8b10b, lanes, this->LinkWidth, node);
 +            LinkIn[lanes]  = (uint32_t)VWrite(LINKADDR0+PHYS_LANE(this, lanes), code, lanes != this->LinkWidth-1, node);
          }
@@ -842,7 +876,7 @@
  
          // If we've ACk/NAKs to send, insert to front of send list
          if (this->nak_to_send_p != NULL && ((GetCycleCount(node) - this->nak_to_send_p->TimeStamp) > usrconf->AckRate))
-@@ -163,13 +352,57 @@
+@@ -163,13 +355,57 @@
      }
  
      // Main output packet loop
@@ -867,7 +901,7 @@
 +                {
 +                    unacked += tmp_p->seq != DLLP_SEQ_ID;
 +                }
-+                hold = unacked >= 2048;
++                hold = unacked >= 2048 || this->tlp_hold;   // openPCIE: SetTlpHold() too
 +            }
 +            // openPCIE: an endpoint got the partner's TS1 in L0: it went to
 +            // Recovery (4.2.6.5), so no new TLP starts; LinkIdle() follows it
@@ -901,7 +935,7 @@
              {
                  sdp_output = (this->send_p->data[idx] == SDP);
              }
-@@ -180,20 +413,124 @@
+@@ -180,20 +416,124 @@
                  LinkOut[lanes] = PAD;
              }
              // If nothing to send (and not padding), output IDLE
@@ -1029,7 +1063,7 @@
  
              // Last lane
              if (lanes == (this->LinkWidth-1))
-@@ -222,7 +559,22 @@
+@@ -222,7 +562,22 @@
              // At end of packet move to next unless padding
              if (this->send_p)
              {
@@ -1053,7 +1087,7 @@
                  {
                      // At the end of the packet output DLLP/TLP to display
                      if (this->send_p->data[0] == SDP)
-@@ -233,16 +585,110 @@
+@@ -233,16 +588,110 @@
                      {
                          DispTl(this, this->send_p, false);
                      }
@@ -1165,7 +1199,7 @@
  
      // If acknowledges disabled, then delete all the packets
      // on the queue---the user code is responsible for retries
-@@ -271,6 +717,23 @@
+@@ -271,6 +720,23 @@
  }
  
  // -------------------------------------------------------------------------
@@ -1189,7 +1223,7 @@
  // MemWrite()
  //
  // User request to send a memory write packet. Address, length (in bytes), tag
-@@ -354,13 +817,11 @@
+@@ -354,13 +820,11 @@
      packet->seq = this->seq;
      packet->Retry = 0;
  
@@ -1204,7 +1238,7 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_POST],
                               this->flwcntl.FlowCntlDataCredits[0][FC_POST],
-@@ -372,6 +833,7 @@
+@@ -372,6 +836,7 @@
          }
      }
  
@@ -1212,7 +1246,7 @@
      AddPktToQueue(this, packet);
  
      if (!this->usrconf.DisableFc)
-@@ -477,12 +939,11 @@
+@@ -477,12 +942,11 @@
      packet->seq = this->seq;
      packet->Retry = 0;
  
@@ -1226,7 +1260,7 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_NONPOST],
                               this->flwcntl.FlowCntlDataCredits[0][FC_NONPOST],
-@@ -494,6 +955,7 @@
+@@ -494,6 +958,7 @@
          }
      }
  
@@ -1234,7 +1268,7 @@
      AddPktToQueue(this, packet);
  
      if (!this->usrconf.DisableFc)
-@@ -628,6 +1090,8 @@
+@@ -628,6 +1093,8 @@
      SET_CPL_CID(cid, pkt_p);
      SET_CPL_RID(rid, pkt_p);
      SET_CPL_STATUS(status, pkt_p);
@@ -1243,7 +1277,7 @@
      SET_CPL_BYTE_COUNT(status ? 4 : CalcByteCount(rlength, fbe, lbe), pkt_p);
      SET_CPL_LOW_ADDR(status ? 0 : (addr | CalcLoAddr(fbe)) & 0x7f, pkt_p);
      SET_DLLP_SEQ(this->seq, pkt_p);
-@@ -658,7 +1122,7 @@
+@@ -658,7 +1125,7 @@
  
      if (!this->usrconf.DisableFc)
      {
@@ -1252,7 +1286,7 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_CMPL],
                               this->flwcntl.FlowCntlDataCredits[0][FC_CMPL],
-@@ -670,6 +1134,7 @@
+@@ -670,6 +1137,7 @@
          }
      }
  
@@ -1260,7 +1294,7 @@
      if (delay)
      {
          AddPktToQueueDelay(this, packet);
-@@ -685,8 +1150,6 @@
+@@ -685,8 +1153,6 @@
          this->flwcntl.TxDataCredits[0][FC_CMPL] += GET_TLP_LENGTH_ADJ(packet->data)/4 + ((GET_TLP_LENGTH_ADJ(packet->data)%4) ? 1 : 0);
      }
  
@@ -1269,7 +1303,7 @@
      if (!queue)
      {
          SendPacket (node);
-@@ -782,12 +1245,11 @@
+@@ -782,12 +1248,11 @@
      packet->seq = this->seq;
      packet->Retry = 0;
  
@@ -1283,7 +1317,7 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_NONPOST],
                               this->flwcntl.FlowCntlDataCredits[0][FC_NONPOST],
-@@ -799,6 +1261,7 @@
+@@ -799,6 +1264,7 @@
          }
      }
  
@@ -1291,7 +1325,7 @@
      AddPktToQueue(this, packet);
  
      if (!this->usrconf.DisableFc)
-@@ -890,12 +1353,11 @@
+@@ -890,12 +1356,11 @@
      packet->seq = this->seq;
      packet->Retry = 0;
  
@@ -1305,7 +1339,7 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_NONPOST],
                               this->flwcntl.FlowCntlDataCredits[0][FC_NONPOST],
-@@ -907,6 +1369,7 @@
+@@ -907,6 +1372,7 @@
          }
      }
  
@@ -1313,7 +1347,7 @@
      AddPktToQueue(this, packet);
  
      if (!this->usrconf.DisableFc)
-@@ -1007,12 +1470,11 @@
+@@ -1007,12 +1473,11 @@
      packet->seq = this->seq;
      packet->Retry = 0;
  
@@ -1327,7 +1361,7 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_NONPOST],
                               this->flwcntl.FlowCntlDataCredits[0][FC_NONPOST],
-@@ -1024,6 +1486,7 @@
+@@ -1024,6 +1489,7 @@
          }
      }
  
@@ -1335,7 +1369,7 @@
      AddPktToQueue(this, packet);
  
      if (!this->usrconf.DisableFc)
-@@ -1118,12 +1581,11 @@
+@@ -1118,12 +1584,11 @@
      packet->seq = this->seq;
      packet->Retry = 0;
  
@@ -1349,7 +1383,7 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_NONPOST],
                               this->flwcntl.FlowCntlDataCredits[0][FC_NONPOST],
-@@ -1135,6 +1597,7 @@
+@@ -1135,6 +1600,7 @@
          }
      }
  
@@ -1357,7 +1391,7 @@
      AddPktToQueue(this, packet);
  
      if (!this->usrconf.DisableFc)
-@@ -1297,11 +1760,9 @@
+@@ -1297,11 +1763,9 @@
      packet->seq  = this->seq;
      packet->Retry = 0;
  
@@ -1370,7 +1404,7 @@
                               this->flwcntl.fc_state[0],
                               this->flwcntl.FlowCntlHdrCredits[0][FC_POST],
                               this->flwcntl.FlowCntlDataCredits[0][FC_POST],
-@@ -1313,6 +1774,7 @@
+@@ -1313,6 +1777,7 @@
          }
      }
  
@@ -1378,7 +1412,7 @@
      AddPktToQueue(this, packet);
  
      if (!this->usrconf.DisableFc)
-@@ -1374,7 +1836,7 @@
+@@ -1374,7 +1839,7 @@
  
      // If no Ack pending, or requested Ack is higher than current sequence, generate
      // a new packet and set Ack pointer to it
@@ -1387,7 +1421,23 @@
      {
  
          // Free up space for superseded Ack
-@@ -1458,12 +1920,14 @@
+@@ -1392,6 +1857,15 @@
+         data_p[1] = (PktData_t)((sequence >> 8) & 0x0f);
+         data_p[2] = (PktData_t)(sequence & BYTE_MASK);
+ 
++        // openPCIE: FAULT_TX_ACK_RSVD: its reserved bits set, which the
++        // receiver must ignore (3.4.1)
++        if (this->fault & FAULT_TX_ACK_RSVD)
++        {
++            this->fault &= ~FAULT_TX_ACK_RSVD;
++            data_p[0]    = 0xa5;
++            data_p[1]   |= 0x50;
++        }
++
+         // Calc CRC
+         CalcDllpCrc(pkt_p);
+ 
+@@ -1458,12 +1932,14 @@
  
      // If no Nak pending, or requested Nak is lowest sequence, generate
      // a new packet and set NAK pointer to it
@@ -1404,7 +1454,7 @@
              CheckFree(this->nak_to_send_p->data);
              CheckFree(this->nak_to_send_p);
          }
-@@ -1571,7 +2035,62 @@
+@@ -1571,7 +2047,62 @@
      packet->Retry = 0;
      packet->ByteCount = 8;
  
@@ -1468,7 +1518,42 @@
  
      if (!queue)
      {
-@@ -1700,7 +2219,7 @@
+@@ -1624,7 +2155,33 @@
+     packet->Retry = 0;
+     packet->ByteCount = 8;
+ 
+-    AddPktToQueue(this, packet);
++    // openPCIE: with new TLPs held (SetTlpHold(), a PM handshake), the PM DLLP
++    // goes before them, not behind
++    if (this->tlp_hold && this->send_p != NULL && this->send_p != &(this->AckHolder) && this->send_p != &(this->NakHolder))
++    {
++        packet->NextPkt = this->send_p;
++        if (this->head_p == this->send_p)
++        {
++            this->head_p = packet;
++        }
++        else
++        {
++            pPkt_t p = this->head_p;
++            while (p != NULL && p->NextPkt != this->send_p)
++            {
++                p = p->NextPkt;
++            }
++            if (p != NULL)
++            {
++                p->NextPkt = packet;
++            }
++        }
++        this->send_p = packet;
++    }
++    else
++    {
++        AddPktToQueue(this, packet);
++    }
+ 
+     if (!queue)
+     {
+@@ -1700,7 +2257,7 @@
      int lanes, sequence;
      int old_draining_state = this->draining_queue;
      uint32_t  LinkIn  [MAX_LINK_WIDTH];
@@ -1477,7 +1562,7 @@
  
      if (node < 0 || node > VP_MAX_NODES)
      {
-@@ -1726,15 +2245,19 @@
+@@ -1726,15 +2283,19 @@
          this->SkipScheduled -= this->SkipScheduled ? 1 : 0;
      }
  
@@ -1499,7 +1584,7 @@
                                      lanes, this->LinkWidth, node), lanes != this->LinkWidth-1, node);
  
              // When the last OS symbol is being output, display the OS
-@@ -1744,7 +2267,7 @@
+@@ -1744,7 +2305,7 @@
                      DispRaw(this, LinkOut[sequence], false);
              }
  
@@ -1508,7 +1593,7 @@
              {
                  DispOS(this, Type, NULL, lanes, false, node);
              }
-@@ -1811,10 +2334,22 @@
+@@ -1811,10 +2372,22 @@
          VWrite(PVH_FATAL, 0, 0, node);
      }
  
@@ -1532,7 +1617,7 @@
      {
          for (unsigned lanes = 0; lanes < (this->LinkWidth); lanes++)
          {
-@@ -1836,7 +2371,9 @@
+@@ -1836,7 +2409,9 @@
              }
              else if (sequence == TS_DATA_RATE_SEQ)
              {
@@ -1543,7 +1628,7 @@
              }
              else if (sequence == TS_CONTROL_SEQ)
              {
-@@ -1847,13 +2384,13 @@
+@@ -1847,13 +2422,13 @@
                  LinkOut[sequence][lanes] = identifier;
              }
  
@@ -1559,7 +1644,7 @@
                      DispRaw(this, LinkOut[seq], false);
              }
  
-@@ -1869,6 +2406,25 @@
+@@ -1869,6 +2444,25 @@
      }
  
      this->draining_queue = old_draining_state;
@@ -1585,7 +1670,7 @@
  }
  
  void SendTs (const int identifier, const int lane_num, const int link_num, const int n_fts, const int control, const bool is_gen2, const int node)
-@@ -2050,6 +2606,55 @@
+@@ -2050,6 +2644,55 @@
  }
  
  // -------------------------------------------------------------------------
@@ -1641,7 +1726,7 @@
  // ResetEventCount()
  //
  // Clear count for each lane for give OS/TS type. Returns
-@@ -2103,6 +2708,13 @@
+@@ -2103,6 +2746,13 @@
              this->linkevent.Ts2Count[i] = 0;
          }
      }
@@ -1655,7 +1740,7 @@
      else
      {
          VPrint("ResetEventCount: %s***Error --- invalid type (%d) at node %d%s\n", fmterrstr, type, node, fmtnormstr);
-@@ -2149,6 +2761,10 @@
+@@ -2149,6 +2799,10 @@
      {
          ptr = this->linkevent.Ts2Count;
      }
@@ -1666,7 +1751,7 @@
      else
      {
          VPrint("ReadEventCount: %s***Error --- invalid type (%d) at node %d%s\n", fmterrstr, type, node, fmtnormstr);
-@@ -2491,6 +3107,37 @@
+@@ -2491,6 +3145,37 @@
  }
  
  // -------------------------------------------------------------------------
@@ -1704,7 +1789,7 @@
  // SetTxDisabled()
  //
  // -------------------------------------------------------------------------
-@@ -2511,6 +3158,197 @@
+@@ -2511,6 +3196,411 @@
  }
  
  // -------------------------------------------------------------------------
@@ -1842,6 +1927,220 @@
 +uint32_t GetCompleterId (const int node)
 +{
 +    return this->CplId;
++}
++
++// -------------------------------------------------------------------------
++// ResetDll()
++//
++// openPCIE: LinkUp lost (Hot Reset, Disabled, L2/L3 Ready, a timeout to
++// Detect): the Data Link Layer goes to DL_Inactive (3.2.1). The retry buffer
++// and every TLP and DLLP not yet sent are discarded, the sequence numbers and
++// the Ack/Nak state start again, flow control is to be initialised again
++// (InitFc()), and the transmitter is on for it. Upstream had no link down
++// -------------------------------------------------------------------------
++
++static void FreeChain (pPkt_t p, const int node)
++{
++    while (p != NULL)
++    {
++        pPkt_t n = p->NextPkt;
++        if (p != &(this->AckHolder) && p != &(this->NakHolder))
++        {
++            CheckFree(p->data);
++            CheckFree(p);
++        }
++        p = n;
++    }
++}
++
++void ResetDll (const int node)
++{
++    pFlowControl_t flw     = &(this->flwcntl);
++    pUserConfig_t  usrconf = &(this->usrconf);
++
++    // the retry buffer and the queue; a packet half sent is cut (the link is
++    // down). FAULT_DLL_KEEP, a broken one, keeps them and its sequence
++    // numbers: all of it goes again once the link is up
++    const bool keep = (this->fault & FAULT_DLL_KEEP) != 0;
++    if (keep)
++    {
++        pPkt_t tlps = NULL, *tail = &tlps, n;
++        for (pPkt_t p = this->head_p; p != NULL; p = n)
++        {
++            n = p->NextPkt;
++            if (p == &(this->AckHolder) || p == &(this->NakHolder))
++            {
++                continue;
++            }
++            if (p->seq == DLLP_SEQ_ID)
++            {
++                CheckFree(p->data);
++                CheckFree(p);
++                continue;
++            }
++            p->NextPkt = NULL;
++            *tail      = p;
++            tail       = &(p->NextPkt);
++            this->end_p = p;
++        }
++        this->head_p = this->send_p = tlps;
++        if (tlps == NULL)
++        {
++            this->end_p = NULL;
++        }
++    }
++    else
++    {
++        FreeChain(this->head_p, node);
++        if (this->head_p == NULL && this->send_p != NULL)
++        {
++            FreeChain(this->send_p, node);
++        }
++        FreeChain(this->cpl_head_p, node);
++        this->head_p = this->send_p = this->end_p = NULL;
++        this->cpl_head_p = this->cpl_end_p = NULL;
++    }
++    if (this->ack_to_send_p != NULL)
++    {
++        CheckFree(this->ack_to_send_p->data);
++        CheckFree(this->ack_to_send_p);
++    }
++    if (this->nak_to_send_p != NULL)
++    {
++        CheckFree(this->nak_to_send_p->data);
++        CheckFree(this->nak_to_send_p);
++    }
++    this->ack_to_send_p = this->nak_to_send_p = NULL;
++    if (this->dup_copy != NULL)
++    {
++        CheckFree(this->dup_copy->data);
++        CheckFree(this->dup_copy);
++    }
++    if (this->alt_data != NULL)
++    {
++        free(this->alt_data);
++    }
++    if (this->RxActive)
++    {
++        CheckFree(this->pRxPktData);
++        this->RxActive = false;
++    }
++    this->dup_copy         = this->dup_pending = NULL;
++    this->alt_data         = NULL;
++    this->alt_again        = false;
++    this->corrupt_p        = this->bad_disp_p = this->bad_code_p = this->bad_frame_p = NULL;
++    this->curr_ack         = this->curr_nak = NULLACK;
++    this->nak_wait         = false;
++    this->seq              = keep ? this->seq : 0;
++    this->next_rcv_seq     = keep ? this->next_rcv_seq : 0;
++    this->nak_scheduled    = false;
++    this->replay_running   = false;
++    this->replay_num       = 0;
++    this->retrain_wait     = false;
++    this->last_tx_seq      = 0xfff;
++    this->fc_hold_until    = 0;
++    this->rx_sym_err       = false;
++    this->tlp_hold         = false;
++    this->loopback         = false;
++
++    // flow control: to FC_INIT1, the credits as InitPcieState() set them
++    for (int vc = 0; vc < NUM_VIRTUAL_CHANNELS; vc++)
++    {
++        for (int t = 0; t < FC_NUMTYPES; t++)
++        {
++            flw->FlowCntlHdrCredits[vc][t]    = 0;
++            flw->FlowCntlDataCredits[vc][t]   = 0;
++            flw->TxHdrCredits[vc][t]          = 0;
++            flw->TxDataCredits[vc][t]         = 0;
++            flw->ConsumedHdrCredits[vc][t]    = usrconf->InitFcHdrCr[vc][t];
++            flw->ConsumedDataCredits[vc][t]   = usrconf->InitFcDataCr[vc][t];
++            flw->AdvertisedHdrCredits[vc][t]  = usrconf->InitFcHdrCr[vc][t];
++            flw->AdvertisedDataCredits[vc][t] = usrconf->InitFcDataCr[vc][t];
++            flw->ConsumedHdrUpdated[vc][t]    = 0;
++            flw->ConsumedDataUpdated[vc][t]   = 0;
++            flw->RxHdrCredits[vc][t]          = 0;
++            flw->RxDataCredits[vc][t]         = 0;
++            flw->LastSentFcTime[vc][t]        = 0;
++        }
++        flw->fc_init_count[vc] = 0;
++        flw->fc_state[vc]      = INITFC_IDLE;
++        flw->rx_fc_state[vc]   = INITFC_IDLE;
++    }
++    flw->reinit = true;
++    VPrint("ResetDll: Info --- LinkUp lost: the Data Link Layer reset (DL_Inactive) at node %d\n", node);
++}
++
++// -------------------------------------------------------------------------
++// GetPmRx() / GetTxTlpQueued()
++//
++// openPCIE: PM DLLPs received so far, of one type (DL_PM_ENTER_L1 to
++// DL_PM_REQ_ACK), for the PM handshakes (5.3.2); a TLP queued, not yet sent:
++// a reason to leave L1 (5.3.2.2)
++// -------------------------------------------------------------------------
++
++uint32_t GetPmRx (const int type, const int node)
++{
++    return (type >= DL_PM_ENTER_L1 && type <= DL_PM_REQ_ACK) ? this->pm_rx[type - DL_PM_ENTER_L1] : 0;
++}
++
++bool GetTxTlpQueued (const int node)
++{
++    for (pPkt_t p = this->send_p; p != NULL; p = p->NextPkt)
++    {
++        if (p->data[0] == STP && p->Retry == 0)
++        {
++            return true;
++        }
++    }
++    return false;
++}
++
++// -------------------------------------------------------------------------
++// SetLoopback()
++//
++// openPCIE: a loopback slave (4.2.6.10.2): with the transmitter disabled, each
++// symbol received goes out again on its lane, one symbol time later
++// -------------------------------------------------------------------------
++
++void SetLoopback (const bool on, const int node)
++{
++    this->loopback = on;
++}
++
++// openPCIE: no new TLP goes out while on; Acks, other DLLPs and replays do
++// (5.3.2.1 steps 3 and 6: TLP scheduling blocked for a PM handshake)
++void SetTlpHold (const bool on, const int node)
++{
++    this->tlp_hold = on;
++}
++
++// -------------------------------------------------------------------------
++// SendCompliance()
++//
++// openPCIE: the compliance pattern, K28.5 D21.5 K28.5 D10.2 (4.2.8), n times on
++// every lane, not scrambled (Polling.Compliance, 4.2.6.2.2)
++// -------------------------------------------------------------------------
++
++void SendCompliance (const int n, const int node)
++{
++    static const PktData_t cp[4] = {COM, 0xb5, COM, 0x4a};
++    uint32_t  LinkIn  [MAX_LINK_WIDTH];
++    PktData_t LinkOut [MAX_LINK_WIDTH];
++    int old_draining_state = this->draining_queue;
++
++    this->draining_queue = true;
++    for (int i = 0; i < 4 * n; i++)
++    {
++        for (int lane = 0; lane < this->LinkWidth; lane++)
++        {
++            LinkOut[lane] = cp[i & 3];
++            LinkIn[lane]  = VWrite(LINKADDR0 + PHYS_LANE(this, lane), Encode(cp[i & 3], 1, this->usrconf.Disable8b10b, lane,
++                                   this->LinkWidth, node), lane != this->LinkWidth - 1, node);
++        }
++        DispRaw(this, LinkOut, false);
++        ExtractPhyInput(this, LinkIn);
++    }
++    this->draining_queue = old_draining_state;
 +}
 +
 +// -------------------------------------------------------------------------
@@ -2107,7 +2406,7 @@
          uint32_t tl_fmt      = (tl_word0 >> 29) & 0x3;
 --- a/src/ltssm.h
 +++ b/src/ltssm.h
-@@ -75,6 +75,35 @@
+@@ -75,6 +75,49 @@
  // Link initialisation
  EXTERN void InitLink             (const int linkwidth,         const int node);
  EXTERN void InitLinkGen          (const int linkwidth,         const int gen,   const int node);
@@ -2135,6 +2434,20 @@
 +EXTERN void SetLtssmLockBreak    (const int node);   // the next Recovery.RcvrLock: never 8 good TS1 in a row
 +EXTERN uint64_t GetLtssmLockToNs (const int node);   // ... the partner in Configuration, so long after it began (0: never)
 +
++// Link down, directed states, power states (openPCIE)
++typedef void (*link_down_cb_t)(const int node, void *usrptr);
++EXTERN void SetLinkDownMonitor   (const link_down_cb_t cb, void *usrptr, const int node);   // called as LinkUp goes 0
++EXTERN uint32_t GetLinkDowns     (const int node);   // LinkUp lost so many times (Hot Reset, Disabled, L2, Detect)
++EXTERN void HotResetLink         (const int node);   // the next LinkIdle(): Recovery, then Hot Reset (4.2.6.11)
++EXTERN void DisableLink          (const int node);   // ... then Disabled (4.2.6.9), back to Detect
++EXTERN void LoopbackLink         (const int node);   // ... then Loopback as its master (4.2.6.10)
++EXTERN void LinkEnterL1          (const int node);   // EIOS, electrical idle: L1 (4.2.6.7), until the partner leaves it or a TLP waits
++EXTERN void LinkEnterL2          (const int node);   // ... L2/L3 Ready (4.2.6.8): until the partner leaves it (or RetrainLink(), a Root Port)
++EXTERN void LinkTxL0s            (const int ticks,             const int node);   // Tx_L0s for 'ticks' (4.2.6.6.2): EIOS, idle, N_FTS FTS, SKP
++EXTERN void SetLtssmDetectHold   (const int us,                const int node);   // the next Detect electrically idle for so long first
++EXTERN uint32_t GetLtssmLoopbackTs(const int node);  // loopback master: TS1s sent in Loopback.Active (N_FTS 1, 2, ...)
++EXTERN uint64_t GetLtssmComplianceNs(const int node);   // its last Polling.Compliance began (GetLinkTimeNs()), 0: none
++
 +// Link profile (openPCIE): the link partner this node plays
 +#define LTSSM_PROFILE_EP          0
 +#define LTSSM_PROFILE_ARTIX7_RC   1
@@ -2145,7 +2458,7 @@
  
 --- a/src/pcie_utils.c
 +++ b/src/pcie_utils.c
-@@ -34,6 +34,34 @@
+@@ -34,6 +34,38 @@
  #include "displink.h"
  #include "codec.h"
  
@@ -2175,12 +2488,16 @@
 +// or UpdateFC (FI2). Upstream waits for all three InitFC types again after FI1,
 +// so it never gets there with a partner that sends one InitFC1 set and one
 +// InitFC2 set, the first InitFC2 having moved us to FI1
-+#define A7RC_FC_FI2(_flw, _node) { if (FC_INIT_A7RC(_node) && (_flw)->fc_state[0] == INITFC_FI1) (_flw)->fc_state[0] = INITFC_FI2; }
++// After a link down (ResetDll()) every node does so: the partner may have
++// finished its own InitFC2 rounds before this one got to FC_INIT1. Its count
++// starts again then: no UpdateFC before TxFcInitInt() has sent its set
++#define A7RC_FC_FI2(_flw, _node) { if ((FC_INIT_A7RC(_node) || (_flw)->reinit) && (_flw)->fc_state[0] == INITFC_FI1) \
++                                   { (_flw)->fc_state[0] = INITFC_FI2; if (!FC_INIT_A7RC(_node)) (_flw)->fc_init_count[0] = 0; } }
 +
  // -------------------------------------------------------------------------
  // CalcNewRxDataCredits()
  //
-@@ -77,6 +105,38 @@
+@@ -77,6 +109,38 @@
  //
  // -------------------------------------------------------------------------
  
@@ -2219,7 +2536,7 @@
  static void ProcessRxFlowControl(const pFlowControl_t const flw, const int intype, const int payload_length, const int node)
  {
      int type = intype;
-@@ -96,8 +156,7 @@
+@@ -96,8 +160,7 @@
              flw->RxHdrCredits[0][FC_POST] += 1;
              if (flw->RxHdrCredits[0][FC_POST] > flw->ConsumedHdrCredits[0][FC_POST])
              {
@@ -2229,7 +2546,7 @@
              }
          }
          if (flw->ConsumedDataCredits[0][FC_POST])
-@@ -105,8 +164,7 @@
+@@ -105,8 +168,7 @@
              flw->RxDataCredits[0][FC_POST] += payload_length/4 + ((payload_length%4) ? 1 : 0);
              if (flw->RxDataCredits[0][FC_POST] > flw->ConsumedDataCredits[0][FC_POST])
              {
@@ -2239,7 +2556,7 @@
              }
          }
  
-@@ -118,8 +176,7 @@
+@@ -118,8 +180,7 @@
  
              if (flw->RxHdrCredits[0][FC_POST] > flw->ConsumedHdrCredits[0][FC_POST])
              {
@@ -2249,7 +2566,7 @@
              }
          }
          break;
-@@ -130,8 +187,7 @@
+@@ -130,8 +191,7 @@
              flw->RxHdrCredits[0][FC_CMPL]  += 1;
              if (flw->RxHdrCredits[0][FC_CMPL] > flw->ConsumedHdrCredits[0][FC_CMPL])
              {
@@ -2259,7 +2576,7 @@
              }
          }
          break;
-@@ -142,8 +198,7 @@
+@@ -142,8 +202,7 @@
              flw->RxHdrCredits[0][FC_CMPL]  += 1;
              if (flw->RxHdrCredits[0][FC_CMPL] > flw->ConsumedHdrCredits[0][FC_CMPL])
              {
@@ -2269,7 +2586,7 @@
              }
          }
          if (flw->ConsumedDataCredits[0][FC_CMPL])
-@@ -151,8 +206,7 @@
+@@ -151,8 +210,7 @@
              flw->RxDataCredits[0][FC_CMPL] += payload_length/4 + ((payload_length%4) ? 1 : 0);
              if (flw->RxDataCredits[0][FC_CMPL] > flw->ConsumedDataCredits[0][FC_CMPL])
              {
@@ -2279,7 +2596,7 @@
              }
          }
          break;
-@@ -168,8 +222,7 @@
+@@ -168,8 +226,7 @@
              flw->RxHdrCredits[0][FC_NONPOST]  += 1;
              if (flw->RxHdrCredits[0][FC_NONPOST] > flw->ConsumedHdrCredits[0][FC_NONPOST])
              {
@@ -2289,7 +2606,7 @@
              }
          }
          DebugVPrint ("flw->ConsumedHdrCredits[0][FC_NONPOST] %d, flw->RxHdrCredits[0][FC_NONPOST] %d\n", flw->ConsumedHdrCredits[0][FC_NONPOST], flw->RxHdrCredits[0][FC_NONPOST]);
-@@ -180,8 +233,7 @@
+@@ -180,8 +237,7 @@
              flw->RxHdrCredits[0][FC_NONPOST] += 1;
              if (flw->RxHdrCredits[0][FC_NONPOST] > flw->ConsumedHdrCredits[0][FC_NONPOST])
              {
@@ -2299,7 +2616,7 @@
              }
          }
          if (flw->ConsumedDataCredits[0][FC_NONPOST])
-@@ -189,8 +241,7 @@
+@@ -189,8 +245,7 @@
              flw->RxDataCredits[0][FC_NONPOST] += payload_length/4 + ((payload_length%4) ? 1 : 0);
              if (flw->RxDataCredits[0][FC_NONPOST] > flw->ConsumedDataCredits[0][FC_NONPOST])
              {
@@ -2309,7 +2626,7 @@
              }
          }
          break;
-@@ -207,6 +258,7 @@
+@@ -207,6 +262,7 @@
  
  static void UpdateConsumedFC(const pPcieModelState_t const state)
  {
@@ -2317,7 +2634,7 @@
      uint32_t current_cycle, i;
      bool no_change = true;
      pFlowControl_t flw = &(state->flwcntl);
-@@ -217,6 +269,12 @@
+@@ -217,6 +273,12 @@
          return;
      }
  
@@ -2330,7 +2647,7 @@
      current_cycle = GetCycleCount(state->thisnode);
  
      DebugVPrint ("CONSUMED --- NPOSTED: hdr %x data %x, POSTED: hdr %x data %x, CPL: hdr %x data %x\n",
-@@ -259,7 +317,17 @@
+@@ -259,7 +321,17 @@
      for (i = 0; i < FC_NUMTYPES; i++)
      {
          // If a timeout, pretend there's been a change to force sending of flow control
@@ -2349,7 +2666,7 @@
          {
              no_change = false;
          }
-@@ -267,20 +335,21 @@
+@@ -267,20 +339,21 @@
  
      // We need to send an update if not both header and data infinite, if there's been
      // a change in consumed credits and if no header space left or data space
@@ -2374,7 +2691,7 @@
              flw->ConsumedHdrUpdated[0][FC_NONPOST]  = 0;
              flw->ConsumedDataUpdated[0][FC_NONPOST] = 0;
          }
-@@ -291,13 +360,13 @@
+@@ -291,13 +364,13 @@
      {
          if ((flw->ConsumedHdrUpdated[0][FC_CMPL]  && ((flw->AdvertisedHdrCredits[0][FC_CMPL]  - flw->RxHdrCredits[0][FC_CMPL]) == 0)) ||
              (flw->ConsumedDataUpdated[0][FC_CMPL] && ((flw->AdvertisedDataCredits[0][FC_CMPL] - flw->RxDataCredits[0][FC_CMPL]) < DEFAULT_MAX_PAYLOAD_SIZE)) ||
@@ -2390,7 +2707,7 @@
              flw->ConsumedHdrUpdated[0][FC_CMPL]  = 0;
              flw->ConsumedDataUpdated[0][FC_CMPL] = 0;
          }
-@@ -308,14 +377,14 @@
+@@ -308,14 +381,14 @@
      {
          if ((flw->ConsumedHdrUpdated[0][FC_POST]  && ((flw->AdvertisedHdrCredits[0][FC_POST]  - flw->RxHdrCredits[0][FC_POST]) == 0)) ||
              (flw->ConsumedDataUpdated[0][FC_POST] && ((flw->AdvertisedDataCredits[0][FC_POST] - flw->RxDataCredits[0][FC_POST]) < DEFAULT_MAX_PAYLOAD_SIZE)) ||
@@ -2407,7 +2724,7 @@
              flw->ConsumedHdrUpdated[0][FC_POST]  = 0;
              flw->ConsumedDataUpdated[0][FC_POST] = 0;
          }
-@@ -350,9 +419,46 @@
+@@ -350,9 +423,46 @@
  //
  // -------------------------------------------------------------------------
  
@@ -2455,7 +2772,7 @@
      {
          state->curr_ack = sequence;
      }
-@@ -369,7 +475,11 @@
+@@ -369,7 +479,11 @@
  
  static void NakPkt(const pPcieModelState_t const state, const int sequence)
  {
@@ -2468,7 +2785,7 @@
      {
          state->curr_nak = sequence;
      }
-@@ -402,6 +512,62 @@
+@@ -402,6 +516,62 @@
  //
  // -------------------------------------------------------------------------
  
@@ -2531,7 +2848,7 @@
  static bool checkBars(const uint64_t addr, const uint32_t bytelen, const unsigned node)
  {
      uint64_t BAR;
-@@ -467,7 +633,9 @@
+@@ -467,7 +637,9 @@
          uint64_t endaddr = addr + bytelen;
  
          // Check if all addresses are within the BAR's range
@@ -2542,7 +2859,7 @@
          {
              // OK to access if it is.
              ok_to_access = true;
-@@ -478,6 +646,61 @@
+@@ -478,6 +650,61 @@
      return ok_to_access;
  }
  
@@ -2604,7 +2921,7 @@
  // -------------------------------------------------------------------------
  // ProcessInput()
  //
-@@ -485,6 +708,10 @@
+@@ -485,6 +712,10 @@
  // input link. Processes Acks/Naks and flow control DLLPs,
  // and manages local memory reads and writes, generating
  // completions for reads (by calling Completion() ).
@@ -2615,7 +2932,7 @@
  // Returned completions get passed up to user registered
  // callback function.
  //
-@@ -502,6 +729,87 @@
+@@ -502,6 +733,87 @@
  
      // Set an optimistic packet status
      status = PKT_STATUS_GOOD;
@@ -2703,15 +3020,33 @@
  
      // DLLP
      if (pkt->seq == DLLP_SEQ_ID)
-@@ -519,6 +827,7 @@
+@@ -519,8 +831,25 @@
          // If good CRC ...
          if (expcrc == gotcrc || state->usrconf.DisableCrcChk)
          {
 +            TapDll(state, pkt, true);           // openPCIE: the RX tap, good DLLPs only
              type = pkt->data[1];
              type &= (type & 0xc) ? 0xf8 : 0xff; // Mask VC bits for FC DLLPs
++            // openPCIE: PM DLLPs counted (GetPmRx()), for the PM handshakes
++            if ((pkt->data[1] & 0xff) >= DL_PM_ENTER_L1 && (pkt->data[1] & 0xff) <= DL_PM_REQ_ACK)   // the type unmasked: 24h has bit 2
++            {
++                state->pm_rx[(pkt->data[1] & 0xff) - DL_PM_ENTER_L1]++;
++            }
++            // openPCIE: FAULT_RX_DLLP_RSVD_STRICT, a broken receiver: an Ack or Nak
++            // with reserved bits set dropped (3.4.1: they must be ignored)
++            if ((type == DL_ACK || type == DL_NAK) && (state->fault & FAULT_RX_DLLP_RSVD_STRICT) &&
++                ((pkt->data[2] & 0xff) || (pkt->data[3] & 0xf0)))
++            {
++                VPrint("ProcessInput: Info --- %s with reserved bits set dropped at node %d\n", type == DL_ACK ? "Ack" : "Nak",
++                       state->thisnode);
++                CheckFree(pkt->data);
++                CheckFree(pkt);
++                return;
++            }
              switch (type)
-@@ -554,6 +863,7 @@
+             {
+             case DL_ACK:
+@@ -554,6 +883,7 @@
                  }
                  break;
              case DL_UPDATEFC_P:
@@ -2719,7 +3054,7 @@
                  if (state->usrconf.DisableFc)
                  {
                      if (state->vuser_cb != NULL)
-@@ -570,6 +880,7 @@
+@@ -570,6 +900,7 @@
                  }
                  break;
              case DL_UPDATEFC_NP:
@@ -2727,7 +3062,7 @@
                  if (state->usrconf.DisableFc)
                  {
                      if (state->vuser_cb != NULL)
-@@ -586,6 +897,7 @@
+@@ -586,6 +917,7 @@
                  }
                  break;
              case DL_UPDATEFC_CPL:
@@ -2735,7 +3070,7 @@
                  if (state->usrconf.DisableFc)
                  {
                      if (state->vuser_cb != NULL)
-@@ -647,6 +959,7 @@
+@@ -647,6 +979,7 @@
          {
              DebugVPrint( "ProcessInput: Warning --- received bad DLLP on node %d\n", state->thisnode);
              status = PKT_STATUS_BAD_DLLP_CRC;
@@ -2743,7 +3078,7 @@
  
              // Return bad packet to user process, if one registered. Otherwise discard.
              if (state->vuser_cb != NULL)
-@@ -663,11 +976,15 @@
+@@ -663,11 +996,15 @@
          payload_length     = GET_TLP_LENGTH_ADJ(pkt->data);
  
          bool has_data      = type & TL_TYPE_WRITE;
@@ -2761,7 +3096,7 @@
          crc[0] = pkt->data[lcrc_offset+0];
          crc[1] = pkt->data[lcrc_offset+1];
          crc[2] = pkt->data[lcrc_offset+2];
-@@ -703,10 +1020,14 @@
+@@ -703,10 +1040,14 @@
              else
              {
                  VPrint("ProcessInput: Info --- %sTlp LCRC failure%s. Sending NAK from node %d\n", fmterrstr, fmtnormstr, state->thisnode);
@@ -2778,7 +3113,7 @@
                  status |= PKT_STATUS_BAD_LCRC;
              }
  
-@@ -723,31 +1044,108 @@
+@@ -723,31 +1064,118 @@
              return;
          }
  
@@ -2862,11 +3197,21 @@
 +            uint32_t mps = 128u << ((ReadConfigSpace(state->ur_reg, state->thisnode) >> 5) & 7);
 +            uint32_t len = GET_TLP_LENGTH(pkt->data) ? GET_TLP_LENGTH(pkt->data) : 1024;   // 0: 1024 DW
 +            bool lax = (state->fault & FAULT_RX_MALFORMED_OK) != 0;
-+            bool bad = !ovf && (len_bad || (!lax && ((has_data && len * 4 > mps) || !TlpTypeDefined(type))));
++            // openPCIE: a PM or Error Message on a TC other than 0 is Malformed
++            // (2.2.8.2, 2.2.8.3: receivers must check); FAULT_RX_MSG_TC_OK takes
++            // it. FAULT_RX_RSVD_STRICT, a broken receiver, takes a reserved
++            // header bit set (DW0 byte 1 bits 7, 3, 1) for Malformed (2.3: ignored)
++            int  code   = pkt->data[TLP_TYPE_BYTE_OFFSET + 7] & 0xff;
++            bool msg    = (type & DL_ROUTE_MASK) == TL_MSG || (type & DL_ROUTE_MASK) == TL_MSGD;
++            bool msg_tc = msg && (pkt->data[TLP_TYPE_BYTE_OFFSET + 1] & 0x70) && !(state->fault & FAULT_RX_MSG_TC_OK) &&
++                          (code == 0x14 || code == 0x18 || code == 0x19 || code == 0x1b || code == 0x30 || code == 0x31 || code == 0x33);
++            bool rsvd   = (state->fault & FAULT_RX_RSVD_STRICT) && (pkt->data[TLP_TYPE_BYTE_OFFSET + 1] & 0x8a);
++            bool bad = !ovf && (len_bad || msg_tc || rsvd || (!lax && ((has_data && len * 4 > mps) || !TlpTypeDefined(type))));
 +            if (ovf || bad)
 +            {
 +                VPrint("ProcessInput: Info --- %s%s: TLP discarded, Fatal%s at node %d\n", fmterrstr,
 +                       ovf ? "Receiver Overflow" : len_bad ? "Malformed TLP, Length or TD not its payload" :
++                       msg_tc ? "Malformed TLP, a PM or Error Message on TC 1-7" : rsvd ? "Malformed TLP, a reserved bit set (FAULT_RX_RSVD_STRICT)" :
 +                       !TlpTypeDefined(type) ? "Malformed TLP, an undefined Fmt/Type" : "Malformed TLP, payload over Max_Payload_Size", fmtnormstr,
 +                       state->thisnode);
 +                FatalDetected(state);
@@ -2899,7 +3244,7 @@
          // If mem write ...
          if (!state->usrconf.DisableMem && (type == TL_MWR32 || type == TL_MWR64))
          {
-@@ -768,7 +1166,22 @@
+@@ -768,7 +1196,22 @@
              length     = GET_TLP_LENGTH(pkt->data);
  
              // Check if address is ok to to use
@@ -2923,7 +3268,7 @@
              {
                  pdata  = (type == TL_MWR32) ? &(pkt->data[TLP_DATA_OFFSET32]) : &(pkt->data[TLP_DATA_OFFSET64]);
                  fbe    = GET_TLP_FBE(pkt->data);
-@@ -808,7 +1221,14 @@
+@@ -808,7 +1251,14 @@
              tag        = GET_TLP_TAG(pkt->data);
  
              // Check address is good for an access
@@ -2939,7 +3284,7 @@
              {
                  if (ReadRamByteBlock (addr, buff, length*4, state->thisnode))
                  {
-@@ -817,10 +1237,29 @@
+@@ -817,10 +1267,29 @@
                  }
  
                  int rlen = (length ? length : MAX_PAYLOAD_BYTES/4);
@@ -2970,19 +3315,22 @@
                  PartCompletionLockDelay(0, NULL, CPL_UNSUPPORTED, 0x0, 0x0, 0, 0, tag, cid, rid, is_locked, gen_cmpl_ecrc, state->usrconf.CompletionRate, true, state->thisnode);
              }
  
-@@ -852,7 +1291,10 @@
+@@ -852,7 +1321,13 @@
  
          // Config reads and writes (for Endpoints only)
          }
 -        else if (!state->usrconf.DisableMem && state->Endpoint && (type == TL_CFGWR0 || type == TL_CFGRD0))
 +        // (openPCIE: function 0 only; another function of this single-function
 +        // device takes the branch below, a UR Completion)
++        // (openPCIE: FAULT_RX_CFG_DEV0_ONLY, a broken one: any Device Number but
++        // 0 a UR too; 7.3.1 has it answered whatever the number)
 +        else if (!state->usrconf.DisableMem && state->Endpoint && (type == TL_CFGWR0 || type == TL_CFGRD0) &&
-+                 !(pkt->data[TLP_ADDR_OFFSET+1] & 0x07))
++                 !(pkt->data[TLP_ADDR_OFFSET+1] & 0x07) &&
++                 !((state->fault & FAULT_RX_CFG_DEV0_ONLY) && (pkt->data[TLP_ADDR_OFFSET+1] & 0xf8)))
          {
              addr   = (uint64_t)(pkt->data[TLP_ADDR_OFFSET]   << 24) | (uint64_t)(pkt->data[TLP_ADDR_OFFSET+1] << 16) |
                       (uint64_t)(pkt->data[TLP_ADDR_OFFSET+2] << 8)  | (uint64_t)(pkt->data[TLP_ADDR_OFFSET+3] << 0) ;
-@@ -863,17 +1305,35 @@
+@@ -863,17 +1338,35 @@
              cid               = state->CplId;
              tag               = GET_TLP_TAG(pkt->data);
  
@@ -3020,7 +3368,7 @@
                  WriteConfigSpaceBuf((uint32_t)(addr & 0xfff), pdata, fbe, 0, 4, true, state->thisnode);
  
                  PartCompletionDelay(0, buff, CPL_SUCCESS, 0xf, 0x0, 0, 0, tag, cid, rid, gen_cmpl_ecrc, state->usrconf.CompletionRate, true, state->thisnode);
-@@ -893,6 +1353,27 @@
+@@ -893,6 +1386,27 @@
              cid = state->CplId;
              tag = GET_TLP_TAG(pkt->data);
  
@@ -3048,7 +3396,7 @@
              // Accesses, other than messages and memory write accesses, require a completion of some sort,
              // unless specifically disabled or internal memory disabled where all packets get sent to
              // any registered user callback function
-@@ -935,6 +1416,10 @@
+@@ -935,6 +1449,10 @@
                        const pLinkEventCount_t const linkevent, const int lane, const int type, const pTS_t const ts_data,
                        const os_callback_t cb, void* usrptr, const int node)
  {
@@ -3059,7 +3407,7 @@
      if (cb != NULL)
      {
          cb(type, lane, ts_data, usrptr);
-@@ -1050,8 +1535,10 @@
+@@ -1050,8 +1568,10 @@
  {
      pPkt_t pkt1, pkt2;
  
@@ -3072,7 +3420,7 @@
  
      if (pkt1->TimeStamp > pkt2->TimeStamp)
      {
-@@ -1062,7 +1549,8 @@
+@@ -1062,7 +1582,8 @@
          return (-1);
      }
  
@@ -3082,7 +3430,7 @@
  }
  
  // -------------------------------------------------------------------------
-@@ -1527,7 +2015,8 @@
+@@ -1527,7 +2048,8 @@
          // Header 3
          pmem[idx++] = 0;
          pmem[idx++] = 0;
@@ -3092,7 +3440,7 @@
          pmem[idx++] = (addr & ADDR_LO_BYTE_MASK);
  
          // Jump over payload and tail
-@@ -1716,7 +2205,33 @@
+@@ -1716,7 +2238,33 @@
      state->head_p        = state->send_p        = state->end_p = NULL;
      state->ack_to_send_p = state->nak_to_send_p = NULL;
      state->curr_ack      = state->curr_nak      = NULLACK;
@@ -3126,7 +3474,7 @@
  
      for (fc_vc = 0; fc_vc < NUM_VIRTUAL_CHANNELS; fc_vc++)
      {
-@@ -1821,8 +2336,20 @@
+@@ -1821,8 +2369,20 @@
      // Remove any previous linkage
      packet->NextPkt = NULL;
  
@@ -3149,7 +3497,7 @@
      {
          state->end_p = state->send_p = state->head_p = packet;
      // Queue has at least one packet
-@@ -1844,6 +2371,7 @@
+@@ -1844,6 +2404,7 @@
              state->NakHolder.NextPkt = packet;
          }
  
@@ -3157,7 +3505,7 @@
          // Point current end of queue NextPkt pointer to
          // the new packet, and then update end_p to the
          // added packet.
-@@ -1901,6 +2429,88 @@
+@@ -1901,6 +2462,88 @@
  //
  // -------------------------------------------------------------------------
  
@@ -3246,7 +3594,7 @@
  void ExtractPhyInput(const pPcieModelState_t const state, const unsigned int* const rawlinkin)
  {
      PktData_t linkin [MAX_LINK_WIDTH];
-@@ -1910,13 +2520,28 @@
+@@ -1910,13 +2553,37 @@
  
      for (idx = 0; idx < state->LinkWidth; idx++)
      {
@@ -3254,6 +3602,15 @@
 +        // openPCIE: a lane with its polarity inverted is received inverted (4.2.4.4)
 +        linkin[idx] = Decode (rawlinkin[idx] ^ (state->rx_invert[idx] ? 0x3ff : 0), state->usrconf.DisableScrambling,
 +                              state->usrconf.Disable8b10b, idx, state->LinkWidth, state->thisnode);
++
++        // openPCIE: the symbol a loopback slave echoes (SetLoopback()), and the
++        // compliance pattern, K28.5 D21.5 K28.5 D10.2 (4.2.8): OS_COMPLIANCE
++        state->last_rx[idx] = linkin[idx];
++        state->cp_hist[idx] = ((state->cp_hist[idx] << 9) | (linkin[idx] & 0x1ff)) & 0xfffffffffull;
++        if (state->cp_hist[idx] == (((uint64_t)COM << 27) | (0xb5ull << 18) | ((uint64_t)COM << 9) | 0x4a))
++        {
++            RxOsEvent(state, linkevent, idx, OS_COMPLIANCE);
++        }
  
          // ----- Extracting Ordered Sets/Training Sequences for each lane -----
  
@@ -3276,7 +3633,7 @@
              // If active OS, check that we haven't had a bad OS boundary.
              if (linkevent->OsState[idx] && ((linkevent->OsCount [idx] > 15) ||
                  (linkevent->OsState [idx] == IDL && linkevent->OsCount [idx] != 3) ||
-@@ -1945,11 +2570,17 @@
+@@ -1945,11 +2612,17 @@
                      // Update current state to input symbol
                      linkevent->OsState[idx] = linkin[idx];
                      // If we've seen 3 OS symbols (or just 1 for skip), then an OS event has triggered
@@ -3297,7 +3654,7 @@
                      }
                  }
                  else
-@@ -1958,8 +2589,21 @@
+@@ -1958,8 +2631,21 @@
                      // if skip is interrupted
                      if (linkevent->OsState [idx] != SKP)
                          DebugVPrint("ExtractPhyInput: Warning --- invalid control symbols seen on lane %d at node %d\n", idx, state->thisnode);
@@ -3319,7 +3676,7 @@
                  }
              // If active state (but not an OS symbol, caught above)
              // assume we're processing a training sequence
-@@ -1986,6 +2630,19 @@
+@@ -1986,6 +2672,19 @@
                  case  5: linkevent->Tseq[idx].control  = linkin[idx];
                      break;
                  case  6: linkevent->Tseq[idx].id       = linkin[idx];
@@ -3339,7 +3696,7 @@
                      break;
                  case  7: case  8: case  9: case 10:
                  case 11: case 12: case 13: case 14: case 15:
-@@ -1994,6 +2651,7 @@
+@@ -1994,6 +2693,7 @@
                          DebugVPrint("ExtractPhyInput: Warning --- invalid training sequence seen on at count %d, lane %d at node %d\n", linkevent->OsCount [idx], idx, state->thisnode);
                          linkevent->OsState [idx] = 0;
                          linkevent->OsCount [idx] = 0;
@@ -3347,7 +3704,7 @@
                      }
                      else if (linkevent->OsCount [idx] == 15)
                      {
-@@ -2001,6 +2659,7 @@
+@@ -2001,6 +2701,7 @@
                          ProcessOS(state, linkevent, idx, linkin[idx], &linkevent->Tseq[idx], state->vuser_os_cb, state->usrptr, state->thisnode);
                          linkevent->OsState [idx] = 0;
                          linkevent->OsCount [idx] = 0;
@@ -3355,7 +3712,7 @@
                      }
                      break;
                  }
-@@ -2010,6 +2669,7 @@
+@@ -2010,6 +2711,7 @@
          {
              // If not processing an OS/TS, flag to ProcessOS() an 'idle' status
              // in case it is checking for consecutive ordered sets
@@ -3363,7 +3720,7 @@
              ProcessOS(state, linkevent, idx, 0, NULL, state->vuser_os_cb, state->usrptr, state->thisnode);
          }
  
-@@ -2017,13 +2677,30 @@
+@@ -2017,13 +2719,30 @@
  
          if (linkin[idx] == STP || linkin[idx] == SDP)
          {
@@ -3396,7 +3753,7 @@
              // Allocate some space for a new packet data
              if ((state->pRxPktData = (PktData_t *)calloc((MAX_RAW_PKT_SIZE) * sizeof(PktData_t), 1)) == NULL)
              {
-@@ -2046,8 +2723,23 @@
+@@ -2046,8 +2765,23 @@
                  VWrite(PVH_FATAL, 0, 0, state->thisnode);
              }
  
@@ -3421,7 +3778,7 @@
              {
                  // Mark buffer with terminations
                  (state->pRxPktData)[state->RxDataIdx++] = PKT_TERMINATION;
-@@ -2069,12 +2761,18 @@
+@@ -2069,12 +2803,18 @@
                  pkt->data = state->pRxPktData;
                  pkt->seq  = (pkt->data[0] == SDP) ? DLLP_SEQ_ID : ((((pkt->data[1] & 0xff) << 8) | (pkt->data[2] & 0xff)) & 0xfff);
                  pkt->Retry = 0;
@@ -3441,7 +3798,7 @@
              }
          }
      }
-@@ -2107,29 +2805,65 @@
+@@ -2107,34 +2847,87 @@
  
  void TxFcInitInt (const pFlowControl_t const flw, const pUserConfig_t const usrcfg, const int node)
  {
@@ -3469,15 +3826,25 @@
 +            FC_INIT_WAIT(a7rc ? A7RC_INITFC_GAP : INITFC_DELAY, node);
          }
          flw->fc_init_count[0]++;
-     }
- 
++
++        // openPCIE: after a link down, the partner's whole set may have come in
++        // before this node's count got there, and the partner may be done: the
++        // move to FC_INIT1 then here, not only at a reception (RxFcInit())
++        if (flw->reinit && flw->rx_fc_state[0] == RCVD_ALL && flw->fc_init_count[0] >= FC_INIT_SENT_MIN)
++        {
++            flw->fc_state[0]      = INITFC_FI1;
++            flw->fc_init_count[0] = 0;
++            flw->rx_fc_state[0]   = 0;
++        }
++    }
++
 +    // openPCIE: the Artix-7 RC counts InitFC2 rounds from the first. Upstream
 +    // counts the InitFC1 round in which FI1 came in, too
 +    if (a7rc)
 +    {
 +        flw->fc_init_count[0] = 0;
-+    }
-+
+     }
+ 
      while (flw->fc_state[0] == INITFC_FI1 || flw->fc_state[0] == INITFC_FI2)
      {
 -        SendFC(DL_INITFC2_P,   0, usrcfg->InitFcHdrCr[0][FC_POST],    usrcfg->InitFcDataCr[0][FC_POST],    QUEUE, node);
@@ -3515,7 +3882,19 @@
          // Ensure that at least one InitFC2 set is transmitted, even if at INITFC_FI2 already
          if (flw->fc_state[0] == INITFC_FI2 && flw->fc_init_count[0] >= FC_INIT_SENT_MIN)
          {
-@@ -2148,6 +2882,11 @@
+             break;
+         }
++        // openPCIE: after a link down, FC_INIT2 ends on the partner's InitFC2 or
++        // UpdateFC (A7RC_FC_FI2(), 3.3.1), this set sent: UpdateFCs from now
++        if (flw->fc_state[0] == INITFC_FI2 && flw->reinit)
++        {
++            flw->fc_init_count[0] = FC_INIT_SENT_MIN;
++            break;
++        }
+     }
+ }
+ 
+@@ -2148,6 +2941,11 @@
      DebugVPrint("** Received InitFC type %d hdrval=%d dataval=%d rx_fc_state=%d fc_state=%d @ node %d\n",
              type, hdrval, dataval, flw->rx_fc_state[0], flw->fc_state[0], node);
  

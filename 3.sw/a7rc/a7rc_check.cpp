@@ -146,7 +146,16 @@ static int AckTable(const int gen)
 #define CHK_LTSSM_POLLING     1
 #define CHK_LTSSM_CONFIG      2
 #define CHK_LTSSM_RECOVERY    3
+#define CHK_LTSSM_DISABLED    4
+#define CHK_LTSSM_HOTRESET    5
+#define CHK_LTSSM_LOOPBACK    6
 #define CHK_LTSSM_L0          7
+#define CHK_LTSSM_L0S         8
+#define CHK_LTSSM_L1          9
+#define CHK_LTSSM_L2          10
+#define CHK_HOT_RESET_NS      1990000   // Hot Reset: 2 ms after the RC's last TS1 with it (4.2.6.11), less 10 us of link
+#define CHK_PM_GAP_SYM        32        // PM_Enter_* again: 4 Symbol Times of idle, other DLLPs and SKP between (5.3.2.1)
+#define CHK_COMPLIANCE_NS     24000000  // Polling.Active, then Polling.Compliance (4.2.6.2.1)
 #define CHK_PAD               0x1f7     // K23.7: Link or Lane Number not set
 #define CHK_EIOS_IDLE_NS      800       // Recovery.Speed: the shortest electrical idle (4.2.6.4.2)
 #define CHK_EIOS_FAIL_NS      6000      // ... after a failed speed negotiation
@@ -185,6 +194,8 @@ enum
     R_PL_L0_ONLY, R_PL_SPEED, R_PL_TS_FIELDS, R_PL_SKP, R_PL_EIOS, R_PL_IDLE_TO, R_CFG_MSI_CAP, R_TL_MSI,
     R_PME_ACK, R_CFG_SLOT_PWR, R_PL_TS_COUNT, R_UR_STATE, R_PL_OS_ONLY, R_PL_SKP_RX, R_MALFORMED, R_CPL_RX,
     R_FRAMING_RX, R_PL_TS_SHORT,
+    R_DL_DOWN, R_CFG_RESET, R_PL_HOT_RESET, R_PL_DISABLED, R_PM_L1_ENTRY, R_PM_SEQ, R_PL_L1_EXIT, R_PM_L23,
+    R_CFG_DEV_NUM, R_TL_RSVD_RX, R_DL_RSVD_RX, R_PL_LOOPBACK, R_PL_COMPLIANCE, R_PL_RX_L0S,
     R_NUM
 };
 
@@ -257,7 +268,7 @@ static Rule rules[R_NUM] =
     {"TL.ERR-MSG",      "6.2.5",   "Figure 6-2 (no AER): ERR_COR only with Correctable Error Reporting Enable, ERR_NONFATAL and ERR_FATAL only with theirs or SERR# Enable; and one within 100 us of each error the RC caused while it was on (a posted UR also needs UR Reporting Enable or SERR#)"},
     {"PL.L0-ONLY",      "4.2.6.4", "no TLP or DLLP from the endpoint's first TS1/TS2 of a training or Recovery until it can be in L0: the RC back in L0, or 16 symbol times and a DLLP after the RC began Configuration.Idle or Recovery.Idle"},
     {"PL.SPEED",        "4.2.6.4.3", "a speed change up only in a Recovery whose TS2s from the endpoint carried speed_change, to a rate they advertised (down to 2.5 GT/s: also the fallback, 4.2.6.4.2)"},
-    {"PL.TS-FIELDS",    "4.2.4.1", "TS1/TS2: Data Rate bit 1 set, bits 0, 3-5 0, speed_change not in Polling or Configuration, the same rates there; Training Control 0 but Disable Scrambling (bits 5-7 reserved; the RC directs no Hot Reset, Disable, Loopback or Compliance Receive); after Configuration, the Link and Lane Numbers it set, or PAD once Recovery.RcvrLock may have timed out to Configuration (24 ms)"},
+    {"PL.TS-FIELDS",    "4.2.4.1", "TS1/TS2: Data Rate bit 1 set, bits 0, 3-5 0, speed_change not in Polling or Configuration, the same rates there; Training Control 0 but Disable Scrambling (bits 5-7 reserved; Hot Reset, Disable Link and Loopback judged by PL.HOT-RESET, PL.DISABLED, PL.LOOPBACK; no Compliance Receive); after Configuration, the Link and Lane Numbers it set, or PAD once Recovery.RcvrLock may have timed out to Configuration (24 ms)"},
     {"PL.SKP",          "4.2.7.1", "SKP Ordered Sets, lane 0: in Polling, Configuration, Recovery (but while the endpoint is electrically idle there) and L0 never more than 1538 + Max_Payload_Size + 28 Symbol Times apart (4.2.7.2); in L0 one per 1180 to 1538 (give or take one per L0 period)"},
     {"PL.EIOS",         "4.2.4.2", "EIOS from the endpoint, lane 0: only in Recovery, on the way to Recovery.Speed (after TS2s with speed_change, at 2.5 GT/s with 5.0 GT/s on both sides; or, at 5.0 GT/s or back from a changed rate, after RcvrLock timed out with TS1 only, 4.2.6.4.1, or in RcvrCfg, after its TS2, once the RC sent EIOS, 4.2.6.4.3); one at 2.5 GT/s, two in a row at 5.0 GT/s; at least 32 TS2s with speed_change before (counted from its first); then electrically idle until the RC is, and for at least 800 ns after the later EIOS, 6 us without speed_change (4.2.6.4.2)"},
     {"PL.IDLE-TO",     "4.2.6.4.4", "Recovery.Idle without Idle data from the RC (make IDLE_TO=1): the endpoint times out after 2 ms (-5 us for its earlier start, +5%) to Recovery.RcvrLock, TS1s, not to Detect: the first timeout since L0 (idle_to_rlock_transitioned)"},
@@ -273,10 +284,26 @@ static Rule rules[R_NUM] =
     {"TL.CPL-RX",       "2.3.2",   "the endpoint as Requester (7.5.1.2): a Completion with UR sets Received Master Abort, with CA Received Target Abort; a poisoned CplD Detected Parity Error, and Master Data Parity Error only with Parity Error Response (2.7.2.2); the data of a read used (written back) only once it completed with SC, in CplDs split on the RCB (2.3.1.1), never that of a failed one or of an Unexpected Completion (2.3.2)"},
     {"PL.FRAMING-RX",   "4.2.2",   "a TLP from the RC with a framing error (its END as PAD) is a Receiver Error: dropped, Naked with the last good sequence number (3.5.3.1)"},
     {"PL.TS-SHORT",     "4.2.6.4.1", "with the RC's TS cut short (15 symbols), the endpoint leaves Recovery.RcvrLock (its first TS2) only after eight consecutive whole TS1 or TS2 from the RC (4.2.4.1)"},
+    {"DL.DOWN",         "2.9.1",   "after LinkUp went 0 (DL_Down, 3.2.1): the endpoint's first TLP has sequence number 0 (its retry buffer discarded), nothing from before comes (no Completion for an earlier request, no Ack before the RC's first TLP), and flow control starts with InitFC1 (FC.INIT-ORDER)"},
+    {"CFG.RESET",       "6.6.1",   "after a Function reset (LinkUp lost, 2.9.1; D3hot to D0 with No_Soft_Reset 0, 5.3.1.4) the first reads show the defaults: Command 10:0 0 (7.5.1.1), Device Control enables and Max_Payload_Size 0 (7.8.4), MSI Enable 0 (7.7), PowerState D0 (7.6); with No_Soft_Reset 1, D3hot to D0 keeps Command and BAR0"},
+    {"PL.HOT-RESET",    "4.2.6.11", "after the RC's TS1s with Hot Reset (from Recovery.Idle, 4.2.6.4.4): the endpoint sends TS1 with Hot Reset and its Link and Lane numbers, and stays in Hot Reset at least 2 ms after the RC's last (its next TS1/TS2 without the bit: Detect, Polling)"},
+    {"PL.DISABLED",     "4.2.6.9", "after the RC's TS1s with Disable Link: the endpoint sends 16 to 32 TS1 with Disable Link (lane 0), then EIOS, then is electrically idle until the RC leaves Disabled; then it trains from Detect"},
+    {"PM.L1-ENTRY",     "5.3.2.1", "the endpoint in D3hot (the RC's PMCSR write completed) initiates L1: PM_Enter_L1 (the tester waits 100 us); none in D0, and no PM_Active_State_Request_L1 (ASPM L1 not enabled, 5.4.1.2)"},
+    {"PM.L1-SEQ",       "5.3.2.1", "a PM handshake (PM_Enter_L1, PM_Enter_L23, 5.3.2.3): only once every TLP of the endpoint's is Acked and the PMCSR write completed; then no new TLP; PM_Enter_* at most 32 Symbol Times apart until the RC's PM_Request_Ack; its EIOS only after that Ack; nothing from it while the RC is in L1 or L2"},
+    {"PL.L1-EXIT",      "4.2.6.7.2", "out of L1 through Recovery (5.3.2.2): the link back in L0 with LinkUp held, not through Detect"},
+    {"PM.L23",          "5.3.2.3", "after its PME_TO_Ack, the endpoint initiates L2/L3 Ready: PM_Enter_L23 (the tester waits 100 us); never without a PME_TO_Ack before"},
+    {"CFG.DEV-NUM",     "7.3.1",   "a Type 0 Configuration Request is completed whatever its Device Number (successfully, for function 0); the numbers of a write captured (2.2.6.2; TL.CPL-ID, TL.REQ-ID)"},
+    {"TL.RSVD-RX",      "2.3",     "a request with reserved header bits set (DW0 byte 1 bits 7, 3, 1) is handled as without them: values in Reserved fields must be ignored by the Receiver; the write lands, the read completes with its data"},
+    {"DL.RSVD-RX",      "3.4.1",   "an Ack with reserved bits set is taken (Receivers ignore them): the TLPs it acknowledges are not sent again"},
+    {"PL.LOOPBACK",     "4.2.6.10", "the endpoint as loopback slave, after the RC's TS1s with Loopback: retransmits what it receives: the RC's Loopback.Active TS1s (N_FTS 1, 2, ...) come back in order, none lost; on the RC's EIOS it goes electrically idle, then trains from Detect"},
+    {"PL.COMPLIANCE",   "4.2.6.2.2", "the endpoint in Polling.Active 24 ms without the RC out of electrical idle goes to Polling.Compliance: the compliance pattern (4.2.8); back to Polling.Active once the RC leaves electrical idle (make COMPLIANCE=1)"},
+    {"PL.RX-L0S",       "4.2.6.6.1", "for an endpoint that advertises L0s support only: the RC's Tx_L0s (EIOS, idle, N_FTS FTS, SKP): the endpoint's receiver takes it, also with L0s disabled in its Link Control (5.4.1.1.1): no Recovery (its TS1) and no Nak, and the reads around it complete"},
 };
 
 static int PcieCapDw(void);
 static int MsiCapDw(void);
+static int PmCapDw(void);
+static void RxPmEnter(const bool l23);
 
 // ---- State ----------------------------------------------------------------
 
@@ -438,6 +465,7 @@ struct Req
     uint32_t reg, be, wdata;            // Cfg: the DW, First DW BE, the data written
     uint32_t rid, tc, attr;
     uint32_t fn;                        // the function addressed (Cfg), else 0
+    uint32_t dev;                       // ... the Device Number (Cfg), else 0
     uint32_t remaining;                 // memory reads: bytes still to come
     uint32_t addr;                      // memory reads: the next byte's address, low byte
     int      cap_bus, cap_dev;          // a Type 0 CfgWr: what the endpoint captures, else -1
@@ -504,6 +532,45 @@ static bool     skp_rx_ts     = false;
 // PL.TS-SHORT: the RC's TS cut short (ChkTsShort()), judged at the endpoint's
 // first TS2 of the Recovery
 static bool     ts_short_on   = false;
+
+// DL.DOWN: LinkUp lost (ChkLinkDown()): the requests outstanding then, whose
+// Completions must never come; the endpoint's first TLP since; an Ack before the RC's
+static bool     req_stale[256];
+static bool     dl_down_first = false;
+static bool     dl_down_open  = false;
+static bool     dl_down_acks  = false;          // ... until its first Ack in range since
+// CFG.RESET: the DWs whose next read must show their defaults (a Function
+// reset), or the value before (No_Soft_Reset 1); BAR0 too then
+static bool     cfg_reset_pend[CFG_DWS];
+static bool     cfg_keep_pend[CFG_DWS];
+static uint32_t cfg_keep_val[CFG_DWS];
+// PL.HOT-RESET, PL.DISABLED, PL.LOOPBACK, PL.COMPLIANCE, PL.RX-L0S: a window the
+// tester opened (ChkDirected(), ChkLoopback(), ChkCompliance(), ChkRxL0s())
+static bool     hr_open = false, hr_echo = false, hr_nums = true;
+static uint64_t hr_end  = 0;                    // the RC left Hot Reset (its LinkUp 0)
+static bool     dis_open = false, dis_eios = false, dis_after = false;
+static unsigned dis_n    = 0;
+static bool     lb_open = false, lb_bad = false, lb_in = false;   // ... lb_in: the RC was in Loopback since
+static unsigned lb_next = 1, lb_got = 0, lb_entry = 0;
+static bool     cp_open = false;
+static unsigned cp_n    = 0;
+static uint64_t cp_t0   = 0, cp_first = 0;
+static bool     l0s_open = false, l0s_ts = false;
+static unsigned l0s_naks = 0;
+// PM: PowerState as the RC wrote it; a PME_TO_Ack seen (PM.L23); a handshake
+// from the endpoint open (its first PM_Enter_*), its kind, the last one's time,
+// the RC's PM_Request_Ack since; the endpoint electrically idle after it (L1
+// or L2/L3 Ready), and the link downs then (PL.L1-EXIT)
+static uint32_t pm_dstate  = 0;
+static bool     pme_acked  = false;
+static bool     pm_hs_open = false, pm_hs_l23 = false, pm_rc_ack = false;
+static uint64_t pm_last_ns = 0;
+static bool     pm_low     = false, pm_low_l23 = false;
+// DL.RSVD-RX: the RC's Ack with reserved bits set (FAULT_TX_ACK_RSVD) and what it Acked
+static bool     ack_rsvd_open = false;
+static int      ack_rsvd_seq  = 0;
+// TL.MALFORMED: a Malformed PME_Turn_Off (TC 1-7): its PME_TO_Ack would show it taken
+static bool     mal_pme       = false;
 
 // ---- Helpers --------------------------------------------------------------
 
@@ -631,6 +698,22 @@ static const char *Framing(const PktData_t *d, const bool tlp)
 
 static void RxAckNak(const bool nak, const int seq)
 {
+    // DL.DOWN: since LinkUp went 0 the RC sent no TLP: an Ack or Nak is from before
+    if (dl_down_open)
+    {
+        Check(R_DL_DOWN, seq == 0xfff, "%s %d after the link went down, before any TLP of the RC's: from before (3.2.1)",
+              nak ? "Nak" : "Ack", seq);
+        return;
+    }
+    // ... and one for a sequence number the RC has not sent since: NEXT_RCV_SEQ not reset
+    bool in_range = NotBehind(rc_last_seq, seq, 4096) && NotBehind(seq, rc_acked, 4096);
+    if (dl_down_acks && !in_range)
+    {
+        Check(R_DL_DOWN, false, "%s %d: the RC sent up to %d since the link went down: its NEXT_RCV_SEQ from before (3.2.1)",
+              nak ? "Nak" : "Ack", seq, rc_last_seq);
+        return;
+    }
+    dl_down_acks &= !in_range;
     Check(R_NAK, !nak || rc_bad_seq >= 0 || chk_slips, "Nak, sequence number %d", seq);
     ep_slip_naks += nak && rc_bad_seq < 0 && chk_slips;
     ep_naks += nak;
@@ -824,6 +907,14 @@ static void RxDllp(const PktData_t *d)
     {
         RxFc(base, d);
     }
+    else if (type == DL_PM_ENTER_L1 || type == DL_PM_ENTER_L23)
+    {
+        RxPmEnter(type == DL_PM_ENTER_L23);
+    }
+    else if (type == DL_PM_REQ_L1)
+    {
+        Check(R_PM_L1_ENTRY, false, "PM_Active_State_Request_L1: ASPM L1 is not enabled (5.4.1.2)");
+    }
 }
 
 // ---- Transaction Layer ----------------------------------------------------
@@ -990,7 +1081,9 @@ static void TxRequest(const PktData_t *d)
         ep_bme = true;                          // the endpoint may act on it before its Completion
     }
     r.fn      = r.cfg ? H(d, 9) & 7 : 0;
+    r.dev     = r.cfg ? H(d, 9) >> 3 : 0;
     r.cfg0    = type == 0x04 && r.fn == 0;
+    req_stale[H(d, 6)] = false;                 // DL.DOWN: the tag in use again
     r.reg     = ((H(d, 10) & 0xf) << 6) | (H(d, 11) >> 2);
     r.be      = GET_TLP_FBE(d);
     r.wdata   = (r.cfg && wr) ? ((d[TLP_DATA_OFFSET32] & 0xff) | ((d[TLP_DATA_OFFSET32 + 1] & 0xff) << 8) |
@@ -1099,8 +1192,16 @@ static void RxTlpHeader(const PktData_t *d, const uint32_t symbols, const uint32
     }
     if (msg)
     {
+        if (H(d, 7) == MSG_PME_TO_ACK && !pme_pend && mal_pme)
+        {
+            Check(R_MALFORMED, false, "PME_TO_Ack for a PME_Turn_Off on TC 1-7, which is Malformed (2.2.8.2): taken");
+            mal_pme = false;
+            ErrMsgSeen(H(d, 7));
+            return;
+        }
         if (H(d, 7) == MSG_PME_TO_ACK)
         {
+            pme_acked = true;                   // PM.L23: L2/L3 Ready next
             Check(R_PME_ACK, pme_pend, "PME_TO_Ack with no PME_Turn_Off before it");
             Check(R_PME_ACK, H(d, 0) == (TL_MSG | MSG_ROUTE_GATHER), "PME_TO_Ack with Fmt/Type 0x%02x, 0x%02x expected",
                   H(d, 0), TL_MSG | MSG_ROUTE_GATHER);
@@ -1214,6 +1315,63 @@ static int MsiCapDw(void)
         ptr = (cfg_first[ptr / 4] >> 8) & 0xfc;
     }
     return -1;
+}
+
+// The PM Capability's first DW, likewise; -1 if none
+static int PmCapDw(void)
+{
+    if (!cfg_seen[0x0d])
+    {
+        return -1;
+    }
+    uint32_t ptr = cfg_first[0x0d] & 0xfc;
+    for (int n = 0; n < 48 && ptr >= 0x40 && cfg_seen[ptr / 4]; n++)
+    {
+        if ((cfg_first[ptr / 4] & 0xff) == 0x01)
+        {
+            return ptr / 4;
+        }
+        ptr = (cfg_first[ptr / 4] >> 8) & 0xfc;
+    }
+    return -1;
+}
+
+// A PM_Enter_L1 or PM_Enter_L23 from the endpoint (PM.L1-ENTRY, PM.L23,
+// PM.L1-SEQ): the first of a handshake only in D3hot, or after its PME_TO_Ack,
+// with all its TLPs Acked and the PMCSR write completed; then again and again,
+// at most CHK_PM_GAP_SYM apart, until the RC's PM_Request_Ack
+static void RxPmEnter(const bool l23)
+{
+    if (!pm_hs_open)
+    {
+        if (l23)
+        {
+            Check(R_PM_L23, pme_acked, "PM_Enter_L23 with no PME_TO_Ack before it");
+        }
+        else
+        {
+            Check(R_PM_L1_ENTRY, pm_dstate != 0, "PM_Enter_L1 in D0: no ASPM L1, so only a D-state may ask for it");
+        }
+        int  pm   = PmCapDw();
+        bool open = false;
+        for (const Req &r : req)
+        {
+            open |= r.live && r.cfg0 && r.kind == REQ_IO_CFG_WR && pm >= 0 && (int)r.reg == pm + 1;
+        }
+        bool acked = ep_acked == ((ep_next_seq - 1) & 0xfff);
+        Check(R_PM_SEQ, acked && !open && (!l23 || pme_acked), "the first PM_Enter_%s with %s", l23 ? "L23" : "L1",
+              open ? "the RC's PMCSR write not yet completed" : !acked ? "its TLPs not all Acked" : "its PME_TO_Ack not sent");
+        pm_hs_open = true;
+        pm_hs_l23  = l23;
+        pm_rc_ack  = false;
+    }
+    else if (!pm_rc_ack)
+    {
+        uint64_t gap = (Now() - pm_last_ns) / ((GetLinkSpeed(chk_node) == 2) ? 2 : 4);
+        Check(R_PM_SEQ, gap <= CHK_PM_GAP_SYM, "PM_Enter_%s again %llu Symbol Times after the last, at most %d", l23 ? "L23" : "L1",
+              (unsigned long long)gap, CHK_PM_GAP_SYM);
+    }
+    pm_last_ns = Now();
 }
 
 // Read-only and RW1C bits per DW (7.5.1, 7.8): the IDs, Class Code,
@@ -1400,11 +1558,36 @@ static void CfgWritten(const Req &r)
         err_en_may  = (err_en_may & ~ErrEnMask(k)) | ErrEnBits(k, r.wdata);
         err_en_sure = (err_en_sure & ~ErrEnMask(k)) | ErrEnBits(k, r.wdata);
     }
+    // PM.L1-ENTRY: PowerState (PMCSR 1:0)
+    int pm = PmCapDw();
+    if (pm >= 0 && k == pm + 1 && (r.be & 1))
+    {
+        pm_dstate = r.wdata & 3;
+    }
 }
 
 // A Type 0 CfgRd of function 0 completed with 'v'
 static void CfgRead(const int k, const uint32_t v)
 {
+    // CFG.RESET: the first read after a Function reset: the defaults; with
+    // No_Soft_Reset 1, the value before D3hot
+    if (cfg_reset_pend[k])
+    {
+        int      pc = PcieCapDw(), m = MsiCapDw(), pm = PmCapDw();
+        uint32_t bad = (k == 1) ? v & 0x7ff : (k == pc + 2) ? v & 0xef : (k == m) ? v & 0x10000 : (k == pm + 1) ? v & 3 : 0;
+        const char *what = (k == 1) ? "Command 10:0" : (k == pc + 2) ? "Device Control enables, Max_Payload_Size" :
+                           (k == m) ? "MSI Enable" : "PowerState";
+        Check(R_CFG_RESET, !bad, "DW %03xh 0x%08x after a Function reset: %s not 0 (0x%x)", k * 4, v, what, bad);
+        cfg_reset_pend[k] = false;
+    }
+    if (cfg_keep_pend[k])
+    {
+        uint32_t mask = (k == 1) ? 0x7ff : 0xfffffff0;
+        Check(R_CFG_RESET, !((v ^ cfg_keep_val[k]) & mask), "DW %03xh 0x%08x after D3hot to D0 with No_Soft_Reset 1, 0x%08x before: "
+              "the Function reset", k * 4, v, cfg_keep_val[k]);
+        cfg_keep_pend[k] = false;
+    }
+
     // Device Status after an Unsupported Request: UR Detected, and without
     // Role-Based Error Reporting also Non-Fatal Error Detected (6.2, Figure
     // 6-2); none once read clear with no Unsupported Request since
@@ -1594,6 +1777,12 @@ static void CfgReport(void)
               "PCIe Capabilities 0x%04x (version %u, type %u), Device Capabilities 0x%08x (Role-Based Error Reporting %u)",
               caps, ver, type, cfg_first[p + 1], (cfg_first[p + 1] >> 15) & 1);
     }
+    if (p >= 0 && cfg_seen[p + 3])
+    {
+        // information only (project decision: L0s not required of a minimal endpoint)
+        VPrint("===> Checker: Link Capabilities ASPM Support %u%u (L0s %s)\n", (cfg_first[p + 3] >> 11) & 1, (cfg_first[p + 3] >> 10) & 1,
+               ((cfg_first[p + 3] >> 10) & 1) ? "supported" : "not supported: 00b is reserved in 2.1, allowed by the ASPM Optionality ECN");
+    }
     if (p >= 0 && cfg_seen[p + 3] && cfg_seen[p + 4])
     {
         uint32_t lcap = cfg_first[p + 3], lsta = cfg_first[p + 4] >> 16;
@@ -1735,6 +1924,13 @@ static void RxCpl(const PktData_t *d)
         Check(R_MALFORMED, false, "a Completion (tag %u, status %u) for a Malformed request: it must be dropped", tag, status);
         return;
     }
+    // DL.DOWN: for a request sent before the link went down
+    if (!r.live && req_stale[tag])
+    {
+        Check(R_DL_DOWN, false, "a Completion (tag %u, status %u) for a request sent before the link went down (2.9.1: "
+              "discarded)", tag, status);
+        return;
+    }
     Check(R_CPL_MATCH, r.live && rid == r.rid, "Completion tag %u, Requester ID 0x%04x: %s 0x%04x", tag, rid,
           r.live ? "the request's" : "no request outstanding, last", r.rid);
     if (!r.live)
@@ -1863,6 +2059,12 @@ static void RxCpl(const PktData_t *d)
                   r.expect_ur ? "an unsupported" : "a supported", status);
         }
 
+        // CFG.DEV-NUM: a Type 0 one to another Device Number: completed (7.3.1)
+        if (r.cfg0 && r.dev != 0 && !r.expect_ur)
+        {
+            Check(R_CFG_DEV_NUM, sc, "tag %u: a Type 0 Configuration Request to device %u, function 0: status %u", tag, r.dev, status);
+        }
+
         // Configuration space
         if (r.cfg && r.fn != 0 && cfg_seen[3] && !(cfg_first[3] & 0x00800000))
         {
@@ -1921,8 +2123,24 @@ static void RxTlp(const pPkt_t pkt, const int edb)
 
     Check(R_TLP_EARLY, ep_init2_seen || rc_init2_sent, "TLP sequence number %d before FC_INIT2 could end", pkt->seq);
 
+    // PM.L1-SEQ: TLP scheduling stopped from the first PM_Enter_* (5.3.2.1 step 3)
+    if (pm_hs_open)
+    {
+        Check(R_PM_SEQ, false, "TLP %d after its PM_Enter_%s", pkt->seq & 0xfff, pm_hs_l23 ? "L23" : "L1");
+    }
+
     // Sequence number: the next new one, or a replay
     int seq = pkt->seq & 0xfff;
+
+    // DL.DOWN: the first since LinkUp went 0 has NEXT_TRANSMIT_SEQ 0 (3.2.1);
+    // judged once, then the count goes on from it
+    if (dl_down_first)
+    {
+        dl_down_first = false;
+        Check(R_DL_DOWN, seq == 0, "its first TLP after the link went down: sequence number %d, 0 expected (the retry buffer "
+              "discarded, NEXT_TRANSMIT_SEQ reset)", seq);
+        ep_next_seq = seq;
+    }
     if (seq == ep_next_seq)
     {
         Check(R_SEQ, true, "");
@@ -2051,6 +2269,13 @@ static void RxTlp(const pPkt_t pkt, const int edb)
             }
             ep_ts_since = false;
         }
+        // DL.RSVD-RX: a TLP the RC's Ack with reserved bits set covered
+        if (ack_rsvd_open && NotBehind(ack_rsvd_seq, seq, 4096))
+        {
+            Check(R_DL_RSVD_RX, false, "TLP %d sent again after the RC's Ack %d with reserved bits set: the Ack was not taken",
+                  seq, ack_rsvd_seq);
+            ack_rsvd_open = false;
+        }
         ep_last_rpl   = (seq == ((ep_next_seq - 1) & 0xfff)) ? -1 : seq;   // the newest TLP ends the replay
         ep_tx_ns[seq] = L0Now();
         ep_rpl_tlps++;
@@ -2098,11 +2323,24 @@ static void TxPkt(const pPkt_t pkt)
     {
         int type = d[1] & 0xff;
         int base = ((type & 0x40) || (type & 0x80)) ? (type & 0xf8) : type;
+        if (type == DL_PM_REQ_ACK && pm_hs_open)
+        {
+            pm_rc_ack = true;                   // PM.L1-SEQ: the endpoint's EIOS may follow
+        }
         if (base == DL_ACK || base == DL_NAK)
         {
             // The replay timer's late bound: an unAcked TLP waits at most
             // twice the timer for its replay (3.5.2.1, +100%)
             int      a     = ((d[3] & 0xf) << 8) | (d[4] & 0xff);
+
+            // DL.RSVD-RX: the RC's Ack with reserved bits set (FAULT_TX_ACK_RSVD):
+            // what it Acks must not come again
+            if ((rc_fault_arm & FAULT_TX_ACK_RSVD) && base == DL_ACK && ((d[2] & 0xff) || (d[3] & 0xf0)))
+            {
+                rc_fault_arm &= ~FAULT_TX_ACK_RSVD;
+                ack_rsvd_open = true;
+                ack_rsvd_seq  = a;
+            }
 
             // The RC's Ack for a TLP the endpoint never sent (ChkFault()): a
             // Data Link Protocol Error, discarded, logged Fatal (3.5.2.1)
@@ -2165,6 +2403,7 @@ static void TxPkt(const pPkt_t pkt)
 
     // A TLP: new ones consume the endpoint's credits, and wait for an Ack
     int seq = pkt->seq & 0xfff;
+    dl_down_open = false;                       // DL.DOWN: Acks from now on are for these
 
     // The RC's last Completion to one of the endpoint's requests
     if (seq == ((rc_last_seq + 1) & 0xfff) && (H(d, 0) & 0x1f) == 0x0a && ep_bus >= 0 &&
@@ -2208,7 +2447,9 @@ static void TxPkt(const pPkt_t pkt)
         uint32_t wire = (sym > 8 + hdr) ? (sym - 8 - hdr) / 4 : 0;    // DWs after the header: STP, sequence, LCRC, END
         bool     wr   = H(d, 0) & TL_TYPE_WRITE;
         uint32_t ft   = H(d, 0), ty = ft & 0x1f;
-        bool     def  = ((ty == 0x00 || ty == 0x01) && (ft >> 5) <= 3) || ty == 0x04 || ty == 0x05 || ty == 0x02;
+        bool     def  = ((ty == 0x00 || ty == 0x01) && (ft >> 5) <= 3) || ty == 0x04 || ty == 0x05 || ty == 0x02 ||
+                        (ty & 0x18) == 0x10;      // a Message on TC 1-7 (2.2.8.2, 2.2.8.3): its Type is defined
+        mal_pme      |= (ty & 0x18) == 0x10 && H(d, 7) == MSG_PME_OFF;
         if (!def || wire != (wr ? Len(d) : 0) + TLP_HAS_DIGEST(d))
         {
             fc_mal_off    = true;
@@ -2223,7 +2464,7 @@ static void TxPkt(const pPkt_t pkt)
                 nowrite[a + i] = {(uint8_t)(p[i] & 0xff), R_MALFORMED};
             }
         }
-        if (!wr)
+        if (!wr && (ty & 0x18) != 0x10)
         {
             mal_tag       = H(d, 6);            // a non-posted one: no Completion may answer it
             mal_tag_until = Now() + 200000;
@@ -2371,6 +2612,7 @@ static bool     pl_rec_ts2     = false;     // and the endpoint sent TS2 since (
 // Polling.Configuration; its last TS1/TS2, and the SKPs since, for the Idle
 // data before its first packet; the least of each, for the report
 static bool     pl_tsc_poll    = true;
+static unsigned pl_tsc_slack   = 0;         // TS1s the RC may miss: on the serial line, the first after electrical idle (a link down)
 static unsigned pl_tsc_ts1     = 0;
 static bool     pl_tsc_run     = false;
 static bool     pl_tsc_pad     = false;
@@ -2394,6 +2636,13 @@ static void PlTick(void)
     if (l0 == pl_l0_ns || GetLtssmState(chk_node) != CHK_LTSSM_L0)
     {
         return;
+    }
+    // PL.L1-EXIT: back in L0 from L1 with LinkUp held (a link down judges it
+    // too: ChkLinkDown())
+    if (pm_low && !pm_low_l23)
+    {
+        Check(R_PL_L1_EXIT, true, "");
+        pm_low = false;
     }
     int spd = GetLinkSpeed(chk_node);
     if (pl_cfg_set && spd != pl_speed)
@@ -2482,7 +2731,7 @@ static void PlTsCount(const int type, const pTS_t ts, const uint64_t now)
         // number it never was in Polling: the count starts again
         if (pl_tsc_poll && pad)
         {
-            Check(R_PL_TS_COUNT, pl_tsc_ts1 >= CHK_POLL_TS1, "Polling.Active: %u TS1 before its first TS2, at least %d",
+            Check(R_PL_TS_COUNT, pl_tsc_ts1 + pl_tsc_slack >= CHK_POLL_TS1, "Polling.Active: %u TS1 before its first TS2, at least %d",
                   pl_tsc_ts1, CHK_POLL_TS1);
             pl_tsc_min_ts1 = (pl_tsc_ts1 < pl_tsc_min_ts1) ? pl_tsc_ts1 : pl_tsc_min_ts1;
             pl_tsc_poll    = false;
@@ -2566,8 +2815,118 @@ static void PlOsOnly(const int type)
           "a symbol outside any ordered set", st, pl_os_last == TS1_ID ? "TS1" : pl_os_last == TS2_ID ? "TS2" : "training");
 }
 
+// The windows the tester opened, on an ordered set from the endpoint, lane 0:
+// PL.HOT-RESET, PL.DISABLED, PL.LOOPBACK, PL.RX-L0S, PM.L1-SEQ (its EIOS).
+// True when the ordered set is judged here only (a TS with Hot Reset, Disable
+// Link or Loopback; an EIOS that ends a PM handshake or begins Disabled)
+static bool PlWindows(const int type, const pTS_t ts, const int st, const uint64_t now)
+{
+    int ctl = ts ? ts->control & 0xff : 0;
+    // PL.RX-L0S: no Recovery (its TS1/TS2) while the RC goes in and out of L0s
+    l0s_ts |= l0s_open && (type == TS1_ID || type == TS2_ID);
+    // PL.HOT-RESET: its TS1 with Hot Reset and its numbers; then 2 ms after the
+    // RC left Hot Reset its first without: Detect, Polling
+    if (hr_open && type == TS1_ID && (ctl & 0x01))
+    {
+        hr_echo  = true;
+        hr_nums &= !pl_cfg_set || (ts->linknum == pl_cfg_link[0] && ts->lanenum == pl_cfg_lane[0]);
+        return true;
+    }
+    if (hr_open && hr_end && (type == TS1_ID || type == TS2_ID))
+    {
+        uint64_t held = now - hr_end;
+        Check(R_PL_HOT_RESET, hr_echo && hr_nums && held >= CHK_HOT_RESET_NS,
+              "the endpoint's TS%d without Hot Reset %.3f us after the RC left Hot Reset: %s", type == TS1_ID ? 1 : 2, held / 1000.0,
+              !hr_echo ? "it sent no TS1 with Hot Reset" : !hr_nums ? "its TS1 with Hot Reset had other Link or Lane numbers" :
+              "less than 2 ms in Hot Reset");
+        hr_open = false;
+    }
+    // PL.DISABLED: 16 to 32 TS1 with Disable Link, EIOS, electrical idle, then
+    // Detect: its first TS1 with PAD judges
+    if (dis_open && type == TS1_ID && (ctl & 0x02))
+    {
+        dis_n++;
+        dis_after |= dis_eios;
+        return true;
+    }
+    if (dis_open && type == IDL)
+    {
+        dis_eios = true;
+        pl_eios_n = 0;
+        return true;
+    }
+    if (dis_open && (type == TS1_ID || type == TS2_ID || type == SKP))
+    {
+        bool pad = type == TS1_ID && ts->linknum == CHK_PAD && ts->lanenum == CHK_PAD;
+        if (!pad && st == CHK_LTSSM_DISABLED)
+        {
+            dis_after |= dis_eios;              // not idle after its EIOS
+            return true;
+        }
+        if (pad || st == CHK_LTSSM_POLLING || st == CHK_LTSSM_CONFIG)
+        {
+            Check(R_PL_DISABLED, dis_eios && !dis_after && dis_n >= 16 && dis_n <= 32,
+                  "the endpoint in Disabled: %u TS1 with Disable Link (16 to 32), %s%s", dis_n, dis_eios ? "its EIOS" : "no EIOS",
+                  dis_after ? ", then not electrically idle" : "");
+            dis_open = false;
+        }
+    }
+    // PL.LOOPBACK: the RC's Loopback.Active TS1s back, in order (N_FTS 1, 2, ...)
+    if (lb_open && type == TS1_ID && (ctl & 0x04))
+    {
+        unsigned n = ts->n_fts & 0xff;
+        if (n != lb_entry)
+        {
+            lb_bad |= n != lb_next;
+            lb_next = n + 1;
+            lb_got++;
+        }
+        return true;
+    }
+    if (lb_open && (st == CHK_LTSSM_LOOPBACK) && (type == IDL || type == SKP))
+    {
+        pl_eios_n = 0;
+        return true;                            // its echo of the RC's EIOS and SKP
+    }
+    lb_in |= lb_open && st == CHK_LTSSM_LOOPBACK;
+    if (lb_open && lb_in && st != CHK_LTSSM_LOOPBACK && (type == TS1_ID || type == TS2_ID))
+    {
+        ChkLoopback(false, GetLtssmLoopbackTs(chk_node));   // the RC back in Detect, Polling: judged now
+    }
+    // PM.L1-SEQ: its EIOS ends the handshake, after the RC's PM_Request_Ack;
+    // electrically idle then (L1, L2/L3 Ready)
+    if (pm_hs_open && type == IDL)
+    {
+        Check(R_PM_SEQ, pm_rc_ack, "the endpoint's EIOS before the RC's PM_Request_Ack (PM_Enter_%s)", pm_hs_l23 ? "L23" : "L1");
+        pm_hs_open  = false;
+        pm_low      = true;
+        pm_low_l23  = pm_hs_l23;
+        pl_ep_eidle = true;
+        pl_eios_n   = 0;
+        return true;
+    }
+    if (pm_low && type == IDL)
+    {
+        return true;                            // a second EIOS (5.0 GT/s)
+    }
+    return false;
+}
+
 static void OsMonitor(int type, int lane, pTS_t ts, void *usrptr)
 {
+    if (type == OS_COMPLIANCE)
+    {
+        if (lane == 0 && cp_open)
+        {
+            cp_first = cp_n++ ? cp_first : GetLinkTimeNs(chk_node);
+        }
+        if (lane == 0)
+        {
+            pl_ep_training = false;             // no ordered sets in Polling.Compliance: PL.OS-ONLY from its next TS
+            pl_os_last     = IDL;
+        }
+        return;
+    }
     if (type == OS_CUT || type == OS_STRAY)
     {
         if (lane == 0)
@@ -2579,7 +2938,22 @@ static void OsMonitor(int type, int lane, pTS_t ts, void *usrptr)
     PlTick();
     uint64_t now  = GetLinkTimeNs(chk_node);
     int      st   = GetLtssmState(chk_node);
+    st            = (st == CHK_LTSSM_L0S) ? CHK_LTSSM_L0 : st;   // the RC's transmitter only: the endpoint's in L0
     bool     train = st == CHK_LTSSM_POLLING || st == CHK_LTSSM_CONFIG;
+    if (lane == 0 && PlWindows(type, ts, st, now))
+    {
+        // Hot Reset, Disabled, Loopback, the end of a PM handshake: electrical
+        // idle (or a Detect) next, so no training is under way for PL.OS-ONLY
+        // until the endpoint's next TS1/TS2 of its own
+        pl_ep_training = false;
+        pl_ep_ts_ns    = now;
+        pl_os_last     = IDL;
+        return;
+    }
+    if (lane != 0 && (hr_open || dis_open || lb_open) && ts && (ts->control & 0x07))
+    {
+        return;                                 // lanes 1-3: as lane 0
+    }
     if (lane == 0 && (type == TS1_ID || type == TS2_ID || type == IDL))
     {
         pl_os_last = type;
@@ -2610,7 +2984,7 @@ static void OsMonitor(int type, int lane, pTS_t ts, void *usrptr)
         pl_ep_eidle = false;
         pl_skp_base = now;
     }
-    if (st != CHK_LTSSM_RECOVERY)
+    if (st != CHK_LTSSM_RECOVERY && !pm_low)    // (in L1 or L2/L3 Ready: idle until it leaves, lanes 1-3's EIOS after lane 0's)
     {
         pl_ep_eidle = false;
     }
@@ -2802,6 +3176,13 @@ static void Monitor(const pPkt_t pkt, const int rx, const int edb, void *usrptr)
     PlTick();
     if (rx)
     {
+        // PM.L1-SEQ: nothing from the endpoint while the RC is in L1 or L2
+        int st = GetLtssmState(chk_node);
+        if (pm_low && (st == CHK_LTSSM_L1 || st == CHK_LTSSM_L2))
+        {
+            Check(R_PM_SEQ, false, "a %s from the endpoint while the link is in %s", pkt->seq == DLLP_SEQ_ID ? "DLLP" : "TLP",
+                  st == CHK_LTSSM_L1 ? "L1" : "L2/L3 Ready");
+        }
         PlEiosEnd(GetLinkTimeNs(chk_node));
         pl_ep_pkt = true;
         // The endpoint is in L0 once it has had 8 idle symbols from the RC in
@@ -2850,6 +3231,115 @@ static void Monitor(const pPkt_t pkt, const int rx, const int edb, void *usrptr)
     }
 }
 
+// ---- LinkUp lost ------------------------------------------------------------
+
+// The RC's LinkUp went 0 (ltssm.c's SetLinkDownMonitor(), after its
+// ResetDll()): the endpoint's Data Link Layer and Function must reset too. What
+// the checker kept of the link starts again (sequence numbers, Acks, credits,
+// flow control, requests, captured numbers, enables, the memory shadow); the
+// requests outstanding become stale (DL.DOWN), the next reads of the reset
+// registers are judged (CFG.RESET)
+static void ChkLinkDown(const int node, void *usrptr)
+{
+    (void)node; (void)usrptr;
+    VPrint("===> Checker: LinkUp went 0 at %.3f us: the link and the endpoint's Function judged as new from here\n", Now() / 1000.0);
+    if (GetLtssmState(chk_node) == CHK_LTSSM_HOTRESET)
+    {
+        hr_end = Now();
+    }
+    if (pm_low && !pm_low_l23)
+    {
+        Check(R_PL_L1_EXIT, false, "L1 left through Detect, LinkUp lost: Recovery expected (4.2.6.7.2)");
+    }
+    pm_low = pm_hs_open = pm_rc_ack = false;
+    pme_acked = false;
+    pm_dstate = 0;
+    if (cp_open)
+    {
+        cp_t0 = Now();                          // the RC electrically idle from here (SetLtssmDetectHold())
+    }
+
+    // Data Link Layer and flow control
+    ep_next_seq   = 0;
+    rc_nak_since  = rc_nak_owed = false;
+    rc_last_seq   = rc_acked = 0xfff;
+    ep_acked      = ep_acked_prev = 0xfff;
+    ep_ack_ns     = ep_ack_prev_ns = L0Now();
+    ep_last_rpl   = -1;
+    rc_init2_sent = ep_init2_seen = false;
+    rc_bad_seq    = rc_dup_seq = -1;
+    rc_bad_frame  = false;
+    rc_fault_arm  = 0;
+    ep_rpl_noprog[0] = ep_rpl_noprog[1] = 0;
+    ep_rpl_ok[0]     = ep_rpl_ok[1]     = true;
+    ep_ts_since   = false;
+    ack_rsvd_open = false;
+    for (int s = 0; s < 4096; s++)
+    {
+        rc_pending[s] = false;
+    }
+    ep_fc_kind = ep_fc_next = 0;
+    for (int t = 0; t < FC_NUMTYPES; t++)
+    {
+        ep_init1_valid[t] = rc_fc_valid[t] = false;
+        ep_lim_hdr[t] = ep_lim_data[t] = rc_cons_hdr[t] = rc_cons_data[t] = ep_cons_hdr[t] = ep_cons_data[t] = 0;
+        ep_fc_last_ns[t] = 0;
+    }
+    fc_return_off = fc_mal_off = false;
+
+    // Transaction Layer: requests outstanding are gone, never completed
+    for (int tag = 0; tag < 256; tag++)
+    {
+        req_stale[tag] = req[tag].live;
+        req[tag].live  = false;
+        ur_next[tag]   = 0;
+    }
+    mal_tag = -1;
+    mal_pme = false;
+    mem.clear();
+    maybe.clear();
+    nowrite.clear();
+
+    // the Function's state: numbers, enables, status, Max_Payload_Size
+    ep_bus = ep_dev = -1;
+    ep_bme = cmd_per = false;
+    msi_en = msi_addr_set = false;
+    msi_mme = 0;
+    err_en_may = err_en_sure = 0;
+    for (int em = 0; em < EM_NUM; em++)
+    {
+        err_pend[em] = false;
+    }
+    pme_pend = sspl_sent = false;
+    poison_status = poison_dev = poison_np = false;
+    ur_since = 0;
+    ur_clear = false;
+    corr_since = fatal_since = false;
+    rxcpl_ur = rxcpl_ca = rxcpl_poison = rxcpl_err_nf = cpl_lost_open = false;
+    cfg_sc_seen = false;                        // CRS allowed again (2.3.1)
+    chk_mps = 128;
+    for (int k = 0; k < CFG_DWS; k++)
+    {
+        cfg_wr_pend[k] = cfg_keep_pend[k] = false;
+    }
+    ChkFnReset();
+
+    // Physical Layer: trained again from Detect
+    pl_cfg_set     = false;
+    pl_train_rates = -1;
+    pl_eios_n      = 0;
+    pl_tsc_poll    = true;
+    pl_tsc_run     = false;
+    pl_tsc_ts1     = 0;
+#ifdef SIM_SERIAL
+    pl_tsc_slack   = 1;                         // its receiver locks on again after electrical idle
+#endif
+    pl_ep_eidle    = false;
+    pl_rec_ts2     = false;
+
+    dl_down_first = dl_down_open = dl_down_acks = true;
+}
+
 // ---- API ------------------------------------------------------------------
 
 void ChkInit(const int node)
@@ -2860,6 +3350,7 @@ void ChkInit(const int node)
     chk_width = (lanes == 4) ? 4 : 1;
     SetPktMonitor(Monitor, NULL, node);
     SetOsMonitor(OsMonitor, NULL, node);
+    SetLinkDownMonitor(ChkLinkDown, NULL, node);
 
     const char *clk = getenv("A7RC_CLOCKING");
     const char *ppm = getenv("A7RC_PPM");
@@ -2879,6 +3370,15 @@ void ChkInit(const int node)
 
 int ChkReport(void)
 {
+    // windows still open: the endpoint never came back from Hot Reset or Disabled
+    if (hr_open)
+    {
+        Check(R_PL_HOT_RESET, false, "the endpoint never left Hot Reset (or the RC never did)");
+    }
+    if (dis_open)
+    {
+        Check(R_PL_DISABLED, false, "the endpoint never trained again after Disabled");
+    }
     for (int em = 0; em < EM_NUM; em++)
     {
         Check(R_ERR_MSG, !err_pend[em], "no %s by the end, for an error it reports", err_msg_name[em]);
@@ -3225,6 +3725,121 @@ bool ChkCreditsReturned(void)
         }
     }
     return true;
+}
+
+void ChkFnReset(void)
+{
+    int pc = PcieCapDw(), m = MsiCapDw(), pm = PmCapDw();
+    cfg_reset_pend[1] = true;
+    if (pc >= 0)
+    {
+        cfg_reset_pend[pc + 2] = true;
+    }
+    if (m >= 0)
+    {
+        cfg_reset_pend[m] = true;
+    }
+    if (pm >= 0)
+    {
+        cfg_reset_pend[pm + 1] = true;
+    }
+    ep_bme = msi_en = false;
+    pm_dstate = 0;
+}
+
+void ChkFnKeep(void)
+{
+    for (int k : {1, 4})
+    {
+        cfg_keep_pend[k] = cfg_seen[k];
+        cfg_keep_val[k]  = cfg_val[k];
+    }
+}
+
+void ChkDirected(const int state)
+{
+    if (state == CHK_LTSSM_HOTRESET)
+    {
+        hr_open = true;
+        hr_echo = false;
+        hr_nums = true;
+        hr_end  = 0;
+    }
+    else if (state == CHK_LTSSM_DISABLED)
+    {
+        dis_open  = true;
+        dis_eios  = dis_after = false;
+        dis_n     = 0;
+    }
+}
+
+void ChkPmMissing(const int l23)
+{
+    Check(l23 ? R_PM_L23 : R_PM_L1_ENTRY, false, l23 ? "no PM_Enter_L23 within 100 us of its PME_TO_Ack: L2/L3 Ready not entered"
+                                                     : "no PM_Enter_L1 within 100 us in D3hot: L1 not entered");
+}
+
+void ChkRxL0s(const bool on)
+{
+    if (on)
+    {
+        l0s_open = true;
+        l0s_ts   = false;
+        l0s_naks = ep_naks;
+        return;
+    }
+    Check(R_PL_RX_L0S, !l0s_ts && ep_naks == l0s_naks, "the RC in and out of L0s: the endpoint %s",
+          l0s_ts ? "went to Recovery (its TS1/TS2)" : "Naked");
+    l0s_open = false;
+}
+
+void ChkLoopback(const bool on, const unsigned n)
+{
+    if (on)
+    {
+        lb_open  = true;
+        lb_bad   = lb_in = false;
+        lb_next  = 1;
+        lb_got   = 0;
+        lb_entry = n;
+        return;
+    }
+    if (!lb_open)
+    {
+        return;                                 // judged already (PlWindows())
+    }
+    Check(R_PL_LOOPBACK, n && !lb_bad && lb_got >= n, "the RC sent %u TS1 in Loopback.Active (0: no echo of its Loopback.Entry "
+          "TS1s): %u came back%s", n, lb_got, lb_bad ? ", not in order" : "");
+    lb_open = false;
+}
+
+void ChkCompliance(const bool on)
+{
+    if (on)
+    {
+        cp_open  = true;
+        cp_n     = 0;
+        cp_t0    = cp_first = 0;
+        return;
+    }
+    Check(R_PL_COMPLIANCE, cp_n && cp_t0 && cp_first >= cp_t0 + CHK_COMPLIANCE_NS - 1000000,
+          "the RC electrically idle from %.3f us: %u compliance patterns from the endpoint, the first at %.3f us", cp_t0 / 1000.0,
+          cp_n, cp_first / 1000.0);
+    cp_open = false;
+}
+
+void ChkRsvdRx(const bool ok, const char *what)
+{
+    Check(R_TL_RSVD_RX, ok, "%s", what);
+}
+
+void ChkAckRsvd(void)
+{
+    if (ack_rsvd_open)
+    {
+        Check(R_DL_RSVD_RX, true, "");
+        ack_rsvd_open = false;
+    }
 }
 
 void ChkFcResync(void)
