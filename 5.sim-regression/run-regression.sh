@@ -122,12 +122,13 @@ report mutants $((SECONDS - t0)) $ok "mutants" "$(grep -a 'mutants missed' $LOG/
 
 # Cocotb + cocotbext-pcie Step 1 (skipped if cocotb-config or OC_RTL is missing)
 OC_RTL="${OC_RTL:-$HOME/openCologne-PCIE}"
-if command -v cocotb-config >/dev/null 2>&1 && [ -f "$OC_RTL/5.sim/rtl.f" ]; then
+if command -v cocotb-config >/dev/null 2>&1 && [ -d "$OC_RTL" ]; then
     t0=$SECONDS
     make --no-print-directory cocotb OC_RTL="$OC_RTL" > $LOG/cocotb.log 2>&1 && ok=1 || ok=0
-    report cocotb $((SECONDS - t0)) $ok "cocotb (OC_RTL)" "$(grep -a -m1 'TESTS=' $LOG/cocotb.log || echo 'see cocotb.log')"
+    r=$(grep -aoE 'TESTS=[0-9]+ PASS=[0-9]+ FAIL=[0-9]+ SKIP=[0-9]+' $LOG/cocotb.log | paste -sd ';' - | sed 's/;/; /g')
+    report cocotb $((SECONDS - t0)) $ok "cocotb (OC_RTL)" "${r:-no TESTS= line, see cocotb.log}"
 else
-    echo "cocotb: skipped (cocotb-config or $OC_RTL/5.sim/rtl.f missing)"
+    echo "cocotb: skipped (no cocotb-config, or no $OC_RTL)"
 fi
 
 echo "regression: $fails failed"

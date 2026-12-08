@@ -9,7 +9,7 @@ SPDX-License-Identifier: BSD-3-Clause
 
 Drives openCologne-PCIE's Transaction Layer (`tl_top`) and 7-series TRN shim (`trn_compat`) using `cocotbext-pcie`'s `RootComplex` (`cocotb 2.x`).
 
-- **Tested `openCologne-PCIE` commit:** `8393d36`
+- **Tested `openCologne-PCIE` commit:** `d315050`
 - **Simulators:** Verilator (`--timing --timescale 1ns/10ps`, with scoped `cocotb_waivers.vlt` for upstream `tlp_rx.sv::h_ctx` `UNOPTFLAT`). Icarus Verilog is not supported because `openCologne-PCIE` uses SystemVerilog interface ports and unpacked structs in `csr_pkg.sv`.
 
 ## Tests
@@ -22,9 +22,9 @@ Drives openCologne-PCIE's Transaction Layer (`tl_top`) and 7-series TRN shim (`t
 
 ## Usage
 
-Run `make -C 5.sim-regression cocotb OC_RTL=/path/to/openCologne-PCIE` (`OC_RTL` defaults to `$(HOME)/openCologne-PCIE` and fails with an explicit message if `$(OC_RTL)/5.sim/rtl.f` is missing). Both `make sanity` and `make regression` run `cocotb` when `cocotb-config` and `OC_RTL` are present, and skip with a message otherwise.
+Run `make -C 5.sim-regression cocotb OC_RTL=/path/to/openCologne-PCIE` (`OC_RTL` defaults to `$(HOME)/openCologne-PCIE` and takes the EP RTL from `2.rtl/pcie_top.filelist` and `2.rtl/5.tlp/trn_compat.filelist`, rendered by its `4.build/hw_build/filelist.sh`, so it needs `f5931b2` or newer; it fails with a message naming what is missing). Both `make sanity` and `make regression` run `cocotb` when `cocotb-config` and `OC_RTL` are present, and skip with a message otherwise.
 
-## Unsupported Endpoint Features (`openCologne-PCIE` `8393d36`)
+## Unsupported Endpoint Features (as found at `openCologne-PCIE` `8393d36`, not rechecked since)
 
 - **64-bit and prefetchable BARs:** Only 32-bit non-prefetchable `BAR0` (64 KB) and `BAR2` (`PLUS_BAR2_BURSTPIO`, 64 KB) are implemented; 64-bit BARs are absent, so prefetchable BARs are unsupported per PCIe 2.1 §7.5.2.1.
 - **I/O requests, Type 1 Config, Locked Reads, and AtomicOps (`IORd`/`IOWr`, `CfgRd1`/`CfgWr1`, `MRdLk`, `AtomicOp`):** Not implemented on the endpoint; `tlp_rx_dispatch` returns `Cpl`/`CplLk` with `UR` status.

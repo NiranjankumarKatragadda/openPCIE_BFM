@@ -83,10 +83,13 @@ class TlDllLink:
                 self.dut.rx_valid_i.value = 1
                 self.dut.rx_first_i.value = 1 if i == 0 else 0
                 self.dut.rx_last_i.value = 1 if i == n_beats - 1 else 0
+                # the last word holds one DW: the TL checks Length to the DW
+                self.dut.rx_half_i.value = 1 if i == n_beats - 1 and len(raw) % 8 == 4 else 0
                 await RisingEdge(self.dut.clk)
             self.dut.rx_valid_i.value = 0
             self.dut.rx_first_i.value = 0
             self.dut.rx_last_i.value = 0
+            self.dut.rx_half_i.value = 0
             self.dut.rx_data_i.value = 0
 
     async def run_dut_tx_monitor(self):
@@ -213,6 +216,7 @@ async def _init_dut_and_link(dut, rc_mps=0):
     dut.rx_valid_i.value = 0
     dut.rx_first_i.value = 0
     dut.rx_last_i.value = 0
+    dut.rx_half_i.value = 0
     dut.rx_data_i.value = 0
     dut.tx_ready_i.value = 1
     dut.fc_valid_i.value = 0

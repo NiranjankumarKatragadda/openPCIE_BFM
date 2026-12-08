@@ -15,6 +15,7 @@ module cocotb_tl_trn_wrap
     input  logic        rx_valid_i,
     input  logic        rx_first_i,
     input  logic        rx_last_i,
+    input  logic        rx_half_i,
     input  logic        tx_ready_i,
     input  logic [63:0] rx_data_i,
     output logic        tx_valid_o,
@@ -47,7 +48,7 @@ module cocotb_tl_trn_wrap
 
   assign u_dll.dl_state     = dl_state_e'(dl_state_i);
   assign u_dll.tx_tlp_ready = tx_ready_i;
-  assign u_dll.rx_tlp       = '{valid: rx_valid_i, first: rx_first_i, last: rx_last_i, ok: rx_last_i, data: rx_data_i};
+  assign u_dll.rx_tlp       = '{valid: rx_valid_i, first: rx_first_i, last: rx_last_i, half: rx_half_i, ok: rx_last_i, data: rx_data_i};
   assign u_dll.rx_dllp      = '{valid: fc_valid_i, packet_type: dllp_type_e'(fc_pkt_type_i), update_type: fc_class_e'(fc_class_i), cred: '{hdr: fc_hdr_i, data: fc_data_i}};
   assign tx_valid_o         = u_dll.tx_tlp.valid;
   assign tx_first_o         = u_dll.tx_tlp.first;
