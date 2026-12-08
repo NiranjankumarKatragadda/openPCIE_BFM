@@ -2017,6 +2017,11 @@ static void UrState(pcieModelClass *pcie)
             p[TLP_TYPE_BYTE_OFFSET] = (p[TLP_TYPE_BYTE_OFFSET] & 0xe0) | op[i].type;   // Fmt 010 kept
             p[TLP_TYPE_BYTE_OFFSET + 6] = tag;
             CalcLcrc(p);
+            // non-posted (2.6.1): its credits, counted as an MWr's, move to NP;
+            // else the model sends that many NP requests past the endpoint's
+            // credits later on, a Receiver Overflow there (RetrainBurst()).
+            // No NP request is outstanding here: the NP credits are free
+            TxCreditsMove(p, FC_POST, FC_NONPOST, rc_node);
             pcie->sendPacket();
             char what[48];
             snprintf(what, sizeof what, "a 32-bit %s", op[i].what);
@@ -4536,6 +4541,9 @@ extern "C" void VUserMain2(int node)
     {
         VPrint("\n===> RC MODEL RESULT: PASS\n\n");
     }
+    // the report out before the run ends: XSIM may drop what is still buffered
+    // (WRAP=x1 lost its last 100 lines, the result among them)
+    fflush(stdout);
 
     // PVH_FATAL ends the run through tb.Fatal's $fatal, so make exits non-zero
     vp2->write((errors || result != RESULT_PASS) ? PVH_FATAL : PVH_FINISH, 0, 0);

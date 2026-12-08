@@ -190,6 +190,7 @@ The `PL.` rules see the ordered sets on lane 0 of an x1 link (the RC model's), a
 |---|---|---|---|
 | `pl-skp` | sends no SKP Ordered Set | lite | `PL.SKP` |
 | `pl-skp-recovery` | sends no SKP Ordered Set in Recovery | lite | `PL.SKP` |
+| `pl-skp-train` | sends no SKP Ordered Set in training after a link down (Hot Reset): its EIOS there is taken as electrical idle, its missing SKPs after it are not | lite | `PL.SKP` |
 | `pl-ts-fields` | a reserved Training Control bit set | lite | `PL.TS-FIELDS` |
 | `pl-eios-count`, `-idle`, `-lock`, `-gen1` | one EIOS at any rate; idle too short; RcvrLock gives up early at Gen2; Recovery.Speed without 5.0 GT/s | lite | `PL.EIOS` |
 | `pl-idle-to` | its first Recovery.Idle timeout goes to Detect, not Recovery.RcvrLock (`IDLE_TO=1`) | lite | `PL.IDLE-TO` |

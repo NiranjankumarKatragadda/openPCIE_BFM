@@ -2606,7 +2606,7 @@ static uint64_t pl_l0_from     = 0, pl_l0_sym_ns = 4;
 static unsigned pl_l0_periods  = 0;
 static uint64_t pl_skp_min     = ~0ull, pl_skp_max = 0;
 static bool     pl_skp_first   = false;     // the next SKP is the first of this L0
-static bool     pl_ep_eidle    = false;     // the endpoint electrically idle in Recovery (its EIOS, Recovery.Speed)
+static bool     pl_ep_eidle    = false;     // the endpoint electrically idle in Recovery (its EIOS, Recovery.Speed) or in training (to Detect)
 static bool     pl_skp_rec     = false;     // the next SKP falls due in Recovery: CHK_SKP_REC_SYM
 static bool     pl_ep_pkt      = false;     // a packet from the endpoint since its last TS1/TS2 (in L0)
 static int      pl_state       = -1;        // the RC's LTSSM state at the last callback
@@ -2997,7 +2997,12 @@ static void OsMonitor(int type, int lane, pTS_t ts, void *usrptr)
         pl_ep_eidle = false;
         pl_skp_base = now;
     }
-    if (st != CHK_LTSSM_RECOVERY && !pm_low)    // (in L1 or L2/L3 Ready: idle until it leaves, lanes 1-3's EIOS after lane 0's)
+    // The endpoint's EIOS in Polling or Configuration: electrically idle there
+    // too, e.g. from Hot Reset to Detect while the RC already trains (4.2.6.11,
+    // 4.2.4.2): no SKP due until its next TS1/TS2. Set after the SKP check
+    // below: SKPs are due up to the EIOS itself
+    bool     eios_train = lane == 0 && type == IDL && train;
+    if (st != CHK_LTSSM_RECOVERY && !train && !pm_low)    // (in L1 or L2/L3 Ready: idle until it leaves, lanes 1-3's EIOS after lane 0's)
     {
         pl_ep_eidle = false;
     }
@@ -3007,7 +3012,7 @@ static void OsMonitor(int type, int lane, pTS_t ts, void *usrptr)
     }
     // SKP Ordered Sets are due in Polling, Configuration and Recovery but its
     // electrical idle (Recovery.Speed), and in L0 (checked below)
-    bool     skp_due = train || (st == CHK_LTSSM_RECOVERY && !pl_ep_eidle);
+    bool     skp_due = (train || st == CHK_LTSSM_RECOVERY) && !pl_ep_eidle;
     // In Recovery the endpoint sends only ordered sets: an SKP due there waits
     // one TS at most. Due before it (the interval run out in L0), or with the
     // endpoint in L0 before the RC (its packets in Recovery.Idle), a packet may
@@ -3130,6 +3135,10 @@ static void OsMonitor(int type, int lane, pTS_t ts, void *usrptr)
             pl_skp_first = false;
         }
         pl_skp_base = now;
+    }
+    if (eios_train)
+    {
+        pl_ep_eidle = true;
     }
     if ((type != TS1_ID && type != TS2_ID) || ts == NULL)
     {

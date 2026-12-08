@@ -108,6 +108,17 @@ MUTANTS = [
         ('ltssm', r'^        ltssm_cur\[node\]   = LTSSM_L0;$',
          '        if (node == 1) ConfigurePcie(CONFIG_ENABLE_SKIPS, DEFAULT_SKIP_INTERVAL, node);   /* MUTANT */',
          'after')]),
+    # no SKP from the endpoint while it trains again after a link down (Hot
+    # Reset): its EIOS there, taken as electrical idle, must not hide the
+    # missing SKPs of the training after it. SKPs off in Polling once LinkUp
+    # was lost, on in L0
+    ('pl-skp-train', 'PL.SKP', 'hot-reset', 'lite', [
+        ('ltssm', r'^    ltssm_cur\[node\] = ltssm_state; ',
+         '    if (node == 1 && ltssm_state == LTSSM_POLLING && ltssm_downs[node]) ConfigurePcie(CONFIG_DISABLE_SKIPS, 0, node);'
+         '   /* MUTANT: no SKP in training again */', 'after'),
+        ('ltssm', r'^        ltssm_cur\[node\]   = LTSSM_L0;$',
+         '        if (node == 1) ConfigurePcie(CONFIG_ENABLE_SKIPS, DEFAULT_SKIP_INTERVAL, node);   /* MUTANT */',
+         'after')]),
     ('pl-ts-fields', 'PL.TS-FIELDS', None, 'lite', [
         ('ep', EP_TRAIN, '    ConfigurePcieLtssm(CONFIG_LTSSM_TS_CTL, 0x10, node);   // MUTANT: reserved bit',
          'before')]),

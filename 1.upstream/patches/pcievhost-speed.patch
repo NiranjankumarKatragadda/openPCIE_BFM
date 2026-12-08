@@ -418,7 +418,7 @@
  EXTERN uint32_t   GetCycleCount           (const int node);
  EXTERN void       ConfigurePcie           (const config_t type, const int value, const int node);
  
-@@ -569,6 +637,28 @@
+@@ -569,6 +637,29 @@
  EXTERN void       PcieSeed                (const uint32_t seed, const int node);
  EXTERN void       SetTxEnabled            (const int      node);
  EXTERN void       SetTxDisabled           (const int      node);
@@ -431,6 +431,7 @@
 +EXTERN void       HoldFc                  (const int      ticks, const int node);
 +EXTERN void       SetMaxPayload           (const int      bytes, const int node);   // openPCIE: Max_Payload_Size, for a model without a Device Control
 +EXTERN void       SetTxFcIgnore           (const bool     on,    const int node);   // openPCIE: send past the partner's credits
++EXTERN void       TxCreditsMove           (const PktData_t *pkt, const int from, const int to, const int node);   // openPCIE: a TLP's credits from the type it was built as to the one it is sent as
 +EXTERN void       SetSkpLen               (const int      n,     const int node);   // openPCIE: SKP Ordered Sets of COM and n SKP (1 to 5; 0: 3)
 +EXTERN void       SetTsShort              (const int      every, const int n, const int node);   // openPCIE: every 'every'th TS sent 15 symbols long, n times
 +EXTERN void       GetTsShort              (uint32_t *cut, uint32_t *run8, const int node);       // openPCIE: ... when the last cut one went, and its 8th whole one after (GetCycleCount())
@@ -1789,7 +1790,7 @@
  // SetTxDisabled()
  //
  // -------------------------------------------------------------------------
-@@ -2511,6 +3196,411 @@
+@@ -2511,6 +3196,435 @@
  }
  
  // -------------------------------------------------------------------------
@@ -1853,6 +1854,30 @@
 +void SetTxFcIgnore (const bool on, const int node)
 +{
 +    this->tx_fc_ignore = on;
++}
++
++// -------------------------------------------------------------------------
++// TxCreditsMove()
++//
++// openPCIE: a TLP built by one call and sent as another type, e.g. an
++// AtomicOp built by MemWrite() and its Type changed, is counted with the
++// credits of the type it was built as (MWr: posted); it consumes those of
++// the type it is sent as (AtomicOp: non-posted, 2.6.1). Its header credit and
++// its data credits move there, so the model's view of the partner's credits
++// stays right. Before the TLP goes: SendPacket() after it
++// -------------------------------------------------------------------------
++
++void TxCreditsMove (const PktData_t *pkt, const int from, const int to, const int node)
++{
++    uint32_t data = GET_TLP_LENGTH_ADJ(pkt)/4 + ((GET_TLP_LENGTH_ADJ(pkt)%4) ? 1 : 0);
++
++    if (!this->usrconf.DisableFc)
++    {
++        this->flwcntl.TxHdrCredits[0][from]  -= 1;
++        this->flwcntl.TxDataCredits[0][from] -= data;
++        this->flwcntl.TxHdrCredits[0][to]    += 1;
++        this->flwcntl.TxDataCredits[0][to]   += data;
++    }
 +}
 +
 +// -------------------------------------------------------------------------
