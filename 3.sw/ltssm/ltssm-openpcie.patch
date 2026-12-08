@@ -546,7 +546,7 @@
      // Shut down the lanes
      VWrite(LINK_STATE, 0xffff, 1, node);
  
-@@ -407,85 +754,384 @@
+@@ -407,85 +754,401 @@
  }
  
  // -------------------------------------------------------------------------
@@ -575,6 +575,7 @@
  {
      uint32_t ts1_count[MAX_LINK_WIDTH], ts2_count[MAX_LINK_WIDTH], idl_count[MAX_LINK_WIDTH];
 -    int i, change_config = false;
++    uint32_t cut_count[MAX_LINK_WIDTH] = {0};   // openPCIE: TS cut short (OS_CUT): the counts below are of consecutive ones
      TS_t ts_status;
 +    int  i, rx_count, tx_count, timeout, rate, ticks_us;
 +    int  state       = RECOVERY_RCVRLOCK;
@@ -701,6 +702,7 @@
 -        {
 -            i++;
 -        }
++            ResetEventCount(OS_CUT, node);
 +            rx_count = 0;
 +            tx_count = 0;
 +            sc_count = 0;
@@ -731,6 +733,14 @@
 +                    rx_count  = (match && ((ts_status.datarate & TS_DATA_RATE_CHANGE_SPEED) != 0) == directed) ? rx_count + ts1_count[0] + ts2_count[0] : 0;
 +                    ResetEventCount(TS1_ID, node);
 +                    ResetEventCount(TS2_ID, node);
++                }
++                // openPCIE: eight consecutive TS1 or TS2 (4.2.6.4.1): a TS cut short
++                // starts the count again; upstream counted across it
++                ReadEventCount(OS_CUT, cut_count, node);
++                if (cut_count[0])
++                {
++                    rx_count = 0;
++                    ResetEventCount(OS_CUT, node);
 +                }
 +
 +                // 8 received; the Artix-7 RC also sends its minimum of TS1
@@ -784,6 +794,7 @@
 +            if (!ltssm_disable_disp_state[node]) VPrint("---> Recovery RcvrCfg (node %d)\n", node);
 +            ResetEventCount(TS2_ID, node);
 +            ResetEventCount(IDL, node);
++            ResetEventCount(OS_CUT, node);
 +            rx_count = 0;
 +            tx_count = 0;
 +            to_speed = false;
@@ -806,6 +817,12 @@
 +                    directed |= (ts_status.datarate & TS_DATA_RATE_CHANGE_SPEED) != 0;
 +                    rx_count  = (((ts_status.datarate & TS_DATA_RATE_CHANGE_SPEED) != 0) == directed) ? rx_count + ts2_count[0] : 0;
 +                    ResetEventCount(TS2_ID, node);
++                }
++                ReadEventCount(OS_CUT, cut_count, node);   // openPCIE: eight consecutive (4.2.6.4.3)
++                if (cut_count[0])
++                {
++                    rx_count = 0;
++                    ResetEventCount(OS_CUT, node);
 +                }
 +
 +                if (rx_count)
@@ -984,7 +1001,7 @@
          SendIdle(1, node);
          ReadEventCount(0, ts2_count, node);
  
-@@ -493,9 +1139,16 @@
+@@ -493,9 +1156,16 @@
          {
              i++;
          }
@@ -1003,7 +1020,7 @@
      // Exit to L0
      return LTSSM_L0;
  }
-@@ -519,7 +1172,7 @@
+@@ -519,7 +1189,7 @@
      }
  
      // Tx EIOS
@@ -1012,7 +1029,7 @@
  
      // Shut down the lanes
      VWrite(LINK_STATE, 0xffff, 1, node);
-@@ -584,7 +1237,7 @@
+@@ -584,7 +1254,7 @@
      ResetEventCount(IDL, node);
  
      // Send and Electrical Idle
@@ -1021,7 +1038,7 @@
  
      // Shut down the lanes
      VWrite(LINK_STATE, 0xffff, 1, node);
-@@ -684,7 +1337,12 @@
+@@ -684,7 +1354,12 @@
  
  static int LinkState (const int ltssm_state, const int target_state, const int link_width, const int gen, const int node)
  {
@@ -1035,7 +1052,7 @@
  
      switch (ltssm_state) {
      case LTSSM_DETECT:
-@@ -692,11 +1350,11 @@
+@@ -692,11 +1367,11 @@
          break;
  
      case LTSSM_POLLING:
@@ -1049,7 +1066,7 @@
          break;
  
      case LTSSM_DISABLED:
-@@ -744,10 +1402,14 @@
+@@ -744,10 +1419,14 @@
  {
      int ltssm_state = LTSSM_DETECT;
  
@@ -1064,7 +1081,7 @@
  }
  
  void InitLink(const int link_width, const int node)
-@@ -756,6 +1418,265 @@
+@@ -756,6 +1435,265 @@
  }
  
  // -------------------------------------------------------------------------

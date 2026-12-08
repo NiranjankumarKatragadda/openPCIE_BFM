@@ -97,6 +97,12 @@ export A7RC_ACK_TICKS = $(ACK)
 MPS ?=
 export A7RC_MPS = $(MPS)
 
+# INITFC: the RC's InitFC credits, 0 the lab RC's, 1 infinite Posted and
+# Non-Posted, 2 the least a Root Port may give (default: by seed, SEED % 4: 2
+# for 2, 1 for 3, else 0)
+INITFC ?=
+export A7RC_INITFC = $(INITFC)
+
 # STREAM: the tester's long transfers, us of link time each way and BAR (default
 # 60; 0: none)
 STREAM ?=

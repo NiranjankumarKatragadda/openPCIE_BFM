@@ -778,6 +778,7 @@ static void RecoveryStuck(const uint64_t entry_ns, bool *told, const char *subst
 static int Recovery (const int gen, const int target_state, const int node)
 {
     uint32_t ts1_count[MAX_LINK_WIDTH], ts2_count[MAX_LINK_WIDTH], idl_count[MAX_LINK_WIDTH];
+    uint32_t cut_count[MAX_LINK_WIDTH] = {0};   // openPCIE: TS cut short (OS_CUT): the counts below are of consecutive ones
     TS_t ts_status;
     int  i, rx_count, tx_count, timeout, rate, ticks_us;
     int  state       = RECOVERY_RCVRLOCK;
@@ -861,6 +862,7 @@ static int Recovery (const int gen, const int target_state, const int node)
             ltssm_idle_ns[node] = 0;
             ResetEventCount(TS1_ID, node);
             ResetEventCount(TS2_ID, node);
+            ResetEventCount(OS_CUT, node);
             rx_count = 0;
             tx_count = 0;
             sc_count = 0;
@@ -890,6 +892,14 @@ static int Recovery (const int gen, const int target_state, const int node)
                     rx_count  = (match && ((ts_status.datarate & TS_DATA_RATE_CHANGE_SPEED) != 0) == directed) ? rx_count + ts1_count[0] + ts2_count[0] : 0;
                     ResetEventCount(TS1_ID, node);
                     ResetEventCount(TS2_ID, node);
+                }
+                // openPCIE: eight consecutive TS1 or TS2 (4.2.6.4.1): a TS cut short
+                // starts the count again; upstream counted across it
+                ReadEventCount(OS_CUT, cut_count, node);
+                if (cut_count[0])
+                {
+                    rx_count = 0;
+                    ResetEventCount(OS_CUT, node);
                 }
 
                 // 8 received; the Artix-7 RC also sends its minimum of TS1
@@ -936,6 +946,7 @@ static int Recovery (const int gen, const int target_state, const int node)
             if (!ltssm_disable_disp_state[node]) VPrint("---> Recovery RcvrCfg (node %d)\n", node);
             ResetEventCount(TS2_ID, node);
             ResetEventCount(IDL, node);
+            ResetEventCount(OS_CUT, node);
             rx_count = 0;
             tx_count = 0;
             to_speed = false;
@@ -958,6 +969,12 @@ static int Recovery (const int gen, const int target_state, const int node)
                     directed |= (ts_status.datarate & TS_DATA_RATE_CHANGE_SPEED) != 0;
                     rx_count  = (((ts_status.datarate & TS_DATA_RATE_CHANGE_SPEED) != 0) == directed) ? rx_count + ts2_count[0] : 0;
                     ResetEventCount(TS2_ID, node);
+                }
+                ReadEventCount(OS_CUT, cut_count, node);   // openPCIE: eight consecutive (4.2.6.4.3)
+                if (cut_count[0])
+                {
+                    rx_count = 0;
+                    ResetEventCount(OS_CUT, node);
                 }
 
                 if (rx_count)

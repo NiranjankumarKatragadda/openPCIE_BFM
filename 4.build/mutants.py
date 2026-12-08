@@ -46,7 +46,8 @@ TIMEOUT_S = 3600
 
 # Edits: (role, anchor, insert, where). role: 'ep' (the --ep file), 'ltssm'
 # (the BFM's 3.sw/ltssm/ltssm.c), 'msi' (the BFM's 3.sw/a7rc/ep_msi.h, the
-# endpoint model's MSI doorbell) or 'msg' (3.sw/a7rc/ep_msg.h, its Messages);
+# endpoint model's MSI doorbell), 'msg' (3.sw/a7rc/ep_msg.h, its Messages) or
+# 'dma' (3.sw/a7rc/ep_dma.h, its own requests);
 # anchor: a regex that must match one line;
 # where: 'after' that line, 'before' it, or 'replace' the match.
 # The 'ep' anchors are in every endpoint model: link training starts
@@ -54,6 +55,34 @@ TIMEOUT_S = 3600
 EP_TRAIN = r'^    InitLink(Gen)?\('
 EP_FC = r'^    pcie->initFc\(\);$'
 EP_LOOP = r'^        LinkIdle\(100, node\);$'
+
+# tl-wr-recovery: the endpoint's last write of more than 1 DW, seen on its
+# receiver (SetPktMonitor()); zeroed at the RC's first TS1 or TS2 after it, if
+# that came within 2 us (SetOsMonitor())
+MUT_WR_LOST = '''\
+    // MUTANT: a write of more than 1 DW taken in the 2 us before a Recovery is lost
+    static uint64_t mut_ns = 0, mut_addr = 0;
+    static uint32_t mut_dw = 0;
+    static int      mut_node = 0;
+    mut_node = node;
+    SetPktMonitor([](const pPkt_t p, const int rx, const int edb, void *) {
+        if (rx && !edb && p->seq != DLLP_SEQ_ID && (GET_TLP_TYPE(p->data) & 0xdf) == TL_MWR32 && GET_TLP_LENGTH(p->data) > 1)
+        {
+            mut_ns   = GetLinkTimeNs(mut_node);
+            mut_addr = GET_TLP_ADDRESS(p->data);
+            mut_dw   = GET_TLP_LENGTH(p->data);
+        }
+    }, NULL, node);
+    SetOsMonitor([](int type, int lane, pTS_t, void *) {
+        if (lane == 0 && (type == TS1_ID || type == TS2_ID) && mut_dw)
+        {
+            for (uint32_t i = 0; GetLinkTimeNs(mut_node) <= mut_ns + 2000 && i < mut_dw; i++)
+            {
+                WriteRamWord(mut_addr + 4 * i, 0, 0, mut_node);
+            }
+            mut_dw = 0;
+        }
+    }, NULL, node);'''
 
 # name, the rule it must fail, needs, edits
 MUTANTS = [
@@ -151,6 +180,37 @@ MUTANTS = [
     ('cfg-slot-pwr', 'CFG.SLOT-PWR', None, [
         ('msg', re.escape('(value << 18) | (scale << 26)'), '(scale << 18) | (value << 26)   /* MUTANT */',
          'replace')]),
+    # Requests the endpoint must not carry out: with the memory space off, and
+    # Malformed TLPs, taken as good (pcievhost-speed.patch's broken receivers)
+    ('tl-ur-state', 'TL.UR-STATE', None, [
+        ('ep', EP_FC, '    InjectFault(FAULT_RX_UR_STATE_OK, node);   // MUTANT: memory requests with Memory Space Enable 0 or in D3hot',
+         'after')]),
+    ('tl-malformed', 'TL.MALFORMED', None, [
+        ('ep', EP_FC, '    InjectFault(FAULT_RX_MALFORMED_OK, node);   // MUTANT: an undefined Type or over MPS taken', 'after')]),
+    # The endpoint as Requester (ep_dma.h): a UR Completion sets no Received Master Abort
+    ('tl-cpl-rx', 'TL.CPL-RX', None, [
+        ('dma', re.escape('ep_cpl_status |= 0x20000000u;'), 'ep_cpl_status |= 0;   /* MUTANT */', 'replace')]),
+    # Its transmitter: Idle data between its TS1 in Polling.Active (ltssm.c)
+    ('pl-os-only', 'PL.OS-ONLY', None, [
+        ('ltssm', r'^        SendTs\(TS1_ID, PAD, PAD, ltssm_n_fts\[node\], ltssm_ts_ctl\[node\], gen & 0x4, node\);$',
+         '        if (node == 1) SendIdle(2, node);   /* MUTANT: Idle data between TS1 */', 'after')]),
+    # Its receiver: SKP Ordered Sets of 3 SKP only; a TS cut short counted; a
+    # framing error dropped without a Nak
+    ('pl-skp-rx', 'PL.SKP-RX', None, [
+        ('ep', EP_FC, '    InjectFault(FAULT_RX_SKP_STRICT, node);   // MUTANT: an SKP Ordered Set but of 3 SKP: a Nak', 'after')]),
+    ('pl-ts-short', 'PL.TS-SHORT', None, [
+        ('ep', EP_FC, '    InjectFault(FAULT_RX_TS_SHORT, node);   // MUTANT: a TS cut short counted', 'after')]),
+    ('pl-framing-rx', 'PL.FRAMING-RX', None, [
+        ('ep', EP_FC, '    InjectFault(FAULT_RX_FRAME_NO_NAK, node);   // MUTANT: no Nak for a framing error', 'after')]),
+    # Flow control: TLPs past the RC's credits (the RC's InitFC variants, make INITFC=N)
+    ('fc-ep-credits', 'FC.EP-CREDITS', None, [
+        ('ep', EP_FC, '    SetTxFcIgnore(true, node);   // MUTANT: past the RC\'s credits', 'after')]),
+    # A TLP in progress when the link leaves L0 is lost: a write of more than
+    # 1 DW the endpoint took in the 2 us before a Recovery never lands (its data
+    # 0). Only the tester's RetrainBurst() retrains with such writes in flight;
+    # Retrain()'s are 1 DW
+    ('tl-wr-recovery', 'TL.ORDER', None, [
+        ('ep', EP_FC, MUT_WR_LOST, 'after')]),
 ]
 
 
@@ -182,7 +242,8 @@ def run(mutant, cfg):
     sim = d / 'repo' / cfg.sim
     files = {'ep': sim / cfg.ep, 'ltssm': d / 'repo' / cfg.bfm / '3.sw' / 'ltssm' / 'ltssm.c',
              'msi': d / 'repo' / cfg.bfm / '3.sw' / 'a7rc' / 'ep_msi.h',
-             'msg': d / 'repo' / cfg.bfm / '3.sw' / 'a7rc' / 'ep_msg.h'}
+             'msg': d / 'repo' / cfg.bfm / '3.sw' / 'a7rc' / 'ep_msg.h',
+             'dma': d / 'repo' / cfg.bfm / '3.sw' / 'a7rc' / 'ep_dma.h'}
     for role, anchor, insert, where in edits:
         err = edit(files[role], anchor, insert, where)
         if err:

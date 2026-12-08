@@ -183,7 +183,8 @@ enum
     R_CFG_RW1C, R_CFG_FN, R_ORDER, R_DLLP_RSVD, R_FC_INIT_MIN, R_FC_CPL_INF, R_FC_RETURN, R_FRAMING,
     R_UR, R_CRS, R_ERR_STATUS, R_REPLAY_ORDER, R_BAD_TLP, R_DUPLICATE, R_REPLAY_NUM, R_REQ_BME, R_ERR_MSG,
     R_PL_L0_ONLY, R_PL_SPEED, R_PL_TS_FIELDS, R_PL_SKP, R_PL_EIOS, R_PL_IDLE_TO, R_CFG_MSI_CAP, R_TL_MSI,
-    R_PME_ACK, R_CFG_SLOT_PWR, R_PL_TS_COUNT,
+    R_PME_ACK, R_CFG_SLOT_PWR, R_PL_TS_COUNT, R_UR_STATE, R_PL_OS_ONLY, R_PL_SKP_RX, R_MALFORMED, R_CPL_RX,
+    R_FRAMING_RX, R_PL_TS_SHORT,
     R_NUM
 };
 
@@ -265,6 +266,13 @@ static Rule rules[R_NUM] =
     {"TL.PME-ACK",      "5.3.3.2.1", "after the RC's PME_Turn_Off, one PME_TO_Ack, routed Gather, without data, within 1 ms (the shortest the Root Port may wait); none unasked"},
     {"CFG.SLOT-PWR",    "7.8.3",   "Device Capabilities read after a Set_Slot_Power_Limit: Captured Slot Power Limit Value [25:18] and Scale [27:26] are its data's [7:0] and [9:8] (2.2.8.5; the read cannot pass the posted Message, 2.4.1)"},
     {"PL.TS-COUNT",     "4.2.6",   "the endpoint's own counts, lane 0: at least 1024 TS1 in Polling.Active, before its first TS2 (4.2.6.2.1); at least 16 TS2 after one received, before it leaves Polling.Configuration (its first TS1), Configuration.Complete or Recovery.RcvrCfg (on to L0; 4.2.6.2.3, 4.2.6.3.5, 4.2.6.4.3); at least 16 Idle data symbols after one received, before its first TLP or DLLP (4.2.6.3.6, 4.2.6.4.4). Counted from the RC's first TS2 or Idle data of the phase: the link's round trip counts too"},
+    {"TL.UR-STATE",     "2.3.1",   "memory requests with Memory Space Enable 0 (7.5.1.1) or in D3hot (5.3.1.4.1), and AtomicOps to an endpoint without AtomicOp Completer support (6.15, 7.8.15): UR; a posted one dropped, its data never read back; Configuration Requests completed in D3hot"},
+    {"PL.OS-ONLY",      "4.2.6",   "in Polling, Configuration and Recovery the endpoint sends ordered sets only, lane 0: none cut short (a TS of 16 symbols, 4.2.4.1; an SKP only at an ordered set boundary, 4.2.7.1), no symbol outside one, but Idle data after its TS2 in Configuration.Idle and Recovery.Idle (4.2.6.3.6, 4.2.6.4.4) and electrical idle after its EIOS"},
+    {"PL.SKP-RX",       "4.2.7.2", "the endpoint takes SKP Ordered Sets of COM and 1 to 5 SKP symbols: no Nak and no Recovery (its TS1) while the RC sends them, and the reads around them complete"},
+    {"TL.MALFORMED",    "2.3",     "a Malformed TLP (Length or TD not its payload, 2.2.2, 2.2.3; over Max_Payload_Size, 2.2.2; an undefined Fmt/Type, 2.3; an optional check that drops one, 6.2.3.4) is dropped: no Completion, its data never read back; Fatal (6.2.7: CFG.ERR-STATUS, TL.ERR-MSG)"},
+    {"TL.CPL-RX",       "2.3.2",   "the endpoint as Requester (7.5.1.2): a Completion with UR sets Received Master Abort, with CA Received Target Abort; a poisoned CplD Detected Parity Error, and Master Data Parity Error only with Parity Error Response (2.7.2.2); the data of a read used (written back) only once it completed with SC, in CplDs split on the RCB (2.3.1.1), never that of a failed one or of an Unexpected Completion (2.3.2)"},
+    {"PL.FRAMING-RX",   "4.2.2",   "a TLP from the RC with a framing error (its END as PAD) is a Receiver Error: dropped, Naked with the last good sequence number (3.5.3.1)"},
+    {"PL.TS-SHORT",     "4.2.6.4.1", "with the RC's TS cut short (15 symbols), the endpoint leaves Recovery.RcvrLock (its first TS2) only after eight consecutive whole TS1 or TS2 from the RC (4.2.4.1)"},
 };
 
 static int PcieCapDw(void);
@@ -309,6 +317,7 @@ static bool     err_pend[EM_NUM];               // one expected ...
 static uint64_t err_due[EM_NUM];                // ... by then
 static const char *const err_msg_name[EM_NUM] = {"ERR_COR", "ERR_NONFATAL", "ERR_FATAL"};
 static bool     fc_return_off = false;          // a Receiver Overflow fault ran: posted credits are no longer judged
+static bool     fc_mal_off    = false;          // a Malformed TLP whose Length or Type is not as sent: no credits judged after it
 static uint64_t ovf_at        = 0;              // ... from then
 static void     ErrExpect(const int em, const uint64_t at, const bool ur = false);
 static void     ErrMsgDue(const uint64_t now);
@@ -376,6 +385,7 @@ static int      pr_burst_bar = -1;      // the one under way, else -1
 // The RC's injected faults (ChkFault()): armed, then the TLP they hit
 static int      rc_fault_arm  = 0;
 static int      rc_bad_seq    = -1;     // a TLP sent with a bad LCRC: a Nak is due
+static bool     rc_bad_frame  = false;  // ... with a framing error (PL.FRAMING-RX)
 static int      rc_dup_seq    = -1;     // a TLP sent twice: an Ack is due
 static uint64_t rc_dup_ns     = 0;      // ... when it went out, at which speed
 static int      rc_dup_gen    = 1;
@@ -436,13 +446,14 @@ struct Req
                                         // or a byte the read did not enable)
     std::vector<std::vector<uint8_t>> alt;  // and every value written after it (a write may pass the read)
     bool     expect_ur;                 // the stimulus sent it as an Unsupported Request
+    int      ur_rule;                   // ... judged by this rule (TL.UR, TL.UR-STATE)
     uint64_t sent_l0, sent_wall;        // memory reads: when it went out (L0 time, link time), for the probe
     bool     lat_open;                  // ... its first Completion not yet in
 };
 
 static Req      req[256];
 static unsigned req_gen[256];           // non-posted requests sent with each tag
-static bool     ur_next[256];           // the next request with this tag is an Unsupported Request
+static int      ur_next[256];           // the next request with this tag is an Unsupported Request: its rule + 1
 static int      ur_since    = 0;        // Unsupported Requests since the last Device Status read: UR_NP, UR_P
 enum { UR_NP = 1, UR_P = 2 };
 static bool     ur_clear    = false;    // UR Detected read 0, and no Unsupported Request since
@@ -469,6 +480,30 @@ static bool     poison_dev    = false;  // ... and of Device Status
 
 // The model's own packets that broke the framing rules
 static int      model_errors = 0;
+
+// Writes the endpoint must drop (a posted UR, TL.UR-STATE; a Malformed TLP,
+// TL.MALFORMED): their bytes, which a later read must not return, by the rule
+static std::map<uint64_t, std::pair<uint8_t, int>> nowrite;
+static bool     mal_np_seen   = false;  // a Malformed non-posted request: its tag, which no Completion may answer
+static int      mal_tag       = -1;
+static uint64_t mal_tag_until = 0;
+
+// TL.CPL-RX: what the RC's Completions to the endpoint's requests carried, for
+// the next read of Status; Parity Error Response as the RC last wrote it
+static bool     rxcpl_ur = false, rxcpl_ca = false, rxcpl_poison = false;
+static bool     cmd_per  = false;
+static bool     rxcpl_err_nf = false;   // a poisoned or Unexpected Completion: Non-Fatal, or Advisory with RBER
+static bool     cpl_lost_open = false;  // an endpoint read left without a Completion (CHK_FAULT_CPL_LOST): its timeout's Non-Fatal at any time
+
+// PL.OS-ONLY: the endpoint's last ordered set on lane 0 (TS1_ID, TS2_ID, IDL)
+static int      pl_os_last    = 0;
+// PL.SKP-RX: the window of SKP Ordered Sets of other lengths (ChkSkpLen())
+static int      skp_rx_len    = 0;
+static unsigned skp_rx_naks   = 0;
+static bool     skp_rx_ts     = false;
+// PL.TS-SHORT: the RC's TS cut short (ChkTsShort()), judged at the endpoint's
+// first TS2 of the Recovery
+static bool     ts_short_on   = false;
 
 // ---- Helpers --------------------------------------------------------------
 
@@ -603,13 +638,17 @@ static void RxAckNak(const bool nak, const int seq)
     // A bad TLP: Naked with the sequence number before it, not Acked
     if (rc_bad_seq >= 0 && (nak || NotBehind(seq, rc_bad_seq, 4096)))
     {
-        Check(R_BAD_TLP, nak && seq == ((rc_bad_seq - 1) & 0xfff), "TLP %d sent with a bad LCRC, a skipped sequence number or an 8b/10b error: the endpoint's %s %d",
-              rc_bad_seq, nak ? "Nak" : "Ack", seq);
+        // a framing error (FAULT_TX_BAD_FRAME): a Receiver Error, judged as its own rule
+        Check(rc_bad_frame ? R_FRAMING_RX : R_BAD_TLP, nak && seq == ((rc_bad_seq - 1) & 0xfff),
+              "TLP %d sent %s: the endpoint's %s %d", rc_bad_seq,
+              rc_bad_frame ? "with its END as PAD (a framing error)" : "with a bad LCRC, a skipped sequence number or an 8b/10b error",
+              nak ? "Nak" : "Ack", seq);
         if (nak)
         {
             pr_bad_nak.add(L0Now() - rc_tx_ns[rc_bad_seq]);
         }
-        rc_bad_seq = -1;
+        rc_bad_seq   = -1;
+        rc_bad_frame = false;
     }
     // A duplicate: Acked (it names the last TLP received, at or past it)
     else if (rc_dup_seq >= 0 && (nak || NotBehind(seq, rc_dup_seq, 4096)))   // sent after its Ack: this one is the duplicate's
@@ -716,7 +755,7 @@ static void RxFc(const int type, const PktData_t *d)
               "UpdateFC type %d %u/%u after %u/%u", t, hdr, data, ep_lim_hdr[t], ep_lim_data[t]);
         // ... but after a Receiver Overflow, whose TLPs the RC counted and the
         // endpoint did not (the credits are not defined then)
-        Check(R_FC_RANGE, (fc_return_off && t == FC_POST) || ((hdr_inf || ((hdr - rc_cons_hdr[t]) & 0xff) <= 127) &&
+        Check(R_FC_RANGE, ((fc_return_off && t == FC_POST) || fc_mal_off) || ((hdr_inf || ((hdr - rc_cons_hdr[t]) & 0xff) <= 127) &&
                                             (data_inf || ((data - rc_cons_data[t]) & 0xfff) <= 2047)),
               "UpdateFC type %d %u/%u, the RC consumed %u/%u", t, hdr, data, rc_cons_hdr[t] & 0xff, rc_cons_data[t] & 0xfff);
         if (!hdr_inf)
@@ -843,6 +882,7 @@ static void TxMemWrite(const PktData_t *d)
             continue;
         }
         uint64_t a = base + i;
+        nowrite.erase(a);                       // written again: a dropped write's byte no longer shows
         if (pois)
         {
             maybe[a].push_back(p[i] & 0xff);
@@ -912,27 +952,30 @@ static void TxRequest(const PktData_t *d)
     {
         kind = wr ? REQ_IO_CFG_WR : REQ_IO_CFG_RD;
     }
+    else if (type >= 0x0c && type <= 0x0e)
+    {
+        kind = REQ_IO_CFG_RD;                   // an AtomicOp: non-posted, its Completion a read's (sent only as a UR)
+    }
     else
     {
-        if (type == 0x00 && wr && (rc_fault_arm & CHK_FAULT_MALFORMED))
-        {
-            rc_fault_arm &= ~CHK_FAULT_MALFORMED;   // over Max_Payload_Size: dropped (2.2.2), Fatal
-            fatal_since   = true;
-            ErrExpect(EM_FATAL, Now());
-        }
-        else if (type == 0x00 && wr)
+        if (type == 0x00 && wr)
         {
             TxMemWrite(d);
         }
         return;                                 // posted
     }
 
+    if (mal_tag == H(d, 6))
+    {
+        mal_tag = -1;                           // the tag in use again
+    }
     Req &r    = req[H(d, 6)];
     Check(R_CPL_ALL, !r.live, "tag %u reused while its request is outstanding: that one never completed", H(d, 6));
     req_gen[H(d, 6)]++;
     r.live      = true;
-    r.expect_ur = ur_next[H(d, 6)];
-    ur_next[H(d, 6)] = false;
+    r.expect_ur = ur_next[H(d, 6)] != 0;
+    r.ur_rule   = ur_next[H(d, 6)] ? ur_next[H(d, 6)] - 1 : R_UR;
+    ur_next[H(d, 6)] = 0;
     r.kind    = kind;
     r.sent_l0   = L0Now();
     r.sent_wall = Now();
@@ -1324,7 +1367,8 @@ static void CfgWritten(const Req &r)
     cfg_before_ok[k]   = cfg_seen[k];
     if (k == 1 && (r.be & 1))
     {
-        ep_bme = (r.wdata >> 2) & 1;
+        ep_bme  = (r.wdata >> 2) & 1;
+        cmd_per = (r.wdata >> 6) & 1;
     }
     // MSI: Enable and Multiple Message Enable, the Message Address and Data
     int m = MsiCapDw();
@@ -1370,6 +1414,20 @@ static void CfgRead(const int k, const uint32_t v)
         Check(R_ERR_STATUS, (v >> 31) & 1, "Status 0x%04x after a poisoned request: Detected Parity Error 0", v >> 16);
         poison_status = false;
     }
+    // Status after the RC's Completions to the endpoint's requests (TL.CPL-RX,
+    // 7.5.1.2): UR Received Master Abort, CA Received Target Abort, a poisoned
+    // CplD Detected Parity Error, and Master Data Parity Error only with
+    // Parity Error Response
+    if (k == 0x01 && (rxcpl_ur || rxcpl_ca || rxcpl_poison))
+    {
+        uint32_t want = (rxcpl_ur ? 0x20000000u : 0) | (rxcpl_ca ? 0x10000000u : 0) |
+                        (rxcpl_poison ? 0x80000000u | (cmd_per ? 0x01000000u : 0) : 0);
+        uint32_t clr  = (rxcpl_poison && !cmd_per) ? 0x01000000u : 0;
+        Check(R_CPL_RX, (v & want) == want && !(v & clr), "Status 0x%04x after Completions to its requests with%s%s%s "
+              "(Parity Error Response %d): 0x%04x expected set, 0x%04x clear", v >> 16, rxcpl_ur ? " UR" : "",
+              rxcpl_ca ? " CA" : "", rxcpl_poison ? " poisoned data" : "", cmd_per, want >> 16, clr >> 16);
+        rxcpl_ur = rxcpl_ca = rxcpl_poison = false;
+    }
 
     int pc = PcieCapDw();
     if (k == 1 || (pc >= 0 && k == pc + 2))
@@ -1390,21 +1448,22 @@ static void CfgRead(const int k, const uint32_t v)
         // Capabilities was read (RBER known)
         bool     known  = cfg_seen[pc + 1];
         bool     rber   = known && ((cfg_first[pc + 1] >> 15) & 1);
-        bool     nf_req = (ur_since & UR_P) || (ur_since && !rber) || (poison_dev && !rber);
-        bool     nf_may = nf_req || poison_dev || poison_np;   // one report per TLP only recommended (6.2.3.2.3)
+        bool     nf_req = (ur_since & UR_P) || (ur_since && !rber) || (poison_dev && !rber) || (rxcpl_err_nf && !rber);
+        bool     nf_may = nf_req || poison_dev || poison_np || rxcpl_err_nf || cpl_lost_open;   // one report per TLP only recommended (6.2.3.2.3)
         uint32_t bits   = ((ur_since & UR_P) || (ur_since && !rber) ? 0x00080000 : 0) | (nf_req ? 0x00020000 : 0) |
                           (corr_since ? 0x00010000 : 0) | (fatal_since ? 0x00040000 : 0);
         uint32_t clr    = (fatal_since ? 0 : 0x00040000) | (nf_may ? 0 : 0x00020000);   // Correctable may have causes the RC cannot see
-        if (known && (ur_since || poison_dev || corr_since || fatal_since))
+        if (known && (ur_since || poison_dev || corr_since || fatal_since || rxcpl_err_nf))
         {
             Check(R_ERR_STATUS, (v & bits) == bits && !(v & clr),
                   "Device Status 0x%04x after %s: 0x%04x expected set, 0x%04x clear", v >> 16,
                   ur_since ? "an Unsupported Request" : poison_dev ? "a poisoned request" :
-                  fatal_since ? "a Fatal error" : "a Correctable error",
+                  fatal_since ? "a Fatal error" : rxcpl_err_nf ? "a poisoned or Unexpected Completion" : "a Correctable error",
                   bits >> 16, clr >> 16);
             corr_since  = false;
             fatal_since = false;
             poison_np  = false;
+            rxcpl_err_nf = false;
         }
         if (!ur_since && ur_clear)
         {
@@ -1602,7 +1661,7 @@ static void CplOrder(const PktData_t *d, const Req &r, const uint32_t n, const u
 {
     const PktData_t *p     = &d[TLP_DATA_OFFSETCPL];
     uint32_t         off   = r.next - r.start;
-    bool             known = false;
+    bool             known = false, nw_failed = false;
     for (uint32_t i = 0; i < n && off + i < r.exp.size(); i++)
     {
         int  e    = r.exp[off + i], v = p[skip + i] & 0xff;
@@ -1610,6 +1669,24 @@ static void CplOrder(const PktData_t *d, const Req &r, const uint32_t n, const u
         for (uint8_t a : r.alt[off + i])
         {
             late |= v == a;
+        }
+        // a byte of a write the endpoint had to drop (TL.UR-STATE, TL.MALFORMED)
+        auto nw = nowrite.find(r.start + off + i);
+        if (nw != nowrite.end() && !late)
+        {
+            bool taken = v == nw->second.first && v != e;
+            if (!nw_failed)
+            {
+                Check(nw->second.second, !taken, "tag %u, address 0x%llx: 0x%02x, the data of a write "
+                      "that had to be dropped (0x%02x before it)", tag, (unsigned long long)(r.start + off + i), v, e);
+            }
+            nw_failed |= taken;
+            nowrite.erase(nw);
+            if (taken)
+            {
+                mem[r.start + off + i] = v;     // judged once, by its rule: there it is now, no TL.ORDER error too
+                continue;
+            }
         }
         if (e < 0)
         {
@@ -1653,6 +1730,11 @@ static void RxCpl(const PktData_t *d)
 
     bc = bc ? bc : 4096;
 
+    if ((int)tag == mal_tag && Now() < mal_tag_until && !r.live)
+    {
+        Check(R_MALFORMED, false, "a Completion (tag %u, status %u) for a Malformed request: it must be dropped", tag, status);
+        return;
+    }
     Check(R_CPL_MATCH, r.live && rid == r.rid, "Completion tag %u, Requester ID 0x%04x: %s 0x%04x", tag, rid,
           r.live ? "the request's" : "no request outstanding, last", r.rid);
     if (!r.live)
@@ -1777,7 +1859,7 @@ static void RxCpl(const PktData_t *d)
         }
         if (r.expect_ur || status == CPL_UNSUPPORTED)
         {
-            Check(R_UR, r.expect_ur == (status == CPL_UNSUPPORTED), "tag %u: %s request completed with status %u", tag,
+            Check(r.ur_rule, r.expect_ur == (status == CPL_UNSUPPORTED), "tag %u: %s request completed with status %u", tag,
                   r.expect_ur ? "an unsupported" : "a supported", status);
         }
 
@@ -1995,7 +2077,7 @@ static void TxPkt(const pPkt_t pkt)
         model_errors++;
     }
     uint32_t t = H(d, 0) & 0x1f, n = GET_TLP_LENGTH(d) ? GET_TLP_LENGTH(d) : 1024;
-    bool malformed = (rc_fault_arm & CHK_FAULT_MALFORMED) && (H(d, 0) & TL_TYPE_WRITE);   // over MPS on purpose
+    bool malformed = (rc_fault_arm & CHK_FAULT_MALFORMED) != 0;   // Malformed on purpose
     if (pkt->seq != DLLP_SEQ_ID && (t == 0x00 || t == 0x01) && !malformed &&
         (((H(d, 0) & TL_TYPE_WRITE) ? n * 4 > chk_mps : n * 4 > CHK_MRRS_BYTES) ||
          (GET_TLP_ADDRESS(d) & 0xffc) + n * 4 > 4096))
@@ -2090,6 +2172,85 @@ static void TxPkt(const pPkt_t pkt)
     {
         uint32_t bc = ((H(d, 6) & 0xf) << 8) | H(d, 7);
         ep_np_done += !(H(d, 0) & TL_TYPE_WRITE) || (bc ? bc : 4096) <= Len(d) * 4;
+        // TL.CPL-RX: what the endpoint's next Status read must show (7.5.1.2)
+        uint32_t st = H(d, 6) >> 5;
+        bool     ep = (H(d, 0) & TL_TYPE_WRITE) && (H(d, 2) & 0x40);
+        rxcpl_ur     |= st == CPL_UNSUPPORTED;
+        rxcpl_ca     |= st == CPL_ABORT;
+        rxcpl_poison |= ep;
+        // a poisoned or an Unexpected Completion (CHK_FAULT_CPL_UNEXP): Non-Fatal,
+        // or with Role-Based Error Reporting Advisory (6.2.3.2.4)
+        if (ep || (rc_fault_arm & CHK_FAULT_CPL_UNEXP))
+        {
+            rc_fault_arm &= ~CHK_FAULT_CPL_UNEXP;
+            rxcpl_err_nf  = true;
+            if (!EpRber())
+            {
+                ErrExpect(EM_NF, Now());
+            }
+        }
+    }
+    // A Malformed TLP on purpose (ChkFault(CHK_FAULT_MALFORMED)): dropped, no
+    // Completion, its data never read back; Fatal (2.2.2, 2.2.3, 2.3, 6.2.7). Its
+    // credits are not judged after one whose Length or Type the endpoint cannot
+    // take as sent
+    if (seq == ((rc_last_seq + 1) & 0xfff) && (rc_fault_arm & CHK_FAULT_MALFORMED))
+    {
+        rc_fault_arm &= ~CHK_FAULT_MALFORMED;
+        fatal_since   = true;
+        ErrExpect(EM_FATAL, Now());
+        uint32_t sym = 0;
+        while (d[sym] != PKT_TERMINATION)
+        {
+            sym++;
+        }
+        uint32_t hdr  = TLP_HDR_4DW(d) ? 16 : 12;
+        uint32_t wire = (sym > 8 + hdr) ? (sym - 8 - hdr) / 4 : 0;    // DWs after the header: STP, sequence, LCRC, END
+        bool     wr   = H(d, 0) & TL_TYPE_WRITE;
+        uint32_t ft   = H(d, 0), ty = ft & 0x1f;
+        bool     def  = ((ty == 0x00 || ty == 0x01) && (ft >> 5) <= 3) || ty == 0x04 || ty == 0x05 || ty == 0x02;
+        if (!def || wire != (wr ? Len(d) : 0) + TLP_HAS_DIGEST(d))
+        {
+            fc_mal_off    = true;
+        }
+        if (wr)
+        {
+            uint64_t a = GET_TLP_ADDRESS(d) & ~3ull;
+            uint32_t n = (wire < Len(d)) ? wire : Len(d);
+            const PktData_t *p = GET_TLP_PAYLOAD_PTR(d);
+            for (uint32_t i = 0; i < 4 * n; i++)
+            {
+                nowrite[a + i] = {(uint8_t)(p[i] & 0xff), R_MALFORMED};
+            }
+        }
+        if (!wr)
+        {
+            mal_tag       = H(d, 6);            // a non-posted one: no Completion may answer it
+            mal_tag_until = Now() + 200000;
+        }
+        Check(R_MALFORMED, true, "");
+        int t = TlpFcType(d);
+        rc_cons_hdr[t]  += 1;
+        rc_cons_data[t] += TlpDataCredits(d);
+        rc_last_seq      = seq;
+    }
+    // A posted request with the memory space off (CHK_FAULT_UR_DROP): a UR,
+    // dropped (TL.UR-STATE, CFG.ERR-STATUS, TL.ERR-MSG)
+    else if (seq == ((rc_last_seq + 1) & 0xfff) && (rc_fault_arm & CHK_FAULT_UR_DROP) && (H(d, 0) & 0xdf) == 0x40)
+    {
+        rc_fault_arm &= ~CHK_FAULT_UR_DROP;
+        ur_since     |= UR_P;
+        ErrExpect(EM_NF, Now(), true);
+        uint64_t a = GET_TLP_ADDRESS(d) & ~3ull;
+        const PktData_t *p = GET_TLP_PAYLOAD_PTR(d);
+        for (uint32_t i = 0; i < 4 * Len(d); i++)
+        {
+            nowrite[a + i] = {(uint8_t)(p[i] & 0xff), R_UR_STATE};
+        }
+        int t = TlpFcType(d);
+        rc_cons_hdr[t]  += 1;
+        rc_cons_data[t] += TlpDataCredits(d);
+        rc_last_seq      = seq;
     }
     // A symbol from the wrong disparity column, or an END in no column
     // (serial): a Receiver Error, so the endpoint drops the TLP and Naks it,
@@ -2111,6 +2272,16 @@ static void TxPkt(const pPkt_t pkt)
         rc_bad_seq    = seq;
         rc_fault_arm &= (rc_fault_arm & FAULT_TX_BAD_LCRC) ? ~FAULT_TX_BAD_LCRC : ~FAULT_TX_SEQ_SKIP;
         corr_since    = true;                   // the endpoint's Bad TLP
+        ErrExpect(EM_COR, Now());
+    }
+    // Its END sent as PAD (FAULT_TX_BAD_FRAME): a framing error, a Receiver
+    // Error; the endpoint drops the TLP and Naks it (4.2.2, 3.5.3.1)
+    else if (seq == ((rc_last_seq + 1) & 0xfff) && (rc_fault_arm & FAULT_TX_BAD_FRAME))
+    {
+        rc_bad_seq    = seq;
+        rc_bad_frame  = true;
+        rc_fault_arm &= ~FAULT_TX_BAD_FRAME;
+        corr_since    = true;                   // the endpoint's Receiver Error
         ErrExpect(EM_COR, Now());
     }
     else if (seq == rc_last_seq && (rc_fault_arm & FAULT_TX_DUP))
@@ -2341,9 +2512,9 @@ static void PlTsCount(const int type, const pTS_t ts, const uint64_t now)
 // Recovery.RcvrCfg): the TS2 count, then the Idle data before it, at least 16
 // symbols after one received (4.2.6.3.6, 4.2.6.4.4). Idle data is not an
 // ordered set, so it is the time from its last TS1/TS2, or from the RC's first
-// Idle data if later, to the packet's start (a DLLP's 8 symbols before its
-// end: lenient for a TLP), less 4 Symbol Times per SKP Ordered Set between
-static void PlTsCountPkt(const bool dllp, const uint64_t now)
+// Idle data if later, to the packet's start (its own symbols before its end,
+// here when whole), less 4 Symbol Times per SKP Ordered Set between
+static void PlTsCountPkt(const PktData_t *d, const bool dllp, const uint64_t now)
 {
     if (!pl_tsc_run || pl_tsc_pad)
     {
@@ -2355,7 +2526,12 @@ static void PlTsCountPkt(const bool dllp, const uint64_t now)
     uint64_t idle = GetLtssmLastIdleNs(chk_node);
     uint64_t from = (idle > pl_tsc_ts_ns) ? idle : pl_tsc_ts_ns;
     uint64_t sym  = PlSym();
-    uint64_t pkt  = (8 + chk_width - 1) / chk_width * sym;
+    uint64_t len  = 0;
+    while (d[len] != PKT_TERMINATION)
+    {
+        len++;
+    }
+    uint64_t pkt  = (len + chk_width - 1) / chk_width * sym;
     uint64_t n    = (now > from + pkt) ? (now - from - pkt) / sym : 0;
     for (unsigned s = 0; s < pl_tsc_skp_n; s++)
     {
@@ -2370,12 +2546,63 @@ static void PlTsCountPkt(const bool dllp, const uint64_t now)
     pl_tsc_min_idle = (n < pl_tsc_min_idle) ? (unsigned)n : pl_tsc_min_idle;
 }
 
+// PL.OS-ONLY: an ordered set from the endpoint cut short, or a symbol outside
+// any right after one, lane 0, while it trains (its TS since the last L0) and
+// the RC is in Polling, Configuration or Recovery. Idle data is its own after
+// a TS2 in Configuration.Idle or Recovery.Idle (4.2.6.3.6, 4.2.6.4.4), and
+// after an EIOS the line is electrically idle
+static void PlOsOnly(const int type)
+{
+    int st = GetLtssmState(chk_node);
+    if (!pl_ep_training || (st != CHK_LTSSM_POLLING && st != CHK_LTSSM_CONFIG && st != CHK_LTSSM_RECOVERY) || pl_os_last == IDL)
+    {
+        return;
+    }
+    if (type == OS_STRAY && pl_os_last == TS2_ID && st != CHK_LTSSM_POLLING)
+    {
+        return;
+    }
+    Check(R_PL_OS_ONLY, false, "%s in LTSSM state %d, after its %s", type == OS_CUT ? "an ordered set cut short" :
+          "a symbol outside any ordered set", st, pl_os_last == TS1_ID ? "TS1" : pl_os_last == TS2_ID ? "TS2" : "training");
+}
+
 static void OsMonitor(int type, int lane, pTS_t ts, void *usrptr)
 {
+    if (type == OS_CUT || type == OS_STRAY)
+    {
+        if (lane == 0)
+        {
+            PlOsOnly(type);
+        }
+        return;
+    }
     PlTick();
     uint64_t now  = GetLinkTimeNs(chk_node);
     int      st   = GetLtssmState(chk_node);
     bool     train = st == CHK_LTSSM_POLLING || st == CHK_LTSSM_CONFIG;
+    if (lane == 0 && (type == TS1_ID || type == TS2_ID || type == IDL))
+    {
+        pl_os_last = type;
+        if (type != IDL && (train || st == CHK_LTSSM_RECOVERY))
+        {
+            Check(R_PL_OS_ONLY, true, "");
+        }
+    }
+    // PL.SKP-RX: no Recovery while the RC sends SKP Ordered Sets of other lengths
+    skp_rx_ts |= skp_rx_len && lane == 0 && (type == TS1_ID || type == TS2_ID);
+    // PL.TS-SHORT: the endpoint's first TS2 in the Recovery: after eight
+    // consecutive whole TS from the RC, sent after its last cut one
+    if (ts_short_on && lane == 0 && type == TS2_ID && st == CHK_LTSSM_RECOVERY && !pl_rec_ts2)
+    {
+        uint32_t cut, run8;
+        GetTsShort(&cut, &run8, chk_node);
+        if (cut)
+        {
+            Check(R_PL_TS_SHORT, run8 && GetCycleCount(chk_node) > run8, "the endpoint's first TS2 at tick %u, the RC's last "
+                  "TS cut short at %u, its 8th whole TS after it %s %u", GetCycleCount(chk_node), cut, run8 ? "at" : "not yet sent", run8);
+            ts_short_on = false;
+        }
+    }
     // The endpoint out of its electrical idle in Recovery: the SKP interval
     // runs again from its first TS1/TS2 (4.2.7.1)
     if (pl_ep_eidle && lane == 0 && (type == TS1_ID || type == TS2_ID))
@@ -2603,7 +2830,7 @@ static void Monitor(const pPkt_t pkt, const int rx, const int edb, void *usrptr)
         }
         Check(R_PL_L0_ONLY, !pl_ep_training || ep_l0, "%s from the endpoint after its TS1/TS2, before L0 (LTSSM state %d)",
               pkt->seq == DLLP_SEQ_ID ? "DLLP" : "TLP", GetLtssmState(chk_node));
-        PlTsCountPkt(pkt->seq == DLLP_SEQ_ID, now);
+        PlTsCountPkt(pkt->data, pkt->seq == DLLP_SEQ_ID, now);
     }
     if (!rx && edb)
     {
@@ -2755,7 +2982,7 @@ int ChkReport(void)
         bool     data_inf = ep_init1_data[t] == FC_INFINITE_CREDITS;
         Check(R_FC_INIT_MIN, data_inf || ep_init1_data[t] >= need, "InitFC1 type %d %u/%u: data at least %u",
               t, ep_init1_hdr[t], ep_init1_data[t], need);
-        if ((!hdr_inf || !data_inf) && !(fc_return_off && t == FC_POST))
+        if ((!hdr_inf || !data_inf) && !((fc_return_off && t == FC_POST) || fc_mal_off))
         {
             uint32_t hdr_left  = (ep_lim_hdr[t] - rc_cons_hdr[t]) & 0xff;
             uint32_t data_left = (ep_lim_data[t] - rc_cons_data[t]) & 0xfff;
@@ -2845,7 +3072,49 @@ unsigned ChkTagGen(const int tag)
 
 void ChkExpectUr(const int tag)
 {
-    ur_next[tag & 0xff] = true;
+    ur_next[tag & 0xff] = R_UR + 1;
+}
+
+void ChkExpectUrState(const int tag)
+{
+    ur_next[tag & 0xff] = R_UR_STATE + 1;
+}
+
+void ChkMalformedDropped(const int tag)
+{
+    Req &r = req[tag & 0xff];
+    if (r.live)
+    {
+        r.live      = false;                    // an optional check dropped it (6.2.3.4): Malformed, Fatal
+        fatal_since = true;
+        ErrExpect(EM_FATAL, r.sent_wall);
+        Check(R_MALFORMED, true, "");
+    }
+}
+
+void ChkSkpLen(const int n)
+{
+    if (n)
+    {
+        skp_rx_len  = n;
+        skp_rx_naks = ep_naks;
+        skp_rx_ts   = false;
+        return;
+    }
+    Check(R_PL_SKP_RX, ep_naks == skp_rx_naks && !skp_rx_ts, "SKP Ordered Sets of %d SKP symbols: the endpoint %s", skp_rx_len,
+          ep_naks != skp_rx_naks ? "Naked" : "went to Recovery (its TS1)");
+    skp_rx_len = 0;
+}
+
+void ChkTsShort(const bool on)
+{
+    ts_short_on = on;
+}
+
+void ChkCplEcho(const int k, const bool ok, const unsigned n)
+{
+    Check(R_CPL_RX, k == 0 && ok && n == 1, "the endpoint wrote back the data of its read %d (%s, %u time(s)): only read 0's, "
+          "once, as the RC sent it in CplDs of 64 bytes", k, ok ? "as sent" : "not as sent", n);
 }
 
 void ChkUrPosted(void)
@@ -2856,7 +3125,11 @@ void ChkUrPosted(void)
 
 void ChkFault(const int fault)
 {
-    rc_fault_arm |= fault;
+    rc_fault_arm |= fault & ~CHK_FAULT_CPL_LOST;
+    if (fault & CHK_FAULT_CPL_LOST)
+    {
+        cpl_lost_open = true;               // its Completion Timeout (Non-Fatal) may come any time
+    }
     if (fault & CHK_FAULT_OVERFLOW)
     {
         fc_return_off = true;                   // credits past a Receiver Overflow are not defined
@@ -2939,7 +3212,7 @@ bool ChkCreditsReturned(void)
 {
     for (int t = 0; t < FC_NUMTYPES; t++)
     {
-        if (!ep_init1_valid[t] || (fc_return_off && t == FC_POST))   // posted: undefined past an overflow
+        if (!ep_init1_valid[t] || ((fc_return_off && t == FC_POST) || fc_mal_off))   // posted: undefined past an overflow
         {
             continue;
         }
@@ -2952,4 +3225,24 @@ bool ChkCreditsReturned(void)
         }
     }
     return true;
+}
+
+void ChkFcResync(void)
+{
+    // After Malformed TLPs whose credits the endpoint counts its own way: what it
+    // advertises now is all back, so the credits are judged again from here
+    // (FC.RETURN, FC.RANGE)
+    if (!fc_mal_off)
+    {
+        return;
+    }
+    for (int t = 0; t < FC_NUMTYPES; t++)
+    {
+        if (ep_init1_valid[t])
+        {
+            rc_cons_hdr[t]  = ep_lim_hdr[t] - ep_init1_hdr[t];
+            rc_cons_data[t] = ep_lim_data[t] - ep_init1_data[t];
+        }
+    }
+    fc_mal_off = false;
 }

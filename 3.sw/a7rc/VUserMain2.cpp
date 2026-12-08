@@ -255,6 +255,8 @@ enum
     S_DROP, S_NULLIFY, S_SEQ_SKIP, S_BAD_ECRC, S_ACK_UNSENT, S_NAK_ACKS, S_REPLAY_NUM, S_BAD_DISP, S_BAD_CODE, S_EP_REQ, S_FC_HOLD,
     S_SPEED, S_RETRAIN, S_RETRAIN_SPEED, S_ERR_EN, S_MALFORMED, S_OVERFLOW, S_SOAK_RD, S_SOAK_WR, S_STREAM_WR, S_STREAM_RD, S_STREAM_HOLD, S_IDLE_TO,
     S_MSI, S_LITEPCIE, S_LINK_CNT, S_LOCK_TO, S_NO_SKP, S_MSG_PME, S_MSG_SSPL, S_MSG_IGNORED,
+    S_UR_MSE, S_UR_D3, S_UR_ATOMIC, S_SKP_LEN, S_TS_SHORT, S_BAD_FRAME, S_MAL_KIND, S_MAL_OPT, S_CPL_RX,
+    S_RETRAIN_BURST, S_RETRAIN_DMA,
     S_NUM
 };
 
@@ -275,6 +277,10 @@ static const char *stim_name[S_NUM] =
     "soak: reads", "soak: writes", "stream: writes", "stream: reads", "stream: reads, the Acks held", "Recovery.Idle without Idle data (IDLE_TO=1)",
     "MSI doorbells (MSI)", "LitePCIe DMA buffers, each way", "link counters compared", "Recovery.RcvrLock disturbed for 24 ms (LOCK_TO=1)", "SKP Ordered Sets stopped (NO_SKP=1)",
     "PME_Turn_Off (PME_TO_Ack)", "Set_Slot_Power_Limit (captured)", "Unlock, Ignored Messages (dropped)",
+    "Memory Space Enable 0: requests (UR)", "D3hot: memory requests (UR)", "AtomicOps unsupported (UR)",
+    "SKP Ordered Sets of 1, 2, 4, 5 SKP", "Recoveries with TS cut short", "TLPs with a framing error",
+    "Malformed TLPs (must be dropped)", "Malformed by an optional check", "the endpoint's reads: odd Completions",
+    "Recovery, bursts in flight", "Recovery, the LitePCIe DMA running",
 };
 
 static unsigned stim[S_NUM];
@@ -328,8 +334,93 @@ static bool InReset(VProc *vp)
 // Keeps the fields of each Completion for WaitForCpl()
 //-------------------------------------------------------------
 
+extern "C" void CalcLcrc(PktData_t *pkt);
+
+// CplRx(): the RC's memory off (CONFIG_DISABLE_MEM), the endpoint's reads of
+// EP_CPL_BASE come here, and the RC answers read k: 0 in CplDs of 64 bytes (a
+// Root Port's RCB, 2.3.1.1), 1 UR, 2 CA, 3 a poisoned CplD, 4 none. Its
+// write-backs to EP_CPL_ECHO are compared
+static bool            cplrx_on    = false;
+static pcieModelClass *cplrx_pcie  = NULL;
+static int             cplrx_reads = 0;
+static int             cplrx_tag0  = -1;
+static uint32_t        cplrx_rid0  = 0;
+static unsigned        cplrx_echo[EP_CPL_N];
+static bool            cplrx_bad[EP_CPL_N];
+
+static PktData_t CplRxByte(const int k, const int i)
+{
+    return (PktData_t)((k * 29 + i * 7 + 3) & 0xff);
+}
+
+static void CplRxIn(const pPkt_t pkt)
+{
+    int      type = GET_TLP_TYPE(pkt->data) & TLP_TYPE_MASK;
+    uint64_t addr = GET_TLP_ADDRESS(pkt->data);
+    bool     rd   = type == TL_MRD32 || type == TL_MRD64;
+    int      k    = (int)((addr - (rd ? EP_CPL_BASE : EP_CPL_ECHO)) >> 12);
+    if ((!rd && type != TL_MWR32 && type != TL_MWR64) || k < 0 || k >= EP_CPL_N)
+    {
+        VPrint("**** ERROR: RC model: the endpoint's TLP of type 0x%02x at 0x%llx while its reads are answered\n", type,
+               (unsigned long long)addr);
+        errors++;
+        return;
+    }
+    if (!rd)
+    {
+        cplrx_echo[k]++;
+        for (int i = 0; i < pkt->ByteCount; i++)
+        {
+            cplrx_bad[k] |= pkt->ByteCount != EP_CPL_BYTES || (GET_TLP_PAYLOAD_PTR(pkt->data)[i] & 0xff) != CplRxByte(k, i);
+        }
+        return;
+    }
+    PktData_t d[EP_CPL_BYTES];
+    for (int i = 0; i < EP_CPL_BYTES; i++)
+    {
+        d[i] = CplRxByte(k, i);
+    }
+    int      tag = GET_TLP_TAG(pkt->data);
+    uint32_t rid = GET_TLP_RID(pkt->data);
+    int      dw  = EP_CPL_BYTES / 4;
+    cplrx_reads++;
+    switch (k)
+    {
+    case 0:                                     // good, in two CplDs
+        cplrx_tag0 = tag;
+        cplrx_rid0 = rid;
+        cplrx_pcie->partCompletionDelay(addr, d, CPL_SUCCESS, 0xf, 0xf, dw, dw / 2, tag, FW_REQUESTER_ID, rid, false, false, true);
+        cplrx_pcie->partCompletionDelay(addr + 64, &d[64], CPL_SUCCESS, 0xf, 0xf, dw / 2, dw / 2, tag, FW_REQUESTER_ID, rid, false,
+                                        false, true);
+        break;
+    case 1:
+    case 2:
+        cplrx_pcie->partCompletionDelay(0, NULL, (k == 1) ? CPL_UNSUPPORTED : CPL_ABORT, 0, 0, 0, 0, tag, FW_REQUESTER_ID, rid,
+                                        false, false, true);
+        break;
+    case 3:
+    {
+        PktData_t *p = cplrx_pcie->partCompletionDelay(addr, d, CPL_SUCCESS, 0xf, 0xf, dw, dw, tag, FW_REQUESTER_ID, rid, false,
+                                                       false, true);
+        p[TLP_TYPE_BYTE_OFFSET + 2] |= 0x40;    // poisoned
+        CalcLcrc(p);
+        break;
+    }
+    default:
+        ChkFault(CHK_FAULT_CPL_LOST);           // never answered: its Completion Timeout
+        break;
+    }
+}
+
 static void VUserInput_2(pPkt_t pkt, int status, void* usrptr)
 {
+    if (pkt->seq != DLLP_SEQ_ID && cplrx_on && ((GET_TLP_TYPE(pkt->data) & TLP_TYPE_MASK) & 0x1e) != 0x0a &&
+        ((GET_TLP_TYPE(pkt->data) & TLP_TYPE_MASK) & 0x38) != 0x30)
+    {
+        CplRxIn(pkt);                           // a request of the endpoint's (CplRx())
+        DISCARD_PACKET(pkt);
+        return;
+    }
     if (pkt->seq != DLLP_SEQ_ID)
     {
         int type = GET_TLP_TYPE(pkt->data) & TLP_TYPE_MASK;
@@ -1708,6 +1799,355 @@ static void LinkCounters(pcieModelClass *pcie)
 #endif
 
 //-------------------------------------------------------------
+// UrState()
+//
+// The tester (not A7RC=1): requests the endpoint must not carry out in its
+// state (2.3.1), each judged by TL.UR-STATE, with Device Status after each
+// group (CFG.ERR-STATUS) and the data read back:
+//   - Memory Space Enable 0 (7.5.1.1): a read gets UR, a write is dropped.
+//   - D3hot (5.3.1.4.1): the same; Configuration Requests are completed. Only
+//     with No_Soft_Reset set: else D3hot to D0 resets the function. The RC
+//     waits none of the 10 ms PCI PM gives software.
+//   - AtomicOps (FetchAdd, Swap, CAS, 6.15) to an endpoint whose Device
+//     Capabilities 2 has no AtomicOp Completer Supported bit (7.8.15): UR.
+//-------------------------------------------------------------
+
+static void UrState(pcieModelClass *pcie)
+{
+    const int      ds = DevCtlDw(pcie);
+    const uint32_t a  = bar_base[0] + 0x20;
+    if (!ds || bar_size[0] < 0x40)
+    {
+        return;
+    }
+    DevStatusCheck(pcie, ds);
+    PktData_t keep[4] = {0x11, 0x22, 0x33, 0x44}, drop[4] = {0xee, 0xdd, 0xcc, 0xbb};
+    pcie->memWrite(a, keep, 4, 0, FW_REQUESTER_ID, SEND);
+    uint32_t v;
+    int      tag;
+
+    // Memory Space Enable 0, Bus Master Enable kept
+    const uint32_t cmd = CfgSweepRd(pcie, CFG_COMMAND) & 0xffff;
+    FaultMark("Memory Space Enable 0: a read and a write, both UR");
+    CfgSweepWr(pcie, CFG_COMMAND, cmd & ~2u);
+    tag = NewTag();
+    ChkExpectUrState(tag);
+    pcie->memRead(a, 4, tag, FW_REQUESTER_ID, SEND);
+    UrWait(tag, "a read with Memory Space Enable 0");
+    ChkFault(CHK_FAULT_UR_DROP);
+    pcie->memWrite(a, drop, 4, 0, FW_REQUESTER_ID, SEND);
+    stim[S_UR_MSE] += 2;
+    LinkIdle(200, rc_node);
+    CfgSweepWr(pcie, CFG_COMMAND, cmd);
+    Request(pcie, TL_MRD32, a, 0, &v, 0, "a read after the write with Memory Space Enable 0");
+    DevStatusCheck(pcie, ds);
+
+    // D3hot: the PM Capability's PowerState 11b
+    uint32_t pm = 0;
+    for (uint32_t ptr = CfgSweepRd(pcie, 0x34) & 0xfc, n = 0; n < 48 && ptr >= 0x40; n++)
+    {
+        uint32_t cap = CfgSweepRd(pcie, ptr);
+        if ((cap & 0xff) == 0x01)
+        {
+            pm = ptr;
+            break;
+        }
+        ptr = (cap >> 8) & 0xfc;
+    }
+    uint32_t pmcsr = pm ? CfgSweepRd(pcie, pm + 4) : 0;
+    if (pm && (pmcsr & 8))
+    {
+        FaultMark("D3hot: a read and a write UR, a Configuration Read completed");
+        CfgSweepWr(pcie, pm + 4, (pmcsr & 0x0000fffc & ~0x8000u) | 3);      // PME_Status (RW1C) written 0
+        tag = NewTag();
+        ChkExpectUrState(tag);
+        pcie->memRead(a, 4, tag, FW_REQUESTER_ID, SEND);
+        UrWait(tag, "a read in D3hot");
+        ChkFault(CHK_FAULT_UR_DROP);
+        pcie->memWrite(a, drop, 4, 0, FW_REQUESTER_ID, SEND);
+        stim[S_UR_D3] += 2;
+        LinkIdle(200, rc_node);
+        if (Request(pcie, TL_CFGRD0, FW_EP | 0x00, 0, &v, 0, "a Configuration Read in D3hot") != CPL_SUCCESS)
+        {
+            VPrint("**** ERROR: RC model: a Configuration Read in D3hot not completed successfully\n");
+            errors++;
+        }
+        CfgSweepWr(pcie, pm + 4, pmcsr & 0x0000fffc & ~0x8000u);              // back to D0
+        Request(pcie, TL_MRD32, a, 0, &v, 0, "a read after the write in D3hot");
+        DevStatusCheck(pcie, ds);
+    }
+    else
+    {
+        VPrint("===> RC model: D3hot not tried: %s\n", pm ? "No_Soft_Reset 0 (D0 would reset the function)" : "no PM Capability");
+    }
+
+    // AtomicOps, if Device Capabilities 2 has no AtomicOp Completer Supported
+    // (bits 9:7); the operands distinct from the data there
+    uint32_t dc2 = CfgSweepRd(pcie, ds - 8 + 0x24);
+    if (!(dc2 & 0x380))
+    {
+        static const struct { int type, dws; const char *what; } op[3] =
+            {{0x0c, 1, "FetchAdd"}, {0x0d, 1, "Swap"}, {0x0e, 2, "CAS"}};
+        PktData_t opnd[8] = {0x5a, 0x5a, 0x5a, 0x5a, 0x11, 0x22, 0x33, 0x44};
+        FaultMark("AtomicOps to an endpoint without AtomicOp Completer support: UR");
+        for (int i = 0; i < 3; i++)
+        {
+            tag = NewTag();
+            ChkExpectUrState(tag);
+            PktData_t *p = pcie->memWrite(a, opnd, 4 * op[i].dws, 0, FW_REQUESTER_ID, true);
+            p[TLP_TYPE_BYTE_OFFSET] = (p[TLP_TYPE_BYTE_OFFSET] & 0xe0) | op[i].type;   // Fmt 010 kept
+            p[TLP_TYPE_BYTE_OFFSET + 6] = tag;
+            CalcLcrc(p);
+            pcie->sendPacket();
+            char what[48];
+            snprintf(what, sizeof what, "a 32-bit %s", op[i].what);
+            UrWait(tag, what);
+            stim[S_UR_ATOMIC]++;
+        }
+        Request(pcie, TL_MRD32, a, 0, &v, 0, "a read after the AtomicOps");
+        DevStatusCheck(pcie, ds);
+    }
+    else
+    {
+        VPrint("===> RC model: AtomicOps not tried: the endpoint completes them (Device Capabilities 2 0x%08x)\n", dc2);
+    }
+}
+
+//-------------------------------------------------------------
+// RxFaults()
+//
+// The tester (not A7RC=1), after the link counters: what an endpoint's
+// receiver must take or reject, each around reads that must complete:
+//   - SKP Ordered Sets of COM and 1, 2, 4 and 5 SKP symbols, a few SKP
+//     intervals each: taken, with no Nak and no Recovery (4.2.7.2, PL.SKP-RX).
+//   - A Recovery in which the RC cuts every 8th TS short, 3 times: the
+//     endpoint counts whole ones only (4.2.4.1, 4.2.6.4.1; PL.TS-SHORT).
+//   - A TLP whose END goes as PAD: a framing error, a Receiver Error, so the
+//     TLP is dropped and Naked (4.2.2, 3.5.3.1; PL.FRAMING-RX), and
+//     Correctable (CFG.ERR-STATUS, TL.ERR-MSG).
+//-------------------------------------------------------------
+
+static void RxFaults(pcieModelClass *pcie)
+{
+    static const int lens[4] = {1, 2, 4, 5};
+    for (int i = 0; i < 4; i++)
+    {
+        char what[64];
+        snprintf(what, sizeof what, "the RC sends SKP Ordered Sets of %d SKP", lens[i]);
+        FaultMark(what);
+        SetSkpLen(lens[i], rc_node);
+        ChkSkpLen(lens[i]);
+        for (int r = 0; r < 3; r++)
+        {
+            FaultReads(pcie, 2, "a read with SKP Ordered Sets of another length");
+            LinkIdle(A7RC_SKP_INTERVAL, rc_node);
+        }
+        SetSkpLen(0, rc_node);
+        LinkIdle(a7rc_ack_ticks + 200, rc_node);
+        ChkSkpLen(0);
+        stim[S_SKP_LEN]++;
+    }
+
+    FaultMark("a Recovery: the RC cuts every 8th TS short, 3 times");
+    ChkTsShort(true);
+    SetTsShort(8, 3, rc_node);
+    RetrainLink(rc_node);
+    LinkIdle(1, rc_node);                       // the Recovery
+    SetTsShort(0, 0, rc_node);
+    ChkTsShort(false);
+    stim[S_TS_SHORT]++;
+    FaultReads(pcie, 2, "a read after a Recovery with TS cut short");
+
+    FaultMark("the RC sends a TLP whose END is PAD (a framing error)");
+    ChkFault(FAULT_TX_BAD_FRAME);
+    InjectFault(FAULT_TX_BAD_FRAME, rc_node);
+    FaultReads(pcie, 1, "a read sent with a framing error");   // one: a TLP after it would draw a Nak anyway
+    LinkIdle(4 * RplSym(), rc_node);
+    stim[S_BAD_FRAME]++;
+    int dc = DevCtlDw(pcie);
+    if (dc)
+    {
+        DevStatusCheck(pcie, dc);
+    }
+}
+
+//-------------------------------------------------------------
+// Malformed()
+//
+// The tester (not A7RC=1), late: the credits are not judged after some of
+// these. Malformed TLPs the endpoint must drop, each followed by a read of
+// the data there (TL.MALFORMED, 2.3), with error Messages on (Faults()):
+// an MWr whose Length is one DW more than its payload, one whose Length is
+// one DW less (2.2.2), an MRd with TD 1 and no digest (2.2.3), an MWr and an
+// MRd of undefined Fmt/Type (2.3). Then a Configuration Read with Traffic
+// Class 1, Malformed by an optional check (2.2.7, 6.2.3.4): completed, or
+// dropped. Device Status: Fatal (CFG.ERR-STATUS)
+//-------------------------------------------------------------
+
+static void MalSend(pcieModelClass *pcie, PktData_t *p, const char *what)
+{
+    CalcLcrc(p);
+    FaultMark(what);
+    ChkFault(CHK_FAULT_MALFORMED);
+    pcie->sendPacket();
+    stim[S_MAL_KIND]++;
+    LinkIdle(4 * RplSym(), rc_node);
+}
+
+static void Malformed(pcieModelClass *pcie)
+{
+    const int dc = DevCtlDw(pcie);
+    if (!dc || bar_size[0] < 0x80)
+    {
+        return;
+    }
+    const uint32_t a = bar_base[0] + 0x40;
+    PktData_t keep[16], bad[16];
+    for (int i = 0; i < 16; i++)
+    {
+        keep[i] = (PktData_t)(0x30 + i);
+        bad[i]  = (PktData_t)(0xc0 + i);
+    }
+    pcie->memWrite(a, keep, 16, 0, FW_REQUESTER_ID, SEND);
+    uint32_t   v;
+    int        tag;
+    PktData_t *p;
+    auto readback = [&]()
+    {
+        int t = NewTag();
+        pcie->memRead(a, 16, t, FW_REQUESTER_ID, SEND);
+        WaitForCpl(t, 16, "a read after a Malformed TLP");
+    };
+
+    p = pcie->memWrite(a, bad, 8, 0, FW_REQUESTER_ID, true);   // 2 DW sent, Length 3
+    p[TLP_TYPE_BYTE_OFFSET + 3] = 3;
+    MalSend(pcie, p, "an MWr whose Length is one DW more than its payload (Malformed)");
+    readback();
+    p = pcie->memWrite(a + 8, bad + 8, 8, 0, FW_REQUESTER_ID, true);   // 2 DW sent, Length 1; its own bytes
+    p[TLP_TYPE_BYTE_OFFSET + 3] = 1;
+    MalSend(pcie, p, "an MWr whose Length is one DW less than its payload (Malformed)");
+    readback();
+    tag = NewTag();
+    p   = pcie->memRead(a, 4, tag, FW_REQUESTER_ID, true);      // TD 1, no digest
+    p[TLP_TYPE_BYTE_OFFSET + 2] |= 0x80;
+    MalSend(pcie, p, "an MRd with TD 1 and no digest (Malformed)");
+    p = pcie->memWrite(a + 8, bad, 4, 0, FW_REQUESTER_ID, true);  // Fmt 010 Type 00011: undefined
+    p[TLP_TYPE_BYTE_OFFSET] = 0x43;
+    MalSend(pcie, p, "an MWr of undefined Fmt/Type 43h (Malformed)");
+    readback();
+    tag = NewTag();
+    p   = pcie->memRead(a, 4, tag, FW_REQUESTER_ID, true);      // Fmt 000 Type 11011: undefined
+    p[TLP_TYPE_BYTE_OFFSET] = 0x1b;
+    MalSend(pcie, p, "an MRd of undefined Fmt/Type 1Bh (Malformed)");
+
+    // Optional: a Configuration Read with Traffic Class 1
+    FaultMark("a Configuration Read with TC 1 (Malformed by an optional check)");
+    tag = NewTag();
+    cpl_tag_seen = 0;
+    p   = pcie->cfgRead(FW_EP | 0x00, 4, tag, FW_REQUESTER_ID, true);
+    p[TLP_TYPE_BYTE_OFFSET + 1] = (p[TLP_TYPE_BYTE_OFFSET + 1] & 0x8f) | 0x10;
+    CalcLcrc(p);
+    pcie->sendPacket();
+    uint64_t t0 = GetLinkTimeNs(rc_node);
+    while (!(cpl_tag_seen & (1u << (tag & 0x1f))) && GetLinkTimeNs(rc_node) < t0 + 50000)
+    {
+        LinkIdle(10, rc_node);
+    }
+    VPrint("===> RC model: a Configuration Read with TC 1: %s\n", (cpl_tag_seen & (1u << (tag & 0x1f))) ? "completed" : "dropped");
+    if (!(cpl_tag_seen & (1u << (tag & 0x1f))))
+    {
+        ChkMalformedDropped(tag);
+    }
+    stim[S_MAL_OPT]++;
+
+    Request(pcie, TL_CFGRD0, FW_EP | 0x00, 0, &v, 0, "a read after the Malformed TLPs");
+    DevStatusCheck(pcie, dc);
+
+    // The credits: each UpdateFC at most 45 us apart (2.6.1.2), so by then all
+    // are back as the endpoint counts them; judged again from there
+    uint64_t t1 = GetLinkTimeNs(rc_node);
+    while (GetLinkTimeNs(rc_node) < t1 + 50000)
+    {
+        LinkIdle(100, rc_node);
+    }
+    ChkFcResync();
+}
+
+//-------------------------------------------------------------
+// CplRx()
+//
+// The tester (not A7RC=1), an endpoint with ep_dma.h's program (one that
+// reads nothing within 20 us of the kick is left out): its reads
+// answered by the RC itself (CplRxIn()): in CplDs of 64 bytes, UR, CA, a
+// poisoned CplD, none; then read 0's tag answered once more, an Unexpected
+// Completion. Parity Error Response on. The endpoint writes the data of each
+// read that completed good back; then Status and Device Status (TL.CPL-RX,
+// CFG.ERR-STATUS)
+//-------------------------------------------------------------
+
+static void CplRx(pcieModelClass *pcie)
+{
+    const int      ds  = DevCtlDw(pcie);
+    const uint32_t cmd = CfgSweepRd(pcie, CFG_COMMAND) & 0xffff;
+    CfgSweepWr(pcie, CFG_COMMAND, cmd | 0x46 | 0xf9000000);   // Parity Error Response, Bus Master; Status cleared
+    if (ds)
+    {
+        DevStatusCheck(pcie, ds);
+    }
+    FaultMark("the RC answers the endpoint's reads: CplDs of 64 bytes, UR, CA, poisoned, none");
+    cplrx_pcie = pcie;
+    cplrx_on   = true;
+    pcie->configurePcie(CONFIG_DISABLE_MEM);
+    uint32_t il = CfgSweepRd(pcie, 0x3c);
+    CfgSweepWr(pcie, 0x3c, (il & ~0xffu) | EP_CPL_KICK);
+    uint64_t t0 = GetLinkTimeNs(rc_node);
+    while ((cplrx_reads < EP_CPL_N || !cplrx_echo[0]) && GetLinkTimeNs(rc_node) < t0 + 100000 &&
+           (cplrx_reads || GetLinkTimeNs(rc_node) < t0 + 20000))
+    {
+        LinkIdle(10, rc_node);
+    }
+    if (!cplrx_reads)
+    {
+        pcie->configurePcie(CONFIG_ENABLE_MEM);
+        cplrx_on = false;
+        VPrint("===> RC model: the endpoint read nothing on EP_CPL_KICK: its Completions not tried\n");
+        CfgSweepWr(pcie, CFG_COMMAND, cmd | 0xf9000000);
+        CfgSweepWr(pcie, 0x3c, il);
+        return;
+    }
+    if (cplrx_tag0 >= 0)                        // an Unexpected Completion: read 0's tag, after its Completion
+    {
+        PktData_t d[4] = {0x55, 0xaa, 0x55, 0xaa};
+        ChkFault(CHK_FAULT_CPL_UNEXP);
+        pcie->partCompletionDelay(EP_CPL_BASE, d, CPL_SUCCESS, 0xf, 0x0, 1, 1, cplrx_tag0, FW_REQUESTER_ID, cplrx_rid0, false, false,
+                                  false);
+    }
+    while (GetLinkTimeNs(rc_node) < t0 + 200000)   // past the endpoint model's Completion Timeout
+    {
+        LinkIdle(100, rc_node);
+    }
+    pcie->configurePcie(CONFIG_ENABLE_MEM);
+    cplrx_on = false;
+    VPrint("===> RC model: the endpoint's reads: %d of %d seen, write-backs %u %u %u %u %u\n", cplrx_reads, EP_CPL_N,
+           cplrx_echo[0], cplrx_echo[1], cplrx_echo[2], cplrx_echo[3], cplrx_echo[4]);
+    for (int k = 0; k < EP_CPL_N; k++)
+    {
+        if (k == 0 || cplrx_echo[k])
+        {
+            ChkCplEcho(k, !cplrx_bad[k], cplrx_echo[k]);
+        }
+    }
+    CfgSweepRd(pcie, CFG_COMMAND);              // Status: the checker judges (TL.CPL-RX)
+    CfgSweepWr(pcie, CFG_COMMAND, cmd | 0xf9000000);
+    if (ds)
+    {
+        DevStatusCheck(pcie, ds);
+    }
+    CfgSweepWr(pcie, 0x3c, il);
+    stim[S_CPL_RX]++;
+}
+
+//-------------------------------------------------------------
 // Overflow()
 //
 // The tester's last stage (not A7RC=1): posted writes past the endpoint's
@@ -1907,6 +2347,52 @@ static void Msi(pcieModelClass *pcie)
     CfgSweepWr(pcie, CFG_COMMAND, cmd & 0xffff);
 }
 
+//-------------------------------------------------------------
+// RetrainNow() / RetrainGen2()
+//
+// One Recovery the RC directs (4.2.6.5), whatever is in flight: to Gen
+// 'gen', or without a speed change (0); counted in stim[kind]. Then back to
+// Gen2, when both sides advertised it before ('g2', BothGen2())
+//-------------------------------------------------------------
+
+static bool BothGen2(pcieModelClass *pcie)
+{
+    return (GetLtssmRates(rc_node) & pcie->getTS(0).datarate & TS_DATA_RATE_GEN2) == TS_DATA_RATE_GEN2;
+}
+
+static void RetrainNow(const int gen, const int kind)
+{
+    if (gen)
+    {
+        ChangeLinkSpeed(gen, rc_node);
+    }
+    else
+    {
+        RetrainLink(rc_node);
+    }
+    LinkIdle(1, rc_node);                       // the Recovery
+    stim[kind]++;
+    if (gen && GetLinkSpeed(rc_node) != gen)
+    {
+        VPrint("**** ERROR: RC model: the link at Gen%d after the change to Gen%d\n", GetLinkSpeed(rc_node), gen);
+        errors++;
+    }
+}
+
+static void RetrainGen2(const bool g2)
+{
+    if (g2 && GetLinkSpeed(rc_node) != 2)
+    {
+        ChangeLinkSpeed(2, rc_node);
+        LinkIdle(1, rc_node);
+        if (GetLinkSpeed(rc_node) != 2)
+        {
+            VPrint("**** ERROR: RC model: the link at Gen%d after the change back to Gen2\n", GetLinkSpeed(rc_node));
+            errors++;
+        }
+    }
+}
+
 #ifdef EP_LITEPCIE_CSR
 //-------------------------------------------------------------
 // LitePcie()
@@ -1924,6 +2410,9 @@ static void Msi(pcieModelClass *pcie)
 //   - Loop mode, both IRQs, as dma_test: the driver's start, its interrupt
 //     handler (vector, loop status, clear), LP_LOOPS passes, its stop. Each
 //     RX buffer checked at its IRQ, its TX slot refilled with new data.
+//   - Loop mode again, the RC retraining the link RETRAIN_DMA_COUNT times at
+//     random moments (LpLoop()): the endpoint's MemWr and MRd and the RC's
+//     CplDs in flight.
 //   - The data: one 32-bit counter through all buffers, wrapping in Loop mode.
 //-------------------------------------------------------------
 
@@ -2082,6 +2571,10 @@ static unsigned LpProgCount(const uint32_t ls)
     return (ls >> 16) * 0x10000u + (ls & 0xffff);
 }
 
+#define RETRAIN_DMA_COUNT     6             // Recoveries in the second Loop mode pass
+
+static unsigned LpLoop(pcieModelClass *pcie, const uint64_t lp_wait, const int retrains);
+
 static void LitePcie(pcieModelClass *pcie)
 {
     lp_csr = (bar_base[0] ? bar_base[0] : FW_WINDOW_BASE) + EP_LITEPCIE_CSR;
@@ -2231,9 +2724,25 @@ static void LitePcie(pcieModelClass *pcie)
     LpStop(pcie, LP_DMA_READER);
     stim[S_LITEPCIE] += LP_BUFS;
 
-    // ---- Loop mode, as dma_test ----
-    // Each buffer back is checked at its Writer IRQ (the MSI after its data), and
-    // its TX slot gets the buffer LP_BUFS on: what the Reader reads next pass
+    // ---- Loop mode, as dma_test; then again, with Recoveries ----
+    stim[S_LITEPCIE] += LpLoop(pcie, lp_wait, 0);
+    lp_seq0 += 0x40000000u;                 // other data than the pass before
+    stim[S_LITEPCIE] += LpLoop(pcie, lp_wait, RETRAIN_DMA_COUNT);
+
+    LpWr(pcie, LP_DMA0 + LP_DMA_LOOPBACK, 0);
+    CfgSweepWr(pcie, ptr, ctl & ~0x00710000u);    // MSI Enable off
+    CfgSweepWr(pcie, CFG_COMMAND, cmd & 0xffff);
+}
+
+// Loop mode, both engines, as dma_test. Each buffer back is checked at its
+// Writer IRQ (the MSI after its data), and its TX slot gets the buffer LP_BUFS
+// on: what the Reader reads next pass. With 'retrains', as many Recoveries
+// (4.2.6.5), to a random rate or none, at random moments spread over the
+// pass, while the Writer sends MemWr, the Reader MRd and the RC its CplDs: the
+// data (LpCheck()) and the counts must come through, the checker judges the
+// link (DL.SEQ, DL.NAK, DL.REPLAY, TL.CPL-ALL). Returns the buffers written
+static unsigned LpLoop(pcieModelClass *pcie, const uint64_t lp_wait, const int retrains)
+{
     LpFill(pcie, LP_BUFS);
     LpStart(pcie, LP_DMA_WRITER, LP_RX_BASE, true, true);
     LpWr(pcie, LP_MSI_ENABLE, LpRd(pcie, LP_MSI_ENABLE) | (1u << LP_WRITER_IRQ));
@@ -2241,12 +2750,28 @@ static void LitePcie(pcieModelClass *pcie)
     LpWr(pcie, LP_MSI_ENABLE, LpRd(pcie, LP_MSI_ENABLE) | (1u << LP_READER_IRQ));
     unsigned r_hw = 0, w_hw = 0, r_msi = 0, w_msi = 0, w_chk = 0, w_bad = 0;
     uint64_t r_end = 0, w_end = 0;
-    msis = 0;
-    seen = ChkMsiSeen();
-    t0   = GetLinkTimeNs(rc_node);
+    unsigned msis = 0;
+    unsigned seen = ChkMsiSeen();
+    uint64_t t0   = GetLinkTimeNs(rc_node);
+    // the Recoveries: the next one up to an even share of the pass on, at 100 MB/s
+    const bool     g2   = retrains && BothGen2(pcie);
+    const uint32_t gap  = (uint32_t)((uint64_t)LP_LOOPS * LP_BUFS * lp_bytes * 10 / (retrains ? retrains : 1));
+    int            done = 0;
+    uint64_t       next = retrains ? t0 + 1000 + Rand(gap) : 0;
     while ((r_hw < LP_LOOPS * LP_BUFS || w_hw < LP_LOOPS * LP_BUFS) && GetLinkTimeNs(rc_node) < t0 + lp_wait)
     {
         LinkIdle(10, rc_node);
+        if (done < retrains && GetLinkTimeNs(rc_node) >= next)
+        {
+            int  gen = (g2 && Rand(3)) ? 1 + Rand(2) : 0;
+            char what[96];
+            snprintf(what, sizeof what, "Recovery%s, the LitePCIe DMA running (Reader %u, Writer %u buffers)",
+                     gen == 1 ? " to Gen1" : gen == 2 ? " to Gen2" : "", r_hw, w_hw);
+            FaultMark(what);
+            RetrainNow(gen, S_RETRAIN_DMA);
+            done++;
+            next = GetLinkTimeNs(rc_node) + 1000 + Rand(gap);
+        }
         if (ChkMsiSeen() == seen + msis)
         {
             continue;
@@ -2309,6 +2834,20 @@ static void LitePcie(pcieModelClass *pcie)
     LpStop(pcie, LP_DMA_WRITER);
     LpStop(pcie, LP_DMA_READER);
     LinkIdle(5000, rc_node);
+    if (retrains)
+    {
+        RetrainGen2(g2);
+        Check("LitePCIe Loop mode, Recoveries: RX buffers checked", w_chk, LP_LOOPS * LP_BUFS);
+        Check("LitePCIe Loop mode, Recoveries: RX buffers wrong", w_bad, 0);
+        VPrint("===> LitePCIe: Loop mode with %d Recoveries, Reader %u, Writer %u buffers, %u MSI(s) (Reader %u, Writer %u)\n",
+               done, r_hw, w_hw, msis, r_msi, w_msi);
+        if (done == 0)
+        {
+            VPrint("**** ERROR: RC model: LitePCIe Loop mode over before its first Recovery\n");
+            errors++;
+        }
+        return w_hw;
+    }
     Check("LitePCIe Loop mode: RX buffers checked", w_chk, LP_LOOPS * LP_BUFS);
     Check("LitePCIe Loop mode: RX buffers wrong", w_bad, 0);
     VPrint("===> LitePCIe: Loop mode, Reader %u, Writer %u buffers, %u MSI(s) (Reader %u, Writer %u)\n", r_hw, w_hw,
@@ -2321,11 +2860,7 @@ static void LitePcie(pcieModelClass *pcie)
         VPrint("===> LitePCIe: Loop mode, %u buffers of %u bytes: Reader %.1f MB/s, Writer %.1f MB/s\n", LP_LOOPS * LP_BUFS,
                lp_bytes, lp_data / (double)(r_end - t0), lp_data / (double)(w_end - t0));
     }
-    stim[S_LITEPCIE] += w_hw;
-
-    LpWr(pcie, LP_DMA0 + LP_DMA_LOOPBACK, 0);
-    CfgSweepWr(pcie, ptr, ctl & ~0x00710000u);    // MSI Enable off
-    CfgSweepWr(pcie, CFG_COMMAND, cmd & 0xffff);
+    return w_hw;
 }
 #endif
 
@@ -2408,6 +2943,8 @@ static void Speed(pcieModelClass *pcie)
 // when both sides advertise Gen2, mostly with one, to a random rate. The
 // endpoint's Completions and Acks may be on the wire, queued or not yet due;
 // the reads complete (TL.CPL-ALL), and the PL. rules judge the Recovery.
+// 4-byte requests to BAR0 only: RetrainBurst() and LitePcie() retrain with
+// large TLPs in flight.
 //-------------------------------------------------------------
 
 #define RETRAIN_COUNT          8
@@ -2415,7 +2952,7 @@ static void Speed(pcieModelClass *pcie)
 
 static void Retrain(pcieModelClass *pcie)
 {
-    bool g2 = (GetLtssmRates(rc_node) & pcie->getTS(0).datarate & TS_DATA_RATE_GEN2) == TS_DATA_RATE_GEN2;
+    bool g2 = BothGen2(pcie);
     for (int r = 0; r < RETRAIN_COUNT; r++)
     {
         int  gen = (g2 && Rand(3)) ? 1 + Rand(2) : 0;   // 0: no speed change
@@ -2435,33 +2972,10 @@ static void Retrain(pcieModelClass *pcie)
             }
         }
         LinkIdle(Rand(RETRAIN_GAP_MAX_TICKS), rc_node);
-        if (gen)
-        {
-            ChangeLinkSpeed(gen, rc_node);
-        }
-        else
-        {
-            RetrainLink(rc_node);
-        }
-        LinkIdle(1, rc_node);                   // the Recovery
-        stim[gen ? S_RETRAIN_SPEED : S_RETRAIN]++;
+        RetrainNow(gen, gen ? S_RETRAIN_SPEED : S_RETRAIN);
         WaitTags(tags, n, what);
-        if (gen && GetLinkSpeed(rc_node) != gen)
-        {
-            VPrint("**** ERROR: RC model: the link at Gen%d after the change to Gen%d\n", GetLinkSpeed(rc_node), gen);
-            errors++;
-        }
     }
-    if (g2 && GetLinkSpeed(rc_node) != 2)
-    {
-        ChangeLinkSpeed(2, rc_node);            // back to Gen2
-        LinkIdle(1, rc_node);
-        if (GetLinkSpeed(rc_node) != 2)
-        {
-            VPrint("**** ERROR: RC model: the link at Gen%d after the change back to Gen2\n", GetLinkSpeed(rc_node));
-            errors++;
-        }
-    }
+    RetrainGen2(g2);
 }
 
 //-------------------------------------------------------------
@@ -3070,6 +3584,125 @@ static void Stream(pcieModelClass *pcie)
     }
 #endif
 }
+
+//-------------------------------------------------------------
+// RetrainBurst()
+//
+// Recovery with large TLPs in flight, RETRAIN_BURST_COUNT times (4.2.6.5:
+// directed), on the highest BAR that answers a STREAM_RD_BYTES read within
+// STREAM_SLOW_NS (openCologne-PCIE: BAR2, Burst PIO). Each round, the RC
+// sends RETRAIN_BURST_TLPS requests in random order, reads of
+// STREAM_RD_BYTES (the endpoint's CplDs of Max_Payload_Size) and writes of
+// Max_Payload_Size, and retrains the link after a random one of them and a
+// random gap, to a random rate or none: CplDs and writes on the wire or
+// queued. Then the span is read back. The checker judges: TL.ORDER the
+// data, TL.CPL-ALL and TL.CPL-MATCH each read completed once, DL.SEQ, DL.NAK
+// and DL.REPLAY the link. Without such a BAR: skipped.
+//-------------------------------------------------------------
+
+#define RETRAIN_BURST_COUNT      6
+#define RETRAIN_BURST_TLPS       12
+#define RETRAIN_BURST_GAP_TICKS  600     // up to 1.2 us at Gen2: into the CplDs
+
+static void RetrainBurst(pcieModelClass *pcie)
+{
+    unsigned issued[MIX_MAX_OUT];
+    for (int t = 0; t < MIX_MAX_OUT; t++)
+    {
+        issued[t] = ChkTagGen(t);
+    }
+    auto busy  = [&](const int t) { return ChkTagLive(t) || ChkTagGen(t) != issued[t]; };
+    auto nbusy = [&]() { int n = 0; for (int t = 0; t < MIX_MAX_OUT; t++) { n += busy(t); } return n; };
+    auto room  = [&](const int out) {
+        uint64_t t0 = GetLinkTimeNs(rc_node);
+        while (nbusy() >= out && GetLinkTimeNs(rc_node) < t0 + FW_CPL_TIMEOUT_NS)
+        {
+            LinkIdle(1, rc_node);
+        }
+        if (nbusy() >= out)
+        {
+            VPrint("**** ERROR: RC model: Recovery with bursts in flight: %d read(s) never completed\n", nbusy());
+            errors++;
+            CplLost("the bursts across Recovery", true);
+        }
+    };
+    auto read  = [&](const uint32_t addr) {
+        int tag = 0;
+        while (busy(tag))
+        {
+            tag++;
+        }
+        issued[tag]++;
+        pcie->memRead(addr, STREAM_RD_BYTES, tag, FW_REQUESTER_ID, SEND);
+    };
+
+    // The BAR: the highest with room for the reads that answers fast
+    const uint32_t mps  = ReqMax(a7rc_mps);
+    int            bar  = -1;
+    uint32_t       span = 0;
+    for (int b = FW_NUM_BARS - 1; b >= 0 && bar < 0; b--)
+    {
+        span = (bar_size[b] < EP_SCRATCH_BYTES) ? bar_size[b] : EP_SCRATCH_BYTES;   // filled by Mix()
+        if (span < STREAM_RD_BYTES || ReqMax(STREAM_RD_BYTES) < STREAM_RD_BYTES || mps < a7rc_mps)
+        {
+            continue;
+        }
+        uint64_t t0 = GetLinkTimeNs(rc_node);
+        read(bar_base[b]);
+        room(1);
+        bar = (GetLinkTimeNs(rc_node) - t0 <= STREAM_SLOW_NS) ? b : -1;
+    }
+    if (bar < 0)
+    {
+        VPrint("===> Retrain: no BAR answers a %d-byte read within %d us: no Recovery with bursts in flight\n",
+               STREAM_RD_BYTES, STREAM_SLOW_NS / 1000);
+        return;
+    }
+
+    const bool g2 = BothGen2(pcie);
+    for (int r = 0; r < RETRAIN_BURST_COUNT; r++)
+    {
+        int  gen = (g2 && Rand(3)) ? 1 + Rand(2) : 0;
+        int  at  = 1 + Rand(RETRAIN_BURST_TLPS);         // the Recovery after so many requests
+        int  rds = 0;
+        for (int i = 0; i < RETRAIN_BURST_TLPS; i++)
+        {
+            if (Rand(3))                                 // reads twice as often: the endpoint's CplDs
+            {
+                read(bar_base[bar] + Rand(span / STREAM_RD_BYTES) * STREAM_RD_BYTES);
+                rds++;
+            }
+            else
+            {
+                PktData_t buf[MPS_MAX];
+                for (uint32_t k = 0; k < mps; k++)
+                {
+                    buf[k] = Rand(256);
+                }
+                pcie->memWrite(bar_base[bar] + Rand(span / mps) * mps, buf, mps, 0, FW_REQUESTER_ID, SEND);
+            }
+            if (i + 1 == at)
+            {
+                char what[112];
+                LinkIdle(Rand(RETRAIN_BURST_GAP_TICKS), rc_node);
+                snprintf(what, sizeof what, "Recovery%s, bursts to BAR%d in flight (%d read(s), %d write(s) sent)",
+                         gen == 1 ? " to Gen1" : gen == 2 ? " to Gen2" : "", bar, rds, at - rds);
+                FaultMark(what);
+                RetrainNow(gen, S_RETRAIN_BURST);
+            }
+        }
+        room(1);
+    }
+    RetrainGen2(g2);
+
+    // Every write in place: the span read back (TL.ORDER)
+    for (uint32_t off = 0; off + STREAM_RD_BYTES <= span; off += STREAM_RD_BYTES)
+    {
+        room(STREAM_RD_OUT);
+        read(bar_base[bar] + off);
+    }
+    room(1);
+}
 #endif
 
 //-------------------------------------------------------------
@@ -3232,6 +3865,27 @@ extern "C" void VUserMain2(int node)
     LinkIdle(A7RC_CFG_IDLE_TICKS, node);
     pcie->sendOs(SKP);    // in Configuration.Idle, 280 ns after the last TS2 starts, as the Artix-7 RC
     LinkIdle(A7RC_INITFC_TICKS, node);
+#if !A7RC_LITERAL
+    // The tester's InitFC1/InitFC2 credits (3.3.1, 2.6.1), by seed or make
+    // INITFC=N (A7RC_INITFC): 0 the lab RC's (seed 1 and every seed but those
+    // below), 1 infinite Posted and Non-Posted credits (0, as a Root Port may),
+    // 2 the least a Root Port may give: 1 header each, 256 bytes of posted data
+    // (its Max_Payload_Size), 1 non-posted data credit. The endpoint must take
+    // them, and keep to them (FC.EP-CREDITS)
+    {
+        const char *fc_env = getenv("A7RC_INITFC");
+        int         fcv    = (fc_env && *fc_env) ? atoi(fc_env) : (seed % 4 == 2) ? 2 : (seed % 4 == 3) ? 1 : 0;
+        if (fcv == 1 || fcv == 2)
+        {
+            pcie->configurePcie(CONFIG_POST_HDR_CR,     fcv == 1 ? 0 : 1);
+            pcie->configurePcie(CONFIG_POST_DATA_CR,    fcv == 1 ? 0 : 16);
+            pcie->configurePcie(CONFIG_NONPOST_HDR_CR,  fcv == 1 ? 0 : 1);
+            pcie->configurePcie(CONFIG_NONPOST_DATA_CR, fcv == 1 ? 0 : 1);
+            VPrint("===> RC model: InitFC credits %s (make SEED=N, INITFC=N)\n",
+                   fcv == 1 ? "infinite, Posted and Non-Posted" : "the least: 1 header each, 16 posted and 1 non-posted data");
+        }
+    }
+#endif
     pcie->initFc();
 
 #if RC_GEN == 2
@@ -3276,11 +3930,13 @@ extern "C" void VUserMain2(int node)
 #ifndef HM_PROBE                         // make HM_PROBE=1 RC=model: the endpoint puts the faults
             Unsupported(pcie);
             Messages(pcie);
+            UrState(pcie);
             Odd(pcie);
             Faults(pcie);
 #ifndef A7RC_NO_DMA                      // another project's endpoint without DMA
             Dma(pcie);
 #endif
+            CplRx(pcie);                     // only with an endpoint that reads on EP_CPL_KICK (ep_dma.h)
 #ifndef A7RC_NO_MSI                      // another project's endpoint without the MSI doorbell
             Msi(pcie);
 #endif
@@ -3292,10 +3948,13 @@ extern "C" void VUserMain2(int node)
             NoSkp(pcie);                     // make NO_SKP=1; off by default
             Speed(pcie);
             Retrain(pcie);
+            RetrainBurst(pcie);              // with large TLPs in flight; LitePcie() retrains with the DMA running
 #ifdef EP_LINK_COUNTERS                  // an endpoint with our link counters (a7rc_ep.h)
             LinkCounters(pcie);
 #endif
-            Overflow(pcie);                  // last: the credits are not defined after it
+            RxFaults(pcie);                  // after the link counters: Receiver Errors of their own
+            Malformed(pcie);                 // late: the credits are not judged after some
+            Overflow(pcie);                // last: the credits are not defined after it
 #endif
         }
         catch (const Silent &e)

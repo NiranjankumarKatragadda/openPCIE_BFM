@@ -22,6 +22,11 @@
 #ifndef EP_ERR_MSG_H
 #define EP_ERR_MSG_H
 
+#ifndef EP_ERR_USER
+#define EP_ERR_USER
+static uint32_t ep_err_user[ERR_EV_NUM];       // errors the user code logs (ep_dma.h): their Messages too
+#endif
+
 static void EpErrMsg(pcieModelClass *pcie, const int node)
 {
 #ifdef SIM_SWITCHED                             // the switch model keeps the config space: the model's own is off
@@ -66,7 +71,7 @@ static void EpErrMsg(pcieModelClass *pcie, const int node)
     // the RC's posted credits at once; the rest follow on the next calls
     for (int k = 0; k < ERR_EV_NUM; k++)
     {
-        if (done[k] != GetErrEvents(k, node))
+        if (done[k] != GetErrEvents(k, node) + ep_err_user[k])
         {
             done[k]++;
             if (on[k])

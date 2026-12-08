@@ -61,9 +61,18 @@ int  ChkEpNextSeq(void);                            // the endpoint's next new s
 void ChkBurst(const int bar);                       // the RC's posted burst to this BAR: measure its throughput (the probe); -1: its writes are out
 void ChkIdleTimeout(const uint64_t ns);             // Recovery.Idle without Idle data: the endpoint's TS1s so long after it began (0: none)
 #define CHK_FAULT_ACK_UNSENT 0x10000                // the RC Acks a TLP the endpoint never sent (no pcie.h bit)
-#define CHK_FAULT_MALFORMED  0x20000                // the RC's next MWr is over Max_Payload_Size: Malformed, dropped
+#define CHK_FAULT_MALFORMED  0x20000                // the RC's next TLP is Malformed: dropped, no Completion, Fatal (TL.MALFORMED)
 #define CHK_FAULT_OVERFLOW   0x40000                // the RC's next posted writes ignore the credits (until ChkOverflow())
+#define CHK_FAULT_UR_DROP    0x80000                // the RC's next MWr goes with the memory space off: a UR, dropped (TL.UR-STATE)
+#define CHK_FAULT_CPL_UNEXP  0x100000               // the RC's next Completion to the endpoint is an Unexpected Completion (TL.CPL-RX)
+#define CHK_FAULT_CPL_LOST   0x200000               // an endpoint read the RC never completes: its Completion Timeout may come any time
 void ChkOverflow(const unsigned lost);              // ... and that many of them were lost: a Receiver Overflow
+void ChkExpectUrState(const int tag);               // the next request with 'tag' is a UR for the memory space off or an AtomicOp (TL.UR-STATE)
+void ChkMalformedDropped(const int tag);            // the request with 'tag', Malformed by an optional check (6.2.3.4), got no Completion: dropped
+void ChkSkpLen(const int n);                        // the RC sends SKP Ordered Sets of n SKP symbols from now (PL.SKP-RX); 0: the window ends, judged
+void ChkTsShort(const bool on);                     // the RC cuts TS short (SetTsShort()): the endpoint's next Recovery judged (PL.TS-SHORT)
+void ChkFcResync(void);                             // after the Malformed TLPs, the endpoint's credits all back: judged again from now
+void ChkCplEcho(const int k, const bool ok, const unsigned n);   // the endpoint wrote back the data of its read k, as sent or not, n times (TL.CPL-RX)
 bool ChkEpPostCredits(unsigned *hdr, unsigned *data);   // the endpoint's InitFC1-P (0: infinite), once seen
 void ChkMsiExpect(const uint32_t addr);             // from now, the endpoint writes a marker to 'addr' before each MSI (TL.MSI); 0: no markers
 unsigned ChkMsiSeen(void);                          // MSIs seen: writes to the programmed Message Address
