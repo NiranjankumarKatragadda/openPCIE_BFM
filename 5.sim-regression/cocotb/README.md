@@ -22,7 +22,7 @@ Drives openCologne-PCIE's Transaction Layer (`tl_top`) and 7-series TRN shim (`t
 
 ## Usage
 
-Run `make -C 5.sim-regression cocotb OC_RTL=/path/to/openCologne-PCIE` (`OC_RTL` defaults to `$(HOME)/openCologne-PCIE` and takes the EP RTL from `2.rtl/pcie_top.filelist` and `2.rtl/5.tlp/trn_compat.filelist`, rendered by its `4.build/hw_build/filelist.sh`, so it needs `f5931b2` or newer; it fails with a message naming what is missing). Both `make sanity` and `make regression` run `cocotb` when `cocotb-config` and `OC_RTL` are present, and skip with a message otherwise.
+Run `make -C 5.sim-regression cocotb OC_RTL=/path/to/openCologne-PCIE` (`OC_RTL` defaults to `$(HOME)/openCologne-PCIE` and takes the EP RTL from `2.rtl/pcie_top.filelist` and `2.rtl/5.tlp/trn_compat.filelist`, rendered by its `4.build/hw_build/filelist.sh`, so it needs `f5931b2` or newer; it fails with a message naming what is missing). Both `make sanity` and `make regression` run `cocotb`. They take `OC_RTL`, else the openCologne-PCIE checkout this BFM is a submodule of, else `~/openCologne-PCIE`; they skip, with a SKIPPED line, only without `cocotb-config` or any of these, and fail if a given `OC_RTL` is missing. openCologne-PCIE's `5.sim/run-regression.sh` runs it too, on its own RTL.
 
 ## Unsupported Endpoint Features (as found at `openCologne-PCIE` `8393d36`, not rechecked since)
 

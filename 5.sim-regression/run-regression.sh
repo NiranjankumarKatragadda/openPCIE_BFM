@@ -120,15 +120,22 @@ make --no-print-directory mutants SIM=verilator MUTANT_JOBS=6 > $LOG/mutants.log
 report mutants $((SECONDS - t0)) $ok "mutants" "$(grep -a 'mutants missed' $LOG/mutants.log)"
 
 
-# Cocotb + cocotbext-pcie Step 1 (skipped if cocotb-config or OC_RTL is missing)
-OC_RTL="${OC_RTL:-$HOME/openCologne-PCIE}"
-if command -v cocotb-config >/dev/null 2>&1 && [ -d "$OC_RTL" ]; then
+# Cocotb + cocotbext-pcie on openCologne-PCIE's RTL: OC_RTL, else the checkout
+# this BFM is a submodule of (5.sim/vip/openPCIE_BFM), else ~/openCologne-PCIE.
+# Skipped without cocotb-config or any of them; an OC_RTL given but missing fails
+oc_given=${OC_RTL:+1}
+OC_RTL=${OC_RTL:-$(cd ../../../.. && pwd)}
+[ -n "$oc_given" ] || [ -f "$OC_RTL/2.rtl/pcie_top.filelist" ] || OC_RTL=$HOME/openCologne-PCIE
+if [ -n "$oc_given" ] && [ ! -d "$OC_RTL" ]; then
+    : > $LOG/cocotb.log
+    report cocotb 0 0 "cocotb (OC_RTL)" "no $OC_RTL"
+elif command -v cocotb-config >/dev/null 2>&1 && [ -d "$OC_RTL" ]; then
     t0=$SECONDS
     make --no-print-directory cocotb OC_RTL="$OC_RTL" > $LOG/cocotb.log 2>&1 && ok=1 || ok=0
     r=$(grep -aoE 'TESTS=[0-9]+ PASS=[0-9]+ FAIL=[0-9]+ SKIP=[0-9]+' $LOG/cocotb.log | paste -sd ';' - | sed 's/;/; /g')
     report cocotb $((SECONDS - t0)) $ok "cocotb (OC_RTL)" "${r:-no TESTS= line, see cocotb.log}"
 else
-    echo "cocotb: skipped (no cocotb-config, or no $OC_RTL)"
+    echo "cocotb: SKIPPED (no cocotb-config, or no openCologne-PCIE: set OC_RTL)"
 fi
 
 echo "regression: $fails failed"
