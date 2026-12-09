@@ -61,7 +61,7 @@ This VIP is used within [openPCIE](https://github.com/chili-chips/openPCIE) (Art
 What it adds to the upstream _pcieVHost_:
 
 #### The Artix-7 RC model
-> pcieVHost set up as the AMD `PCIE_2_1` root port, calibrated against the hard macro. It trains the link, runs the RC firmware's requests and checks the Endpoint against 88 rules of the PCIE spec.
+> pcieVHost set up as the AMD `PCIE_2_1` root port, calibrated against the hard macro. It trains the link, runs the RC firmware's requests and checks the Endpoint against 93 rules of the PCIE spec.
 
 | What it has | Count | Details |
 |---|---|---|
@@ -115,7 +115,7 @@ How the model attaches to a design, what it exposes, how to build it: [integrati
 | Path | What | License |
 |---|---|---|
 | `2.rtl/` | [integration notes](2.rtl/README.md): three ways to attach, taps, VProc and mem_model, timescale, build defines. Our SystemVerilog: `PIPExN__pcieVHost.sv` (x1/x4, Gen1/Gen2), `pcieVHostPipexN.sv` (our PIPE wrapper for N lanes, derived from upstream's `pcieVHostPipex1`), `PIPEx1__pcieVHost.sv` and `RCPIPEx1__pcieVHost.sv` (x1 Gen1), `pipe_mac_adapter.sv` (MAC side of PIPE), `pipe_phy_core.sv` (PHY side of PIPE), `pipe_x4_view.sv`; `openPCIE_BFM_pkg.sv`, what every model shares, in place of upstream's `` `include `` headers and macros; `bfm.filelist`, all of them in compile order | BSD-3-Clause; `pcieVHostPipexN.sv`, `openPCIE_BFM_pkg.sv` GPL-3.0-or-later |
-| `3.sw/a7rc/` | [the Artix-7 RC model and its 88 rules](3.sw/a7rc/README.md): `VUserMain2.cpp` (VProc node 2), its checker `a7rc_check.cpp`, `ep_dma.h`, `ep_msi.h`, `ep_msg.h` | BSD-3-Clause |
+| `3.sw/a7rc/` | [the Artix-7 RC model and its 93 rules](3.sw/a7rc/README.md): `VUserMain2.cpp` (VProc node 2), its checker `a7rc_check.cpp`, `ep_dma.h`, `ep_msi.h`, `ep_msg.h` | BSD-3-Clause |
 | `3.sw/ltssm/` | the LTSSM helper both nodes link in: `ltssm.c` (ours), `ltssm.c.orig` (upstream), `ltssm-openpcie.patch` | GPL-3.0-or-later |
 | `1.upstream/` | [what we changed in upstream](1.upstream/README.md), and the issues fixed | BSD-3-Clause |
 | `1.upstream/patches/` | our changes to upstream: `pcievhost-taps.patch` (applied at import), `pcievhost-speed.patch`, `vproc-coroutine.patch`, `f_VProc.patch`, `f_mem_model.patch` (applied at build) | GPL-3.0-or-later |

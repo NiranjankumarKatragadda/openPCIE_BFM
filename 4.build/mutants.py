@@ -91,6 +91,21 @@ MUT_WR_LOST = '''\
         }
     }, NULL, node);'''
 
+# tl-be-rx: a zero-length write (1 DW, Byte Enables 0000b), seen on the
+# endpoint's receiver (SetPktMonitor(), before the model takes it), written
+# as all ones
+MUT_ZERO_LEN = '''\
+    // MUTANT: a zero-length write taken as a write of its 4 bytes
+    static int mut_node = 0;
+    mut_node = node;
+    SetPktMonitor([](const pPkt_t p, const int rx, const int edb, void *) {
+        if (rx && !edb && p->seq != DLLP_SEQ_ID && (GET_TLP_TYPE(p->data) & 0xdf) == TL_MWR32 && GET_TLP_LENGTH(p->data) == 1 &&
+            (p->data[TLP_TYPE_BYTE_OFFSET + 7] & 0xff) == 0)
+        {
+            WriteRamWord(GET_TLP_ADDRESS(p->data), 0xffffffff, 0, mut_node);
+        }
+    }, NULL, node);'''
+
 # name, the rule it must fail, needs, profile ('lite' or 'full': full where the
 # rule or its stimulus is full only), edits
 MUTANTS = [
@@ -292,6 +307,30 @@ MUTANTS = [
     # Polling.Compliance without the compliance pattern (ltssm.c; make COMPLIANCE=1)
     ('pl-compliance', 'PL.COMPLIANCE', 'compliance', 'full', [
         ('ltssm', re.escape('                SendCompliance(1, node);'), '                SendIdle(4, node);   /* MUTANT: no compliance pattern */',
+         'replace')]),
+    # The endpoint as Requester (ep_dma.h): its Completion Timeout under 50 us;
+    # a tag used again while its read is outstanding; tags 32-63 without
+    # Extended Tag Field Enable
+    ('tl-cpl-to', 'TL.CPL-TO', None, 'lite', [
+        ('dma', re.escape('#define EP_CPL_TO_NS  100000'), '#define EP_CPL_TO_NS  20000   /* MUTANT: under 50 us */', 'replace')]),
+    # (the reads of CplRx() and CplTimeout(): they run also where the DMA
+    # stage does not, DMA=0)
+    ('tl-req-tag', 'TL.REQ-TAG', None, 'lite', [
+        ('dma', re.escape('pcie->memRead(EP_CPL_BASE + t * 0x1000u, EP_CPL_BYTES, t, rid, SEND);'),
+         'pcie->memRead(EP_CPL_BASE + t * 0x1000u, EP_CPL_BYTES, t & 3, rid, SEND);   /* MUTANT: read 4 on the tag of read 0 */',
+         'replace')]),
+    ('tl-req-tag-ext', 'TL.REQ-TAG', None, 'lite', [
+        ('dma', re.escape('#define EP_CTO_TAG    5'), '#define EP_CTO_TAG    0x25   /* MUTANT: a tag over 31 */', 'replace')]),
+    # The endpoint as Completer: a zero-length write taken as a write of its 4 bytes
+    ('tl-be-rx', 'TL.BE-RX', None, 'lite', [
+        ('ep', EP_FC, MUT_ZERO_LEN, 'after')]),
+    # MSI (ep_msi.h): the Message Upper Address ignored
+    ('tl-msi-64', 'TL.MSI-64', None, 'lite', [
+        ('msi', re.escape('(b64 ? (uint64_t)pcie->readConfigSpace(ptr + 8) << 32 : 0)'), '0 /* MUTANT: Message Upper Address ignored */',
+         'replace')]),
+    # Its configuration: BAR0 prefetchable and 32-bit
+    ('cfg-bar-pf', 'CFG.BAR-PF', None, 'lite', [
+        ('ep', r'type0\.type0_struct\.bar\[0\] += 0x00000000;', 'type0.type0_struct.bar[0] = 0x00000008; /* MUTANT: prefetchable, 32-bit */',
          'replace')]),
 ]
 

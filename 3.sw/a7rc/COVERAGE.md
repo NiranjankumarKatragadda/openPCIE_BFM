@@ -1,6 +1,6 @@
 # openPCIE_BFM: requirements coverage
 
-Every Endpoint requirement of the PCI Express Base Specification 2.1 (chapters 2 to 7) against what the [Artix-7 RC model](README.md) checks today (88 rules: 06c1eac's 74, and link down, Hot Reset, Disabled, Loopback, Polling.Compliance, L1, L2/L3 Ready, the receive rules after it, Rx_L0s for an endpoint with L0s). One row per requirement, or per group of tightly related ones. Section numbers are 2.1's.
+Every Endpoint requirement of the PCI Express Base Specification 2.1 (chapters 2 to 7) against what the [Artix-7 RC model](README.md) checks today (93 rules: 06c1eac's 74, and link down, Hot Reset, Disabled, Loopback, Polling.Compliance, L1, L2/L3 Ready, the receive rules after it, Rx_L0s for an endpoint with L0s; the Completion Timeout, zero-length and non-contiguous Byte Enables, the endpoint's tags, 64-bit MSI, prefetchable BARs). One row per requirement, or per group of tightly related ones. Section numbers are 2.1's.
 
 - **Binds:** EP Tx (what the endpoint sends), EP Rx (how it handles what it receives), EP Cfg (its configuration registers).
 - **Status:** covered; partly (what is missing is said); not covered; n/a (an optional feature the endpoints under test lack, named).
@@ -12,9 +12,9 @@ Every Endpoint requirement of the PCI Express Base Specification 2.1 (chapters 2
 
 | Status | Rows | lite | full | mixed |
 |---|---|---|---|---|
-| covered | 135 | 102 | 31 | 2 |
-| partly | 37 | 30 | 7 | 0 |
-| not covered | 38 | 32 | 5 | 1 |
+| covered | 146 | 113 | 31 | 2 |
+| partly | 36 | 29 | 7 | 0 |
+| not covered | 28 | 22 | 5 | 1 |
 | n/a | 32 | 1 | 30 | 1 |
 | all | 242 | 165 | 73 | 4 |
 
@@ -36,11 +36,11 @@ The [ranked gap list](#ranked-gaps) is at the end.
 | 2.2.4.1 | Full 64-bit address decode for a 64-bit BAR (4 DW headers) | EP Rx | covered | lite | `A7RC_BAR64_HI` places a 64-bit BAR other than BAR0 above 4 GB; requests to it have 4-DW headers (oCP `cpu-rtl-bar-hi`) |
 | 2.2.5 | First/Last DW Byte Enables legal for the Length | EP Tx | covered | lite | passive: `TL.REQ-BE` |
 | 2.2.5 | Completer writes only enabled bytes | EP Rx | covered | lite | active: `Mix()` (any byte address, 1 byte to MPS), `TL.ORDER` |
-| 2.2.5 | Non-contiguous Byte Enables (1 DW, QW-aligned 2 DW) honoured | EP Rx | not covered | lite | `Mix()` sends contiguous ones only |
-| 2.2.5, 2.3.1.1 | Zero-length read (1 DW, BE 0000b): one DW Completion, no side effect (flush; every Completer) | EP Rx | not covered | lite | never sent |
-| 2.2.5 | Zero-length write: no effect | EP Rx | not covered | lite | never sent |
-| 2.2.6.2 | Tag unique among the endpoint's outstanding requests | EP Tx | not covered | lite | the RC completes the endpoint's reads but does not check tag reuse |
-| 2.2.6.2 | Tags 0-31 only, unless Extended Tag Field Enable | EP Tx | not covered | lite | passive check missing |
+| 2.2.5 | Non-contiguous Byte Enables (1 DW, QW-aligned 2 DW) honoured | EP Rx | covered | lite | active: `ByteEnables()` on each BAR (writes of 0101b, 1010b, 1001b; 0110b/0110b and 0101b/1010b in one QW; reads of 1010b and 0110b/0110b), `TL.BE-RX`, `TL.CPL-FIELDS`, `TL.ORDER` |
+| 2.2.5, 2.3.1.1 | Zero-length read (1 DW, BE 0000b): one DW Completion, no side effect (flush; every Completer) | EP Rx | covered | lite | active: `ByteEnables()` on each BAR: a CplD of one DW, Byte Count 1 (`TL.CPL-FIELDS`), the bytes unchanged (`TL.BE-RX`) |
+| 2.2.5 | Zero-length write: no effect | EP Rx | covered | lite | active: `ByteEnables()` on each BAR, read back; `TL.BE-RX`, `TL.ORDER` |
+| 2.2.6.2 | Tag unique among the endpoint's outstanding requests | EP Tx | covered | lite | passive: `TL.REQ-TAG` (outstanding until the RC's last Completion; one the RC never completes, 50 us); stimulated by `Dma()`, `CplRx()`, `LitePcie()` |
+| 2.2.6.2 | Tags 0-31 only, unless Extended Tag Field Enable | EP Tx | covered | lite | passive: `TL.REQ-TAG` (Device Control bit 8 as written or read) |
 | 2.2.6.2 | Requester ID: captured bus and device, function 0 (no Phantom Functions) | EP Tx | covered | lite | passive: `TL.REQ-ID` |
 | 2.2.6.2, 2.2.9 | Bus/device captured from every Type 0 Configuration Write | EP Rx | covered | lite | active: `RxRules()` (a Type 0 Configuration Write to device 5, a read and a memory read after it, then device 0 again); `TL.CPL-ID`, `TL.REQ-ID`, `CFG.DEV-NUM` |
 | 2.2.6.3-2.2.6.5 | Relaxed Ordering / No Snoop only when enabled in Device Control; 0 on MSI, Messages, Configuration and I/O | EP Tx | not covered | lite | Attr bits not checked |
@@ -100,7 +100,7 @@ The [ranked gap list](#ranked-gaps) is at the end.
 | 2.7.2.2 | Poisoned Configuration Write: dropped, UR | EP Rx | covered | full | active: `Odd()` (Interrupt Line unchanged), `TL.UR` |
 | 2.7.2.2 | Poisoned write to a control register: UR (dropped); reported | EP Rx | covered | full | active: `Odd()`, `CFG.ERR-STATUS` |
 | 2.7.2.2 | Poisoned AtomicOp: UR, target unchanged | EP Rx | n/a | full | no AtomicOp Completer |
-| 2.8 | Requester implements Completion Timeout (50 µs to 50 ms by default); reported | EP Tx | partly | lite | active: `CplRx()` drops one Completion; the checker allows the error but neither requires it nor times it |
+| 2.8 | Requester implements Completion Timeout (50 µs to 50 ms by default); reported | EP Tx | covered | lite | active: `CplTimeout()` (ep_dma.h), `LitePcie()` with `CPL_TO=1` (the Reader's reads): the RC answers none; `TL.CPL-TO`: its first sign (Device Status Non-Fatal, polled; ERR_NONFATAL; the request sent again) 50 µs to 50 ms after the request, Non-Fatal; then the endpoint works on |
 | 2.9.1 | DL_Down (an Upstream Port): handled as a reset, registers to defaults, TLPs being processed discarded | EP Rx | covered | lite | active: `LinkReset()` (Link Disable, Hot Reset), `Messages()` (L2/L3 Ready, then power back), `LoopbackStage()`; `DL.DOWN`, `CFG.RESET` |
 | 2.9.2 | DL_Up: received TLPs accepted | EP Rx | covered | lite | every run |
 
@@ -208,10 +208,10 @@ The [ranked gap list](#ranked-gaps) is at the end.
 | § | Requirement | Binds | Status | Profile | How |
 |---|---|---|---|---|---|
 | 6.1.2, 6.1.3 | INTx emulation: pairs, Interrupt Disable, Interrupt Status | EP Tx, EP Cfg | n/a | full | no endpoint under test uses INTx (Interrupt Pin not checked either) |
-| 6.1.4 | A Function that interrupts implements MSI or MSI-X | EP Cfg | not covered | lite | `CFG.MSI-CAP` judges an MSI Capability only if present |
+| 6.1.4 | A Function that interrupts implements MSI or MSI-X | EP Cfg | covered | lite | passive: `TL.MSI-64` (an Interrupt Pin, an INTx Message or an MSI: an MSI or MSI-X Capability in the chain) |
 | 6.1.4 | MSI only with MSI Enable; one DW to the Message Address; Data in 15:0; behind its data | EP Tx | covered | lite | active: `Msi()`, `LitePcie()`; `TL.MSI` |
-| 6.1.4 | A PCI Express Endpoint with MSI supports the 64-bit Message Address | EP Cfg | not covered | lite | 64 bit Address Capable not checked |
-| 6.1.4 | MSI to a 64-bit Message Address (4 DW header) | EP Tx | partly | lite | `TL.MSI` judges it; the RC programs FEE00000h only |
+| 6.1.4 | A PCI Express Endpoint with MSI supports the 64-bit Message Address | EP Cfg | covered | lite | `TL.MSI-64` (64 bit Address Capable; a Legacy Endpoint exempt) |
+| 6.1.4 | MSI to a 64-bit Message Address (4 DW header) | EP Tx | covered | lite | active: `Msi()` (one doorbell with the Message Address at 0xF_FFFF_FFFC), `LitePcie()` with its buffers above 4 GB; `TL.MSI-64` (the whole address, 4 DW header, its MSI came), `TL.MSI` |
 | 6.1.4 | Multiple Message Enable honoured | EP Tx | partly | lite | `TL.MSI` allows the low bits; the RC never sets more than one message |
 | 6.1.4 | MSI-X | EP Tx | n/a | full | none |
 | 6.2.2-6.2.7 | Bad TLP, Bad DLLP, Replay Timeout, REPLAY_NUM Rollover: Correctable | EP Rx | covered | lite | active: `Faults()`; `CFG.ERR-STATUS`, `TL.ERR-MSG` |
@@ -219,7 +219,7 @@ The [ranked gap list](#ranked-gaps) is at the end.
 | 6.2.7 | Data Link Protocol Error, Malformed TLP, Receiver Overflow: Fatal | EP Rx | covered | lite (Receiver Overflow: full) | active: `Faults()`, `Malformed()`, `Overflow()`; `CFG.ERR-STATUS`, `TL.ERR-MSG` |
 | 6.2.7 | Poisoned TLP Received: Non-Fatal or Advisory; Detected Parity Error | EP Rx | covered | full | active: `Odd()`; `CFG.ERR-STATUS` |
 | 6.2.7, 6.2.3.2.4 | UR: Non-Fatal (posted), Advisory with Role-Based Error Reporting (non-posted) | EP Rx | covered | lite | active: `Unsupported()`, `Faults()`; `CFG.ERR-STATUS`, `TL.ERR-MSG` |
-| 6.2.7 | Completion Timeout: Non-Fatal | EP Tx | partly | lite | `CplRx()`; allowed, not required |
+| 6.2.7 | Completion Timeout: Non-Fatal | EP Tx | covered | lite | active: `CplTimeout()`, `LitePcie()` with `CPL_TO=1`; `TL.CPL-TO` (Advisory only for a request sent again, with RBER) |
 | 6.2.7, 6.2.3.2.4.5 | Unexpected Completion: Advisory | EP Rx | partly | lite | `CplRx()`; the data must not be used (`TL.CPL-RX`); the error not required |
 | 6.2.7 | ECRC Check Failed | EP Rx | n/a | full | AER only |
 | 6.2.7 | Surprise Down, ACS Violation, MC Blocked, AtomicOp Egress Blocked | EP Rx | n/a | full | Downstream Ports or optional features |
@@ -263,7 +263,7 @@ The [ranked gap list](#ranked-gaps) is at the end.
 | 7.5.1.6 | Interrupt Pin read-only, 0 without INTx | EP Cfg | not covered | full | not judged |
 | 7.5.1 | Header Type 0, single-Function | EP Cfg | covered | lite | `CFG.HEADER` |
 | 7.5.2.1 | BAR: type defined, size mask contiguous | EP Cfg | covered | lite | active: firmware sizing; `CFG.BAR` |
-| 7.5.2.1 | A prefetchable memory BAR is 64-bit (PCI Express Endpoint) | EP Cfg | not covered | lite | not judged |
+| 7.5.2.1 | A prefetchable memory BAR is 64-bit (PCI Express Endpoint) | EP Cfg | covered | lite | `CFG.BAR-PF`, every memory BAR at its sizing read |
 | 7.5.2 | Subsystem IDs, CardBus CIS, Expansion ROM BAR | EP Cfg | partly | lite | `CFG.RO` (Subsystem IDs); ROM BAR not sized |
 | 7.5.2.2 | Min_Gnt/Max_Lat hardwired 0 | EP Cfg | not covered | lite | not judged |
 | 7.6, 5.3.3.4 | PM Capability present in every Function | EP Cfg | covered | lite | `CFG.CAP-LIST` |
@@ -283,9 +283,9 @@ The [ranked gap list](#ranked-gaps) is at the end.
 | 7.8.8 | Link Status: current speed and width | EP Cfg | covered | lite | `CFG.LINK` (its first read) |
 | 7.8.8 | Link Status: Link Training, LBMS, LABS 0; DLL Link Active 0 unless capable; Slot Clock Configuration | EP Cfg | not covered | lite | not judged |
 | 7.8.9-7.8.14 | Slot and Root registers | EP Cfg | n/a | full | Downstream Ports and Root Ports |
-| 7.8.15 | Device Capabilities 2: Completion Timeout Disable Supported for an Endpoint that issues requests; ranges; ARI Forwarding 0 | EP Cfg | not covered | lite | read, not judged |
+| 7.8.15 | Device Capabilities 2: Completion Timeout Disable Supported for an Endpoint that issues requests; ranges; ARI Forwarding 0 | EP Cfg | partly | lite | `TL.CPL-TO`: Completion Timeout Disable Supported for one that sent a non-posted request; the ranges and ARI Forwarding not judged |
 | 7.8.15 | Device Capabilities 2: AtomicOp Completer bits match behaviour | EP Cfg | covered | full | `UrState()`, `TL.UR-STATE` |
-| 7.8.16 | Device Control 2: Completion Timeout Value and Disable acted on | EP Tx | not covered | lite | never written |
+| 7.8.16 | Device Control 2: Completion Timeout Value and Disable acted on | EP Tx | partly | lite | `TL.CPL-TO`: both 0 at the first read, the default range timed; never written |
 | 7.8.17, 7.8.18 | Device Status 2, Link Capabilities 2: read 0 | EP Cfg | not covered | lite | not judged |
 | 7.8.19 | Link Control 2: Target Link Speed, Enter Compliance, Hardware Autonomous Speed Disable, Transmit Margin | EP Cfg | not covered | lite (Target Link Speed); full (Enter Compliance) | planned item 4 (Enter Compliance) |
 | 7.8.20 | Link Status 2: Current De-emphasis Level | EP Cfg | not covered | lite | planned item 6 |
@@ -296,26 +296,26 @@ The [ranked gap list](#ranked-gaps) is at the end.
 
 The not-covered and partly-covered "must" requirements, most likely to find a real endpoint bug first, then cheapest. Cost: S (a checker line or a few reads), M (a new tester stage), L (new link-level stimulus in `ltssm.c` or the benches). Plan: the matching planned item (1 Hot Reset and Link Disable, 2 D3hot to L1, 3 requests and Messages to refuse or ignore, 4 Loopback and Polling.Compliance, 5 x4 faults, 6 Gen2), or new.
 
-Closed since the list was first made: Hot Reset and link down, L2/L3 Ready, D3hot to L1, Link Disable, D3hot to D0 with No_Soft_Reset 0, PM/Error Messages on TC 1-7, Device Numbers (its old 1-4, 9, 10, 14, 15). Narrowed: Loopback, Polling.Compliance, ASPM Support, reserved bits (16, 17, 22, 24, now 11-14).
+Closed since the list was first made: Hot Reset and link down, L2/L3 Ready, D3hot to L1, Link Disable, D3hot to D0 with No_Soft_Reset 0, PM/Error Messages on TC 1-7, Device Numbers (its old 1-4, 9, 10, 14, 15); then the Completion Timeout, zero-length and non-contiguous Byte Enables, the endpoint's tags, 64-bit MSI, prefetchable BARs (1, 3, 5, 10, 15, and 16 with 1). Narrowed: Loopback, Polling.Compliance, ASPM Support, reserved bits (16, 17, 22, 24, now 11-14).
 
 | # | § | Gap | Profile | Bug odds | Cost | Plan |
 |---|---|---|---|---|---|---|
-| 1 | 2.8, 6.2.7, 7.8.16 | Completion Timeout required (not before 50 µs, by 50 ms, Non-Fatal), Device Control 2 values | lite | medium | S | new |
+| 1 | 2.8, 6.2.7, 7.8.16 | Completion Timeout required (not before 50 µs, by 50 ms, Non-Fatal), Device Control 2 values | lite | medium | S | done: `TL.CPL-TO`, `CplTimeout()`, `CPL_TO=1` |
 | 2 | 2.4.1 | Endpoint's read Completion must not pass its own earlier posted write (DMA writes, then an RC read) | lite | medium | M | new |
-| 3 | 2.2.5, 2.3.1.1 | Zero-length read (flush) and non-contiguous Byte Enables to each BAR | lite | medium | S | new |
+| 3 | 2.2.5, 2.3.1.1 | Zero-length read (flush) and non-contiguous Byte Enables to each BAR | lite | medium | S | done: `TL.BE-RX`, `ByteEnables()` |
 | 4 | 2.2.4.1 | 64-bit BAR placed above 4 GB: 4 DW requests decoded | lite | medium | S | done: `A7RC_BAR64_HI` |
-| 5 | 2.2.6.2 | Endpoint tags unique while outstanding; 5-bit without Extended Tag | lite | medium | S | new |
+| 5 | 2.2.6.2 | Endpoint tags unique while outstanding; 5-bit without Extended Tag | lite | medium | S | done: `TL.REQ-TAG` |
 | 6 | 4.2.4.10, 4.2.4.9, 4.2.2, 4.2.7.1 | x4: skew, a missing lane, framing and SKP on every lane | lite | medium | L | 5 |
 | 7 | 4.2.6.4.2, 4.2.4.2 | Failed speed change fallback; EIEOS every 32 TS at 5.0 GT/s | lite | medium | M | 6 |
 | 8 | 4.2.4.7.1, 6.6.1 | A second Fundamental Reset (PERST#) in a run | lite | medium | M | new |
 | 9 | 2.2.6.3-2.2.6.6 | Endpoint requests: TC0, RO/No Snoop only when enabled, Attr 0 on MSI and Messages | lite | low | S | new |
-| 10 | 6.1.4, 7.7 | MSI present when the Function interrupts; 64-bit Message Address supported and used | lite | low | S | new |
+| 10 | 6.1.4, 7.7 | MSI present when the Function interrupts; 64-bit Message Address supported and used | lite | low | S | done: `TL.MSI-64` |
 | 11 | 4.2.6.10 | Loopback: Active data other than TS1, SKP adjustment, the slave's 2 ms of idle | full | low | S | 4 |
 | 12 | 4.2.9, 7.8.19 | Modified Compliance Pattern (Enter Compliance) | full | low | M | 4 |
 | 13 | 7.8.6, 7.8.8 | Upstream Port capability and status bits 0 | lite | low | S | new |
 | 14 | 3.4.1, 2.2 | Reserved bits in a Nak, an UpdateFC, and other TLP header fields (Message bytes, Completions) ignored | lite | low | S | 3 |
-| 15 | 7.5.2.1 | Prefetchable BAR is 64-bit | lite | low | S | new |
-| 16 | 7.8.15 | Completion Timeout Disable Supported for an Endpoint that issues requests | lite | low | S | new |
+| 15 | 7.5.2.1 | Prefetchable BAR is 64-bit | lite | low | S | done: `CFG.BAR-PF` |
+| 16 | 7.8.15 | Completion Timeout Disable Supported for an Endpoint that issues requests | lite | low | S | done: `TL.CPL-TO` |
 | 17 | 2.3.1 | Posted request accepted within 10 µs (credit return delay measured) | lite | low | S | new |
 | 18 | 4.2.6.4.1, 7.8.7 | Extended Synch: 1024 TS1 in Recovery.RcvrLock | full | low | S | new |
 | 19 | 7.5.1.1, 7.5.1.3, 7.5.1.6, 7.5.2.2 | Command hardwired bits, Cache Line Size RW, Interrupt Pin, Min_Gnt/Max_Lat | lite | low | S | new |

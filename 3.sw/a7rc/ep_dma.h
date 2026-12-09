@@ -19,10 +19,16 @@
 // The endpoint as Requester (2.3.2, 7.5.1.2): UR sets Received Master Abort,
 // CA Received Target Abort; a poisoned CplD Detected Parity Error, and Master
 // Data Parity Error with Parity Error Response; a poisoned or an Unexpected
-// Completion and a Completion Timeout (EP_CPL_TO_NS, 2.8) are Non-Fatal,
-// logged without Role-Based Error Reporting only (Advisory with it,
-// 6.2.3.2.4). The data of a read that completed good is written back to
-// EP_CPL_ECHO + k * 4 KB; a failed one's never.
+// Completion are Non-Fatal, logged without Role-Based Error Reporting only
+// (Advisory with it, 6.2.3.2.4). A Completion Timeout (EP_CPL_TO_NS, 2.8) is
+// Non-Fatal always: the endpoint does not send the request again
+// (6.2.3.2.4.4); none while Completion Timeout Disable is set (Device Control
+// 2). The data of a read that completed good is written back to EP_CPL_ECHO +
+// k * 4 KB; a failed one's never.
+//
+// When it writes EP_CTO_KICK (CplTimeout() in VUserMain2.cpp): one read of
+// EP_CPL_BYTES at EP_CTO_BASE, tag EP_CTO_TAG, which the RC never answers:
+// its Completion Timeout alone.
 //==========================================================================
 
 #ifndef EP_DMA_H
@@ -39,6 +45,10 @@
 #define EP_CPL_N      5                         // good in 64-byte CplDs, UR, CA, poisoned, none
 #define EP_CPL_BYTES  128
 #define EP_CPL_TO_NS  100000                    // its Completion Timeout: 100 us (50 us to 50 ms, 2.8)
+
+#define EP_CTO_KICK   0xc7
+#define EP_CTO_BASE   0x00400000u
+#define EP_CTO_TAG    5
 
 #ifndef EP_DMA_CONSTANTS_ONLY                  // the tester takes the numbers only
 
@@ -63,6 +73,26 @@ static PktData_t ep_cpl_buf[EP_CPL_N][EP_CPL_BYTES];
 static uint32_t  ep_cpl_status = 0;
 static bool      ep_cpl_mdpe   = false;
 static unsigned  ep_cpl_nf     = 0;
+static unsigned  ep_cpl_to     = 0;             // Completion Timeouts: Non-Fatal, with or without RBER
+
+// The read of EP_CTO_KICK, outstanding since
+static bool      ep_cto_on  = false, ep_cto_out = false;
+static uint64_t  ep_cto_t0  = 0;
+
+// Completion Timeout Disable (Device Control 2 bit 4, the PCIe Capability + 28h)
+static bool EpCtoDisabled(pcieModelClass *pcie)
+{
+    for (uint32_t ptr = pcie->readConfigSpace(0x34) & 0xfc, n = 0; n < 48 && ptr >= 0x40; n++)
+    {
+        uint32_t cap = pcie->readConfigSpace(ptr);
+        if ((cap & 0xff) == 0x10)
+        {
+            return (pcie->readConfigSpace(ptr + 0x28) >> 4) & 1;
+        }
+        ptr = (cap >> 8) & 0xfc;
+    }
+    return false;
+}
 
 static bool EpCplIn(const pPkt_t pkt)
 {
@@ -115,28 +145,40 @@ static bool EpCplIn(const pPkt_t pkt)
 static void EpCplPoll(pcieModelClass *pcie, const int node)
 {
     uint32_t rid = GetCompleterId(node) & 0xfff8;
+    bool     cto = !EpCtoDisabled(pcie);       // the Completion Timeout runs
+    if (!ep_cto_on && (pcie->readConfigSpace(0x3c) & 0xff) == EP_CTO_KICK && (pcie->readConfigSpace(0x04) & 4))
+    {
+        ep_cto_on  = true;                      // EP_CTO_KICK: one read, never answered
+        ep_cto_out = true;
+        ep_cto_t0  = GetLinkTimeNs(node);
+        pcie->memRead(EP_CTO_BASE, EP_CPL_BYTES, EP_CTO_TAG, rid, SEND);
+    }
+    if (ep_cto_out && cto && GetLinkTimeNs(node) - ep_cto_t0 > EP_CPL_TO_NS)
+    {
+        ep_cto_out = false;                     // Completion Timeout (2.8)
+        ep_cpl_to++;
+    }
     if (!ep_cpl_on)
     {
-        if ((pcie->readConfigSpace(0x3c) & 0xff) != EP_CPL_KICK || !(pcie->readConfigSpace(0x04) & 4))
+        if ((pcie->readConfigSpace(0x3c) & 0xff) == EP_CPL_KICK && (pcie->readConfigSpace(0x04) & 4))
         {
+            ep_cpl_on = true;
+            for (int t = 0; t < EP_CPL_N; t++)
+            {
+                ep_cpl_out[t]  = true;
+                ep_cpl_left[t] = EP_CPL_BYTES;
+                ep_cpl_t0[t]   = GetLinkTimeNs(node);
+                pcie->memRead(EP_CPL_BASE + t * 0x1000u, EP_CPL_BYTES, t, rid, SEND);
+            }
             return;
         }
-        ep_cpl_on = true;
-        for (int t = 0; t < EP_CPL_N; t++)
-        {
-            ep_cpl_out[t]  = true;
-            ep_cpl_left[t] = EP_CPL_BYTES;
-            ep_cpl_t0[t]   = GetLinkTimeNs(node);
-            pcie->memRead(EP_CPL_BASE + t * 0x1000u, EP_CPL_BYTES, t, rid, SEND);
-        }
-        return;
     }
-    for (int t = 0; t < EP_CPL_N; t++)
+    for (int t = 0; ep_cpl_on && t < EP_CPL_N; t++)
     {
-        if (ep_cpl_out[t] && GetLinkTimeNs(node) - ep_cpl_t0[t] > EP_CPL_TO_NS)
+        if (ep_cpl_out[t] && cto && GetLinkTimeNs(node) - ep_cpl_t0[t] > EP_CPL_TO_NS)
         {
             ep_cpl_out[t] = false;              // Completion Timeout (2.8)
-            ep_cpl_nf++;
+            ep_cpl_to++;
         }
         if (ep_cpl_echo[t])
         {
@@ -151,23 +193,26 @@ static void EpCplPoll(pcieModelClass *pcie, const int node)
         ep_cpl_status = 0;
         ep_cpl_mdpe   = false;
     }
-    if (ep_cpl_nf)
+    if (ep_cpl_nf || ep_cpl_to)
     {
         for (uint32_t ptr = pcie->readConfigSpace(0x34) & 0xfc, n = 0; n < 48 && ptr >= 0x40; n++)
         {
             uint32_t cap = pcie->readConfigSpace(ptr);
             if ((cap & 0xff) == 0x10)
             {
-                if (!((pcie->readConfigSpace(ptr + 4) >> 15) & 1))   // no Role-Based Error Reporting: Non-Fatal
+                // no Role-Based Error Reporting: all Non-Fatal; with it, the
+                // Completion Timeouts only (not sent again, 6.2.3.2.4.4)
+                unsigned nf = ep_cpl_to + (((pcie->readConfigSpace(ptr + 4) >> 15) & 1) ? 0 : ep_cpl_nf);
+                if (nf)
                 {
                     pcie->writeConfigSpace(ptr + 8, pcie->readConfigSpace(ptr + 8) | 0x00020000);
-                    ep_err_user[ERR_EV_NF] += ep_cpl_nf;
+                    ep_err_user[ERR_EV_NF] += nf;
                 }
                 break;
             }
             ptr = (cap >> 8) & 0xfc;
         }
-        ep_cpl_nf = 0;
+        ep_cpl_nf = ep_cpl_to = 0;
     }
 }
 

@@ -106,5 +106,15 @@ void ChkLoopback(const bool on, const unsigned n);  // on: the RC as loopback ma
 void ChkCompliance(const bool on);                  // the RC electrically idle from its next LinkUp 0; false: judged (PL.COMPLIANCE)
 void ChkRsvdRx(const bool ok, const char *what);    // requests with reserved bits set handled as without (TL.RSVD-RX)
 void ChkAckRsvd(void);                              // the RC's Ack with reserved bits set (FAULT_TX_ACK_RSVD): no replay of what it Acked by now (DL.RSVD-RX)
+void ChkBeRx(const bool ok, const char *what);      // zero-length and non-contiguous Byte Enables honoured, or not (TL.BE-RX)
+void ChkMsi64(const bool got, const uint64_t addr); // an MSI to 'addr', above 4 GB, came after its doorbell, or not (TL.MSI-64)
+
+// The endpoint's Completion Timeout (TL.CPL-TO): ChkCtoArm(true) opens a window
+// in which the RC answers none of its non-posted requests, each reported with
+// ChkCplLost(); ChkCtoArm(false) closes it and judges. ChkCtoSeen(): the
+// timeout's first sign seen; *t0 the first dropped request's time (0: none yet)
+void ChkCplLost(const int tag);                     // the RC never completes the endpoint's request with 'tag'
+void ChkCtoArm(const bool on);
+bool ChkCtoSeen(uint64_t *t0);
 
 #endif

@@ -3455,7 +3455,22 @@
  }
  
  // -------------------------------------------------------------------------
-@@ -1527,7 +2048,8 @@
+@@ -1148,8 +1669,12 @@
+     }
+     else
+     {
+-        return (len*4) - ((fbe == 0xe) ? 1 : (fbe == 0xc) ? 2 : (fbe == 0x8) ? 3 : 0) -
+-                         ((lbe == 0x7) ? 1 : (lbe == 0x3) ? 2 : (lbe == 0x1) ? 3 : 0);
++        // openPCIE: by the first enabled byte of the first DW and the last of
++        // the last (2.2.9, Table 2-27): a 2-DW request in one QW may have
++        // non-contiguous Byte Enables (2.2.5); upstream took 1110b, 1100b,
++        // 1000b only, so 0110b, 0100b, 1010b counted from byte 0
++        return (len*4) - ((fbe & 0x1) ? 0 : (fbe & 0x2) ? 1 : (fbe & 0x4) ? 2 : 3) -
++                         ((lbe & 0x8) ? 0 : (lbe & 0x4) ? 1 : (lbe & 0x2) ? 2 : 3);
+     }
+ }
+ 
+@@ -1527,7 +2052,8 @@
          // Header 3
          pmem[idx++] = 0;
          pmem[idx++] = 0;
@@ -3465,7 +3480,7 @@
          pmem[idx++] = (addr & ADDR_LO_BYTE_MASK);
  
          // Jump over payload and tail
-@@ -1716,7 +2238,33 @@
+@@ -1716,7 +2242,33 @@
      state->head_p        = state->send_p        = state->end_p = NULL;
      state->ack_to_send_p = state->nak_to_send_p = NULL;
      state->curr_ack      = state->curr_nak      = NULLACK;
@@ -3499,7 +3514,7 @@
  
      for (fc_vc = 0; fc_vc < NUM_VIRTUAL_CHANNELS; fc_vc++)
      {
-@@ -1821,8 +2369,20 @@
+@@ -1821,8 +2373,20 @@
      // Remove any previous linkage
      packet->NextPkt = NULL;
  
@@ -3522,7 +3537,7 @@
      {
          state->end_p = state->send_p = state->head_p = packet;
      // Queue has at least one packet
-@@ -1844,6 +2404,7 @@
+@@ -1844,6 +2408,7 @@
              state->NakHolder.NextPkt = packet;
          }
  
@@ -3530,7 +3545,7 @@
          // Point current end of queue NextPkt pointer to
          // the new packet, and then update end_p to the
          // added packet.
-@@ -1901,6 +2462,88 @@
+@@ -1901,6 +2466,88 @@
  //
  // -------------------------------------------------------------------------
  
@@ -3619,7 +3634,7 @@
  void ExtractPhyInput(const pPcieModelState_t const state, const unsigned int* const rawlinkin)
  {
      PktData_t linkin [MAX_LINK_WIDTH];
-@@ -1910,13 +2553,37 @@
+@@ -1910,13 +2557,37 @@
  
      for (idx = 0; idx < state->LinkWidth; idx++)
      {
@@ -3658,7 +3673,7 @@
              // If active OS, check that we haven't had a bad OS boundary.
              if (linkevent->OsState[idx] && ((linkevent->OsCount [idx] > 15) ||
                  (linkevent->OsState [idx] == IDL && linkevent->OsCount [idx] != 3) ||
-@@ -1945,11 +2612,17 @@
+@@ -1945,11 +2616,17 @@
                      // Update current state to input symbol
                      linkevent->OsState[idx] = linkin[idx];
                      // If we've seen 3 OS symbols (or just 1 for skip), then an OS event has triggered
@@ -3679,7 +3694,7 @@
                      }
                  }
                  else
-@@ -1958,8 +2631,21 @@
+@@ -1958,8 +2635,21 @@
                      // if skip is interrupted
                      if (linkevent->OsState [idx] != SKP)
                          DebugVPrint("ExtractPhyInput: Warning --- invalid control symbols seen on lane %d at node %d\n", idx, state->thisnode);
@@ -3701,7 +3716,7 @@
                  }
              // If active state (but not an OS symbol, caught above)
              // assume we're processing a training sequence
-@@ -1986,6 +2672,19 @@
+@@ -1986,6 +2676,19 @@
                  case  5: linkevent->Tseq[idx].control  = linkin[idx];
                      break;
                  case  6: linkevent->Tseq[idx].id       = linkin[idx];
@@ -3721,7 +3736,7 @@
                      break;
                  case  7: case  8: case  9: case 10:
                  case 11: case 12: case 13: case 14: case 15:
-@@ -1994,6 +2693,7 @@
+@@ -1994,6 +2697,7 @@
                          DebugVPrint("ExtractPhyInput: Warning --- invalid training sequence seen on at count %d, lane %d at node %d\n", linkevent->OsCount [idx], idx, state->thisnode);
                          linkevent->OsState [idx] = 0;
                          linkevent->OsCount [idx] = 0;
@@ -3729,7 +3744,7 @@
                      }
                      else if (linkevent->OsCount [idx] == 15)
                      {
-@@ -2001,6 +2701,7 @@
+@@ -2001,6 +2705,7 @@
                          ProcessOS(state, linkevent, idx, linkin[idx], &linkevent->Tseq[idx], state->vuser_os_cb, state->usrptr, state->thisnode);
                          linkevent->OsState [idx] = 0;
                          linkevent->OsCount [idx] = 0;
@@ -3737,7 +3752,7 @@
                      }
                      break;
                  }
-@@ -2010,6 +2711,7 @@
+@@ -2010,6 +2715,7 @@
          {
              // If not processing an OS/TS, flag to ProcessOS() an 'idle' status
              // in case it is checking for consecutive ordered sets
@@ -3745,7 +3760,7 @@
              ProcessOS(state, linkevent, idx, 0, NULL, state->vuser_os_cb, state->usrptr, state->thisnode);
          }
  
-@@ -2017,13 +2719,30 @@
+@@ -2017,13 +2723,30 @@
  
          if (linkin[idx] == STP || linkin[idx] == SDP)
          {
@@ -3778,7 +3793,7 @@
              // Allocate some space for a new packet data
              if ((state->pRxPktData = (PktData_t *)calloc((MAX_RAW_PKT_SIZE) * sizeof(PktData_t), 1)) == NULL)
              {
-@@ -2046,8 +2765,23 @@
+@@ -2046,8 +2769,23 @@
                  VWrite(PVH_FATAL, 0, 0, state->thisnode);
              }
  
@@ -3803,7 +3818,7 @@
              {
                  // Mark buffer with terminations
                  (state->pRxPktData)[state->RxDataIdx++] = PKT_TERMINATION;
-@@ -2069,12 +2803,18 @@
+@@ -2069,12 +2807,18 @@
                  pkt->data = state->pRxPktData;
                  pkt->seq  = (pkt->data[0] == SDP) ? DLLP_SEQ_ID : ((((pkt->data[1] & 0xff) << 8) | (pkt->data[2] & 0xff)) & 0xfff);
                  pkt->Retry = 0;
@@ -3823,7 +3838,7 @@
              }
          }
      }
-@@ -2107,34 +2847,87 @@
+@@ -2107,34 +2851,87 @@
  
  void TxFcInitInt (const pFlowControl_t const flw, const pUserConfig_t const usrcfg, const int node)
  {
@@ -3919,7 +3934,7 @@
      }
  }
  
-@@ -2148,6 +2941,11 @@
+@@ -2148,6 +2945,11 @@
      DebugVPrint("** Received InitFC type %d hdrval=%d dataval=%d rx_fc_state=%d fc_state=%d @ node %d\n",
              type, hdrval, dataval, flw->rx_fc_state[0], flw->fc_state[0], node);
  

@@ -185,9 +185,9 @@ static bool a7rc_x4       = false;            // a x4 link (VUserMain2())
 #define EP_VENDOR_ID          0x14fc
 #define EP_DEVICE_ID          0x0002
 
-// BAR sizing reads: BAR0 4 KB, BAR1 1 KB, BAR2/3 64-bit 8 GB, prefetchable;
+// BAR sizing reads: BAR0 4 KB, BAR1 1 KB, 32-bit; BAR2/3 64-bit 8 GB, prefetchable;
 // BAR4, BAR5 not implemented
-static const uint32_t ep_bar_size[FW_NUM_BARS] = {0xfffff008, 0xfffffc08, 0x0000000c, 0xfffffffe, 0x00000000, 0x00000000};
+static const uint32_t ep_bar_size[FW_NUM_BARS] = {0xfffff000, 0xfffffc00, 0x0000000c, 0xfffffffe, 0x00000000, 0x00000000};
 #endif
 
 // The tester's largest request, in DWs. An endpoint whose registers take less
@@ -293,6 +293,7 @@ enum
     S_RETRAIN_BURST, S_RETRAIN_DMA,
     S_DISABLE, S_HOT_RESET, S_LOOPBACK, S_COMPLIANCE, S_REENUM, S_D3_L1, S_L1_EXIT, S_L23, S_TX_L0S, S_DEV_NUM,
     S_RSVD_TLP, S_RSVD_ACK, S_MSG_TC,
+    S_ZERO_LEN, S_BE_NC, S_CPL_TO, S_MSI_64,
     S_NUM
 };
 
@@ -321,6 +322,8 @@ static const char *stim_name[S_NUM] =
     "enumerated again after a reset", "D3hot: L1 entered (PM_Enter_L1)", "L1 left for a TLP (Recovery)",
     "L2/L3 Ready (PM_Enter_L23)", "the RC's Tx_L0s", "Type 0 Cfg to Device Numbers 7, 5",
     "requests with reserved bits set", "Acks with reserved bits set", "PM/Error Messages on TC 1-7 (Malformed)",
+    "zero-length reads and writes", "non-contiguous Byte Enables", "the endpoint's requests never completed",
+    "MSIs to a 64-bit Message Address",
 };
 
 static unsigned stim[S_NUM];
@@ -447,17 +450,42 @@ static void CplRxIn(const pPkt_t pkt)
         break;
     }
     default:
-        ChkFault(CHK_FAULT_CPL_LOST);           // never answered: its Completion Timeout
+        ChkCplLost(tag);                        // never answered: its Completion Timeout
         break;
     }
 }
 
+// CtoWindow(): the RC's memory off, the endpoint's requests come here, and
+// none is answered (its Completion Timeout, TL.CPL-TO); its posted writes
+// counted, not stored
+static bool     cto_drop    = false;
+static unsigned cto_dropped = 0, cto_posted = 0;
+
+static void CtoIn(const pPkt_t pkt)
+{
+    int type = GET_TLP_TYPE(pkt->data) & TLP_TYPE_MASK;
+    if (type == TL_MWR32 || type == TL_MWR64)
+    {
+        cto_posted++;
+        return;
+    }
+    cto_dropped++;
+    ChkCplLost(GET_TLP_TAG(pkt->data));
+}
+
 static void VUserInput_2(pPkt_t pkt, int status, void* usrptr)
 {
-    if (pkt->seq != DLLP_SEQ_ID && cplrx_on && ((GET_TLP_TYPE(pkt->data) & TLP_TYPE_MASK) & 0x1e) != 0x0a &&
+    if (pkt->seq != DLLP_SEQ_ID && (cplrx_on || cto_drop) && ((GET_TLP_TYPE(pkt->data) & TLP_TYPE_MASK) & 0x1e) != 0x0a &&
         ((GET_TLP_TYPE(pkt->data) & TLP_TYPE_MASK) & 0x38) != 0x30)
     {
-        CplRxIn(pkt);                           // a request of the endpoint's (CplRx())
+        if (cto_drop)
+        {
+            CtoIn(pkt);                         // a request of the endpoint's (CtoWindow())
+        }
+        else
+        {
+            CplRxIn(pkt);                       // a request of the endpoint's (CplRx())
+        }
         DISCARD_PACKET(pkt);
         return;
     }
@@ -2296,6 +2324,193 @@ static void CplRx(pcieModelClass *pcie)
 }
 
 //-------------------------------------------------------------
+// CtoWindow()
+//
+// The endpoint's Completion Timeout (2.8, TL.CPL-TO): Device Status read and
+// cleared, Non-Fatal Error Reporting Enable on (an ERR_NONFATAL times it),
+// the RC's memory off; 'kick' starts the endpoint's reads, which the RC
+// never answers (CtoIn()). Device Status read every 5 us up to 60 us after
+// the first one dropped (an early timeout shows), then every 100 us, until
+// the timeout's first sign, at most 50 ms and the report's slack. Returns
+// the requests dropped; 0: none within 20 us of the kick
+//-------------------------------------------------------------
+
+#define CTO_WAIT_NS           50400000ull   // 50 ms (2.8), and the report's slack
+
+template <typename K>
+static unsigned CtoWindow(pcieModelClass *pcie, const K &kick, const char *what)
+{
+    const int ds = DevCtlDw(pcie);
+    if (!ds)
+    {
+        return 0;
+    }
+    DevStatusCheck(pcie, ds);
+    const uint32_t dc = CfgSweepRd(pcie, ds) & 0xffff;
+    CfgSweepWr(pcie, ds, dc | 0x2);             // Non-Fatal Error Reporting Enable
+    FaultMark(what);
+    cto_dropped = cto_posted = 0;
+    ChkCtoArm(true);
+    pcie->configurePcie(CONFIG_DISABLE_MEM);
+    cto_drop = true;
+    kick();
+    uint64_t t_kick = GetLinkTimeNs(rc_node), t0 = 0, next = 0;
+    bool     seen   = false;
+    for (;;)
+    {
+        LinkIdle(10, rc_node);
+        uint64_t now = GetLinkTimeNs(rc_node);
+        seen         = ChkCtoSeen(&t0);
+        if (seen || (!t0 && now > t_kick + 20000) || (t0 && now > t0 + CTO_WAIT_NS))
+        {
+            break;
+        }
+        if (t0 && now >= next)
+        {
+            CfgSweepRd(pcie, ds);               // Device Status: the checker looks for Non-Fatal Error Detected
+            next = now + ((now < t0 + 60000) ? 5000 : 100000);
+        }
+    }
+    cto_drop = false;
+    pcie->configurePcie(CONFIG_ENABLE_MEM);
+    ChkCtoArm(false);
+    VPrint("===> RC model: %s: %u request(s) never completed, %u posted write(s) not stored; its timeout %s\n", what,
+           cto_dropped, cto_posted, seen ? "seen" : t0 ? "not seen" : "not tried: no request");
+    DevStatusCheck(pcie, ds);
+    CfgSweepWr(pcie, ds, dc);
+    stim[S_CPL_TO] += cto_dropped;
+    return cto_dropped;
+}
+
+//-------------------------------------------------------------
+// CplTimeout()
+//
+// The tester (not A7RC=1), an endpoint with ep_dma.h's program (one that
+// reads nothing within 20 us of the kick is left out): its read on
+// EP_CTO_KICK, which the RC never answers; its Completion Timeout alone, no
+// other error with it (CtoWindow(), TL.CPL-TO). Then a read of BAR0: the
+// endpoint still answers
+//-------------------------------------------------------------
+
+static void CplTimeout(pcieModelClass *pcie)
+{
+    const uint32_t il  = CfgSweepRd(pcie, 0x3c);
+    const uint32_t cmd = CfgSweepRd(pcie, CFG_COMMAND) & 0xffff;
+    CfgSweepWr(pcie, CFG_COMMAND, cmd | 0x6);   // Memory Space and Bus Master Enable
+    unsigned n = CtoWindow(pcie, [&]() { CfgSweepWr(pcie, 0x3c, (il & ~0xffu) | EP_CTO_KICK); },
+                           "the RC never answers the endpoint's read (EP_CTO_KICK): its Completion Timeout");
+    CfgSweepWr(pcie, 0x3c, il);
+    if (n && bar_size[0])
+    {
+        uint32_t v;
+        Request(pcie, TL_MRD32, (uint32_t)bar_base[0], 0, &v, 0, "a read after the endpoint's Completion Timeout");
+    }
+    CfgSweepWr(pcie, CFG_COMMAND, cmd);
+}
+
+//-------------------------------------------------------------
+// ByteEnables()
+//
+// The tester (not A7RC=1): the endpoint as Completer of Byte Enables a CPU's
+// loads and stores never make (2.2.5), 16 bytes into each BAR (in EP_SCRATCH
+// _BYTES): a zero-length write (1 DW, Byte Enables 0000b) changes nothing; a
+// zero-length read (a flush) gets one DW, Byte Count 1 (2.3.1.1); 1-DW
+// writes with Byte Enables 0101b, 1010b, 1001b; 2-DW writes in one QW with
+// First/Last 0110b/0110b and 0101b/1010b; reads with 1010b and 0110b/0110b,
+// their enabled bytes checked; then the 16 bytes read back, each as the
+// enabled bytes left it (TL.BE-RX; the checker's TL.CPL-FIELDS and TL.ORDER
+// judge every Completion too)
+//-------------------------------------------------------------
+
+#define BE_OFF                0x10          // QW aligned, the bytes BE_OFF to BE_OFF + 15
+
+static void ByteEnables(pcieModelClass *pcie)
+{
+    if (EP_SCRATCH_BYTES < BE_OFF + 16)
+    {
+        return;
+    }
+    char msg[160];
+    for (int b = 0; b < FW_NUM_BARS; b++)
+    {
+        if (bar_size[b] < BE_OFF + 16)
+        {
+            continue;
+        }
+        const uint64_t a = bar_base[b] + BE_OFF;
+        uint8_t        exp[16];
+        PktData_t      buf[16];
+        // One write of 1 DW (or of 2 in one QW) with these Byte Enables
+        auto wr = [&](const uint32_t off, const unsigned dws, const uint32_t fbe, const uint32_t lbe, const uint8_t seed)
+        {
+            for (unsigned i = 0; i < 4 * dws; i++)
+            {
+                buf[i]    = (PktData_t)((seed + 37 * i) & 0xff);
+                uint32_t be = (i < 4) ? fbe : lbe;
+                if ((be >> (i & 3)) & 1)
+                {
+                    exp[off + i] = buf[i];
+                }
+            }
+            PktData_t *p = pcie->memWrite(a + off, buf, 4 * dws, 0, FW_REQUESTER_ID, true);
+            p[TLP_TYPE_BYTE_OFFSET + 7] = (PktData_t)((lbe << 4) | fbe);
+            CalcLcrc(p);
+            pcie->sendPacket();
+        };
+        // ... and a read: its enabled bytes as expected (a zero-length one: its DW only)
+        auto rd = [&](const uint32_t off, const unsigned dws, const uint32_t fbe, const uint32_t lbe, const char *what)
+        {
+            int        tag = NewTag();
+            PktData_t *p   = pcie->memRead(a + off, 4 * dws, tag, FW_REQUESTER_ID, true);
+            p[TLP_TYPE_BYTE_OFFSET + 7] = (PktData_t)((lbe << 4) | fbe);
+            CalcLcrc(p);
+            pcie->sendPacket();
+            int  st  = WaitForCpl(tag, 4 * dws, what);
+            int  bad = -1;
+            for (unsigned i = 0; st == CPL_SUCCESS && bad < 0 && i < 4 * dws; i++)
+            {
+                uint32_t be = (i < 4) ? fbe : lbe;
+                bad = (((be >> (i & 3)) & 1) && cpl_data[i] != exp[off + i]) ? (int)i : -1;
+            }
+            snprintf(msg, sizeof(msg), "BAR%d + 0x%x: %s: status %d, %d bytes; byte %d 0x%02x, 0x%02x expected", b, BE_OFF + off,
+                     what, st, cpl_bytes, bad, bad >= 0 ? cpl_data[bad] : 0, bad >= 0 ? exp[off + bad] : 0);
+            ChkBeRx(st == CPL_SUCCESS && cpl_bytes == (int)(4 * dws) && bad < 0, msg);
+        };
+
+        // the bytes known first
+        for (int i = 0; i < 16; i++)
+        {
+            exp[i] = buf[i] = (PktData_t)(0x5a + 16 * b + i);
+        }
+        for (unsigned off = 0; off < 16; off += 4 * ((EP_MAX_DW < 4) ? 1 : 4))
+        {
+            pcie->memWrite(a + off, &buf[off], (EP_MAX_DW < 4) ? 4 : 16, 0, FW_REQUESTER_ID, SEND);
+        }
+        FaultMark("zero-length and non-contiguous Byte Enables (2.2.5)");
+        wr(0, 1, 0x0, 0x0, 0xf0);               // zero-length: nothing written
+        rd(4, 1, 0x0, 0x0, "a zero-length read");
+        stim[S_ZERO_LEN] += 2;
+        wr(0, 1, 0x5, 0x0, 0x11);
+        wr(4, 1, 0xa, 0x0, 0x22);
+        wr(8, 1, 0x9, 0x0, 0x33);
+        rd(4, 1, 0xa, 0x0, "a 1-DW read, Byte Enables 1010b");
+        stim[S_BE_NC] += 4;
+        if (EP_MAX_DW >= 2)
+        {
+            wr(0, 2, 0x6, 0x6, 0x44);
+            wr(8, 2, 0x5, 0xa, 0x55);
+            rd(0, 2, 0x6, 0x6, "a 2-DW read in one QW, Byte Enables 0110b/0110b");
+            stim[S_BE_NC] += 3;
+        }
+        // all 16 back: as the enabled bytes left them
+        for (unsigned off = 0; off < 16; off += 4)
+        {
+            rd(off, 1, 0xf, 0x0, "a DW read back");
+        }
+    }
+}
+
+//-------------------------------------------------------------
 // Overflow()
 //
 // The tester's last stage (not A7RC=1): posted writes past the endpoint's
@@ -2406,6 +2621,7 @@ static void Dma(pcieModelClass *pcie)
 //-------------------------------------------------------------
 
 #define MSI_BURST             20
+#define MSI_ADDR64            0xffffffffcull   // a Message Address above 4 GB (TL.MSI-64)
 #define MSI_WAIT_NS           300000
 #define MSI_MARK(_i)          (0x4d530000u | (_i))
 
@@ -2450,7 +2666,8 @@ static void Msi(pcieModelClass *pcie)
     CfgSweepWr(pcie, ptr, (ctl & ~0x00700000u) | 0x00010000);   // MSI Enable, one vector
 
     ChkMsiExpect(EP_MSI_MARKER);
-    int tick = (GetLinkSpeed(rc_node) == 2) ? 2 : 4;
+    int  tick = (GetLinkSpeed(rc_node) == 2) ? 2 : 4;
+    bool ok   = true;
     for (unsigned round = 0; round < 2; round++)
     {
         unsigned n    = round ? MSI_BURST : 1;
@@ -2478,8 +2695,29 @@ static void Msi(pcieModelClass *pcie)
             VPrint("**** ERROR: RC model: %u doorbell(s), %u MSI(s) within %u us\n", n, ChkMsiSeen() - seen,
                    MSI_WAIT_NS / 1000);
             errors++;
+            ok = false;
             break;
         }
+    }
+
+    // A Message Address above 4 GB (6.1.4, TL.MSI-64): one ring, its MSI to the
+    // whole address in a 4 DW header; then FEE00000h again (not after an MSI
+    // already missing)
+    if (b64 && ok)
+    {
+        CfgSweepWr(pcie, ptr + 4, (uint32_t)MSI_ADDR64);
+        CfgSweepWr(pcie, ptr + 8, (uint32_t)(MSI_ADDR64 >> 32));
+        unsigned seen = ChkMsiSeen();
+        MsiRing(pcie, bar0, 0, MSI_MARK(0x300));
+        uint64_t t0 = GetLinkTimeNs(rc_node);
+        while (ChkMsiSeen() == seen && GetLinkTimeNs(rc_node) < t0 + MSI_WAIT_NS)
+        {
+            LinkIdle(100, rc_node);
+        }
+        ChkMsi64(ChkMsiSeen() != seen, MSI_ADDR64);
+        CfgSweepWr(pcie, ptr + 4, EP_MSI_ADDR);
+        CfgSweepWr(pcie, ptr + 8, 0);
+        stim[S_MSI_64]++;
     }
 
     // MSI Enable off: the doorbell sends nothing (TL.MSI: no write to the
@@ -2695,13 +2933,14 @@ static bool LpCheck(pcieModelClass *pcie, const unsigned n)
 
 // The driver's start of one engine (4.2 of the port spec): disable, table
 // reset, Prog mode, the descriptors, then Loop mode if 'loop', enable
-static void LpStart(pcieModelClass *pcie, const uint32_t eng, const uint64_t base, const bool loop, const bool irqs)
+static void LpStart(pcieModelClass *pcie, const uint32_t eng, const uint64_t base, const bool loop, const bool irqs,
+                    const unsigned bufs = 0)
 {
     const uint32_t b = LP_DMA0 + eng;
     LpWr(pcie, b + LP_DMA_ENABLE, 0);
     LpWr(pcie, b + LP_DMA_FLUSH, 1);
     LpWr(pcie, b + LP_DMA_LOOP_PROG_N, 0);
-    for (unsigned i = 0; i < lp_bufs; i++)
+    for (unsigned i = 0; i < (bufs ? bufs : lp_bufs); i++)
     {
         bool     irq = irqs && (i % lp_per_irq) == lp_per_irq - 1;
         uint64_t a   = base + (uint64_t)i * lp_bytes;
@@ -2740,6 +2979,44 @@ static unsigned LpProgCount(const uint32_t ls)
 #define RETRAIN_DMA_COUNT     6             // Recoveries in the second Loop mode pass
 
 static unsigned LpLoop(pcieModelClass *pcie, const uint64_t lp_wait, const int retrains);
+
+// A7RC_CPL_TO=1 (make CPL_TO=1; off by default: up to 50 ms of link time):
+// the Reader in Prog mode, one buffer, its reads never answered: the
+// endpoint's Completion Timeout (2.8; CtoWindow(), TL.CPL-TO); the driver's
+// stop. Then one buffer through Reader, loopback and Writer, the RC
+// answering, its data checked: the DMA did not hang
+static void LpCplTimeout(pcieModelClass *pcie, const uint64_t lp_wait)
+{
+    const char *env = getenv("A7RC_CPL_TO");
+    if (!env || !atoi(env))
+    {
+        return;
+    }
+    unsigned n = CtoWindow(pcie, [&]() { LpStart(pcie, LP_DMA_READER, lp_tx_base, false, false, 1); },
+                           "the RC never answers the LitePCIe Reader's reads: its Completion Timeout");
+    LpStop(pcie, LP_DMA_READER);
+    if (!n)
+    {
+        VPrint("**** ERROR: RC model: LitePCIe: the Reader sent no read\n");
+        errors++;
+        return;
+    }
+    LpFill(pcie, 0);
+    LpStart(pcie, LP_DMA_WRITER, lp_rx_base, false, false, 1);
+    LpStart(pcie, LP_DMA_READER, lp_tx_base, false, false, 1);
+    unsigned w   = 0;
+    uint64_t t0  = GetLinkTimeNs(rc_node);
+    while (w < 1 && GetLinkTimeNs(rc_node) < t0 + lp_wait)
+    {
+        LinkIdle(100, rc_node);
+        w = LpProgCount(LpRd(pcie, LP_DMA0 + LP_DMA_WRITER + LP_DMA_LOOP_STATUS));
+    }
+    Check("LitePCIe after the Completion Timeout: a buffer through Reader and Writer", w, 1);
+    LpCheck(pcie, 0);
+    VPrint("===> LitePCIe: after the Completion Timeout, %u buffer of %u bytes through Reader and Writer\n", w, lp_bytes);
+    LpStop(pcie, LP_DMA_WRITER);
+    LpStop(pcie, LP_DMA_READER);
+}
 
 static void LitePcie(pcieModelClass *pcie)
 {
@@ -2925,6 +3202,7 @@ static void LitePcie(pcieModelClass *pcie)
     stim[S_LITEPCIE] += LpLoop(pcie, lp_wait, 0);
     lp_seq0 += 0x40000000u;                 // other data than the pass before
     stim[S_LITEPCIE] += LpLoop(pcie, lp_wait, RETRAIN_DMA_COUNT);
+    LpCplTimeout(pcie, lp_wait);            // make CPL_TO=1
 
     LpWr(pcie, LP_DMA0 + LP_DMA_LOOPBACK, 0);
     CfgSweepWr(pcie, ptr, ctl & ~0x00710000u);    // MSI Enable off
@@ -4625,6 +4903,7 @@ extern "C" void VUserMain2(int node)
             SlowAcks(pcie);
             Burst(pcie);
             Stream(pcie);
+            ByteEnables(pcie);               // zero-length and non-contiguous Byte Enables
 #ifndef HM_PROBE                         // make HM_PROBE=1 RC=model: the endpoint puts the faults
             Unsupported(pcie);
             Messages(pcie);
@@ -4635,6 +4914,7 @@ extern "C" void VUserMain2(int node)
             Dma(pcie);
 #endif
             CplRx(pcie);                     // only with an endpoint that reads on EP_CPL_KICK (ep_dma.h)
+            CplTimeout(pcie);                // ... and on EP_CTO_KICK
 #ifndef A7RC_NO_MSI                      // another project's endpoint without the MSI doorbell
             Msi(pcie);
 #endif

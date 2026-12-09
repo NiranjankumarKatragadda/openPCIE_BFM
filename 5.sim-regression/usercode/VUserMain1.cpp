@@ -230,8 +230,8 @@ static void ConfigureType0PcieCfg (pcieModelClass *pcie, const int node)
     type0.type0_struct.subclass                = 0x80;       // other
     type0.type0_struct.class_code              = 0x02;       // network controller
     type0.type0_struct.cache_line_size         = 0x00;       type0_mask.type0_struct.cache_line_size         = 0x00;
-    type0.type0_struct.bar[0]                  = 0x00000008; type0_mask.type0_struct.bar[0]                  = 0x00000fff; // 32-bit, prefetchable, 4K
-    type0.type0_struct.bar[1]                  = 0x00000008; type0_mask.type0_struct.bar[1]                  = 0x000003ff; // 32-bit, prefetchable, 1K
+    type0.type0_struct.bar[0]                  = 0x00000000; type0_mask.type0_struct.bar[0]                  = 0x00000fff; // 32-bit, 4K: not prefetchable, a prefetchable BAR is 64-bit (7.5.2.1)
+    type0.type0_struct.bar[1]                  = 0x00000000; type0_mask.type0_struct.bar[1]                  = 0x000003ff; // 32-bit, 1K: not prefetchable
     type0.type0_struct.bar[2]                  = 0x0000000c; type0_mask.type0_struct.bar[2]                  = 0xffffffff; // 64-bit, prefetchable
     type0.type0_struct.bar[3]                  = 0x00000000; type0_mask.type0_struct.bar[3]                  = 0x00000001; // 8G
     type0.type0_struct.bar[4]                  = 0x00000000; type0_mask.type0_struct.bar[4]                  = 0xffffffff; // Disabled
@@ -269,6 +269,8 @@ static void ConfigureType0PcieCfg (pcieModelClass *pcie, const int node)
     pcie_caps.pcie_caps_struct.link_control   = 0x0000;       pcie_caps_mask.pcie_caps_struct.link_control   = 0xf004;
     pcie_caps.pcie_caps_struct.link_status    = 0x0011;       // Gen1 x1 until trained, then UpdateLinkStatus() (openPCIE; was 0x0091, x9)
     pcie_caps.pcie_caps_struct.link_control2  = 0x0002;       pcie_caps_mask.pcie_caps_struct.link_control2  = 0xe06f;
+    pcie_caps.pcie_caps_struct.device_caps2   = 0x00000010;   // Completion Timeout Disable Supported: it issues requests (7.8.15, ep_dma.h)
+    pcie_caps.pcie_caps_struct.device_control2 = 0x0000;      pcie_caps_mask.pcie_caps_struct.device_control2 = 0xffef;   // ... its Disable bit RW
 
     for (int idx = 0; idx < (CFG_PCIE_CAPS_SIZE_BYTES/4); idx++)
     {

@@ -196,6 +196,7 @@ enum
     R_FRAMING_RX, R_PL_TS_SHORT,
     R_DL_DOWN, R_CFG_RESET, R_PL_HOT_RESET, R_PL_DISABLED, R_PM_L1_ENTRY, R_PM_SEQ, R_PL_L1_EXIT, R_PM_L23,
     R_CFG_DEV_NUM, R_TL_RSVD_RX, R_DL_RSVD_RX, R_PL_LOOPBACK, R_PL_COMPLIANCE, R_PL_RX_L0S,
+    R_CPL_TO, R_BE_RX, R_REQ_TAG, R_MSI_64, R_CFG_BAR_PF,
     R_NUM
 };
 
@@ -304,12 +305,18 @@ static Rule rules[R_NUM] =
     {"PL.LOOPBACK",     "4.2.6.10", FULL, "the endpoint as loopback slave, after the RC's TS1s with Loopback: retransmits what it receives: the RC's Loopback.Active TS1s (N_FTS 1, 2, ...) come back in order, none lost; on the RC's EIOS it goes electrically idle, then trains from Detect"},
     {"PL.COMPLIANCE",   "4.2.6.2.2", FULL, "the endpoint in Polling.Active 24 ms without the RC out of electrical idle goes to Polling.Compliance: the compliance pattern (4.2.8); back to Polling.Active once the RC leaves electrical idle (make COMPLIANCE=1)"},
     {"PL.RX-L0S",       "4.2.6.6.1", FULL, "for an endpoint that advertises L0s support only: the RC's Tx_L0s (EIOS, idle, N_FTS FTS, SKP): the endpoint's receiver takes it, also with L0s disabled in its Link Control (5.4.1.1.1): no Recovery (its TS1) and no Nak, and the reads around it complete"},
+    {"TL.CPL-TO",       "2.8",     LITE, "a request the RC never completes: the endpoint's Completion Timeout not before 50 us and by 50 ms (the default range: Device Control 2 Value 0), Non-Fatal (6.2.7: Device Status, ERR_NONFATAL; Advisory only with RBER for a request sent again, 6.2.3.2.4.4); Completion Timeout Disable Supported if it issues non-posted requests (7.8.15); Device Control 2 Value and Disable 0 after reset (7.8.16)"},
+    {"TL.BE-RX",        "2.2.5",   LITE, "the endpoint as Completer: a zero-length read (1 DW, Byte Enables 0000b) completed with one DW (Byte Count 1, 2.3.1.1), nothing changed; a zero-length write changes nothing; non-contiguous Byte Enables (1 DW; 2 DW in one QW) honoured: only the enabled bytes written, the reads completed"},
+    {"TL.REQ-TAG",      "2.2.6.2", LITE, "the endpoint's non-posted requests: a Tag none of its outstanding requests has (until their last Completion, or their Completion Timeout: 50 us); 0-31 only unless Extended Tag Field Enable (Device Control 8) is set"},
+    {"TL.MSI-64",       "6.1.4",   LITE, "a Function that interrupts (Interrupt Pin, INTx Messages, MSIs) has an MSI or MSI-X Capability; a PCI Express Endpoint's MSI Capability is 64 bit Address Capable (7.7; a Legacy Endpoint may be 32-bit); with a Message Upper Address set, the MSI goes to the whole address in a 4 DW header (2.2.4.1), never to its low 32 bits alone"},
+    {"CFG.BAR-PF",      "7.5.2.1", LITE, "a PCI Express Endpoint's prefetchable memory BAR is 64-bit (type 10b; a non-prefetchable one may be 32-bit): every memory BAR's type bits, at its sizing read"},
 };
 
 static int PcieCapDw(void);
 static int MsiCapDw(void);
 static int PmCapDw(void);
 static void RxPmEnter(const bool l23);
+static void CtoSeen(const char *how);
 
 // ---- State ----------------------------------------------------------------
 
@@ -528,6 +535,34 @@ static bool     rxcpl_ur = false, rxcpl_ca = false, rxcpl_poison = false;
 static bool     cmd_per  = false;
 static bool     rxcpl_err_nf = false;   // a poisoned or Unexpected Completion: Non-Fatal, or Advisory with RBER
 static bool     cpl_lost_open = false;  // an endpoint read left without a Completion (CHK_FAULT_CPL_LOST): its timeout's Non-Fatal at any time
+
+// TL.REQ-TAG: the endpoint's non-posted requests by tag, until their last
+// Completion from the RC; one the RC never completes (ChkCplLost()) until its
+// Completion Timeout may have run out (50 us, 2.8). Extended Tag Field Enable
+// (Device Control 8) as the RC last wrote or read it
+struct EpReq
+{
+    bool     live, lost;
+    uint64_t sent, addr;
+};
+static EpReq    ep_req[256];
+static bool     ext_tag_en    = false;
+
+// TL.CPL-TO: a window in which the RC completes none of the endpoint's
+// non-posted requests (ChkCtoArm()); the first one dropped, when and where;
+// the first sign of its Completion Timeout (Device Status Non-Fatal, an
+// ERR_NONFATAL, the request sent again), when and which
+#define CHK_CTO_MIN_NS        50000ull      // 2.8: not before 50 us ...
+#define CHK_CTO_MAX_NS        50000000ull   // ... and by 50 ms, without a programmed range (Device Control 2 Value 0)
+#define CHK_CTO_SLACK_NS      300000ull     // its report: a Message, or the RC's next Device Status read
+static bool     cto_arm  = false;
+static unsigned cto_n    = 0;
+static uint64_t cto_t0   = 0, cto_addr = 0;
+static uint64_t cto_seen = 0;
+static bool     cto_nf   = false, cto_retry = false;
+
+// TL.MSI-64: interrupts seen (INTx Messages, MSIs)
+static bool     intx_seen     = false;
 
 // PL.OS-ONLY: the endpoint's last ordered set on lane 0 (TS1_ID, TS2_ID, IDL)
 static int      pl_os_last    = 0;
@@ -1115,6 +1150,10 @@ static void TxRequest(const PktData_t *d)
                 err_pend[em] &= ErrMsgOn(em, err_en_sure);   // the endpoint may now send none
             }
         }
+        if (pcd >= 0 && kr == pcd + 2 && (r.be & 2) && ((r.wdata >> 8) & 1))
+        {
+            ext_tag_en = true;                  // TL.REQ-TAG: the endpoint may use it before the Completion
+        }
     }
     r.cap_bus = (type == 0x04 && wr) ? (int)H(d, 8) : -1;
     r.cap_dev = (type == 0x04 && wr) ? (int)(H(d, 9) >> 3) : -1;
@@ -1203,8 +1242,35 @@ static void RxTlpHeader(const PktData_t *d, const uint32_t symbols, const uint32
         Check(R_REQ_ID, rid == (uint32_t)((ep_bus << 8) | (ep_dev << 3)),
               "Fmt/Type 0x%02x, Requester ID 0x%04x, captured %02x:%02x.0", H(d, 0), rid, ep_bus, ep_dev);
     }
+
+    // TL.REQ-TAG: a non-posted request (a read, an I/O request, an AtomicOp)
+    // takes a tag none of its outstanding requests has (2.2.6.2); the upper 3
+    // bits 0 without Extended Tag Field Enable. TL.CPL-TO: one the RC dropped,
+    // sent again (Advisory, 6.2.3.2.4.4), is a sign of its Completion Timeout
+    if ((type <= 0x01 && !data) || type == 0x02 || (type >= 0x0c && type <= 0x0e))
+    {
+        uint32_t tag  = H(d, 6);
+        uint64_t addr = (type == 0x02) ? GET_TLP_ADDRESS(d) & 0xffffffffull : GET_TLP_ADDRESS(d);
+        EpReq   &e    = ep_req[tag];
+        if (e.live && e.lost && Now() >= e.sent + CHK_CTO_MIN_NS)
+        {
+            e.live = false;                     // its Completion Timeout may have run out
+        }
+        Check(R_REQ_TAG, tag < 32 || ext_tag_en, "Fmt/Type 0x%02x, Tag %u with Extended Tag Field Enable 0: 0-31 only",
+              H(d, 0), tag);
+        Check(R_REQ_TAG, !e.live, "Fmt/Type 0x%02x, Tag %u, its request of %.3f us (to 0x%llx) still outstanding", H(d, 0), tag,
+              e.sent / 1000.0, (unsigned long long)e.addr);
+        if (cto_arm && cto_n && !cto_seen && addr == cto_addr)
+        {
+            cto_retry = true;
+            CtoSeen("the request sent again");
+        }
+        e = {true, false, Now(), addr};
+    }
+
     if (msg)
     {
+        intx_seen |= (H(d, 7) & 0xf8) == 0x20;  // Assert_INTx, Deassert_INTx (2.2.8.1): the Function interrupts
         if (H(d, 7) == MSG_PME_TO_ACK && !pme_pend && mal_pme)
         {
             Check(R_MALFORMED, false, "PME_TO_Ack for a PME_Turn_Off on TC 1-7, which is Malformed (2.2.8.2): taken");
@@ -1266,9 +1332,19 @@ static void RxEpWrite(const PktData_t *d, const uint64_t addr, const uint32_t le
     {
         msi_mark_n++;
     }
+    // TL.MSI-64: with a Message Upper Address, the whole address (6.1.4, 2.2.4.1)
+    if (msi_addr_set && (msi_addr >> 32) && addr != msi_addr && (uint32_t)addr == (uint32_t)msi_addr)
+    {
+        Check(R_MSI_64, false, "an MSI to 0x%llx, the Message Address 0x%llx: its upper 32 bits dropped", (unsigned long long)addr,
+              (unsigned long long)msi_addr);
+    }
     if (!msi_addr_set || addr != msi_addr)
     {
         return;
+    }
+    if (msi_addr >> 32)
+    {
+        Check(R_MSI_64, TLP_HDR_4DW(d), "an MSI to 0x%llx with a 3 DW header", (unsigned long long)addr);
     }
     msi_seen++;
     uint32_t got = H(d, hdr) | (H(d, hdr + 1) << 8) | (H(d, hdr + 2) << 16) | (H(d, hdr + 3) << 24);
@@ -1449,6 +1525,15 @@ static void CfgBarSize(const int k, const uint32_t v)
     {
         uint32_t type = (v >> 1) & 3, m = v & ~0xfu;
         ok = v == 0 || ((type == 0 || type == 2) && (Contig(m) || (type == 2 && m == 0)));
+        // CFG.BAR-PF: a PCI Express Endpoint's prefetchable BAR is 64-bit
+        // (7.5.2.1); a Legacy Endpoint's need not be
+        int  pc     = PcieCapDw();
+        bool legacy = pc >= 0 && cfg_seen[pc] && ((cfg_first[pc] >> 20) & 0xf) == 1;
+        if (v)
+        {
+            Check(R_CFG_BAR_PF, !(v & 8) || type == 2 || legacy, "BAR at %03xh reads 0x%08x after all ones: prefetchable, %s",
+                  k * 4, v, type == 0 ? "32-bit" : "type 01b");
+        }
     }
     Check(R_CFG_BAR, ok, "BAR at %03xh reads 0x%08x after all ones", k * 4, v);
 }
@@ -1513,6 +1598,26 @@ static void ErrMsgSeen(const uint32_t code)
           err_msg_name[em], err_en_may & 0xf, (err_en_may & EN_SERR) != 0);
     err_msg_last[em] = Now();
     err_pend[em]     = false;
+    if (em == EM_NF && cto_arm && cto_n && !cto_seen)
+    {
+        cto_nf = true;                          // TL.CPL-TO: its Completion Timeout reported
+        CtoSeen("ERR_NONFATAL");
+    }
+}
+
+// TL.CPL-TO: the first sign of the endpoint's Completion Timeout for the
+// request the RC dropped first: not before 50 us after it (less the link's
+// round trip: its timer starts at transmission), and by 50 ms (2.8), plus the
+// time its report takes
+static void CtoSeen(const char *how)
+{
+    cto_seen   = Now();
+    uint64_t t = cto_seen - cto_t0;
+    VPrint("===> Checker: Completion Timeout: %s %.1f us after the request the RC never completed\n", how, t / 1000.0);
+    Check(R_CPL_TO, t + CHK_LINK_RT_NS >= CHK_CTO_MIN_NS, "%s %.3f us after the request the RC never completed: its Completion "
+          "Timeout under 50 us", how, t / 1000.0);
+    Check(R_CPL_TO, t <= CHK_CTO_MAX_NS + CHK_CTO_SLACK_NS, "%s %.3f us after the request the RC never completed: its Completion "
+          "Timeout over 50 ms", how, t / 1000.0);
 }
 
 // The enables in a Device Control (dc) or Command DW value
@@ -1570,6 +1675,10 @@ static void CfgWritten(const Req &r)
     {
         err_en_may  = (err_en_may & ~ErrEnMask(k)) | ErrEnBits(k, r.wdata);
         err_en_sure = (err_en_sure & ~ErrEnMask(k)) | ErrEnBits(k, r.wdata);
+    }
+    if (pc >= 0 && k == pc + 2 && (r.be & 2))
+    {
+        ext_tag_en = (r.wdata >> 8) & 1;        // TL.REQ-TAG: Extended Tag Field Enable
     }
     // PM.L1-ENTRY: PowerState (PMCSR 1:0)
     int pm = PmCapDw();
@@ -1633,6 +1742,12 @@ static void CfgRead(const int k, const uint32_t v)
     }
     if (pc >= 0 && k == pc + 2)
     {
+        ext_tag_en = (v >> 8) & 1;              // TL.REQ-TAG
+        if (cto_arm && cto_n && !cto_seen && (v & 0x00020000))
+        {
+            cto_nf = true;                      // TL.CPL-TO: Non-Fatal Error Detected
+            CtoSeen("Device Status Non-Fatal Error Detected");
+        }
         // Device Status by Figure 6-2 (6.2.5), no AER. An Unsupported Request:
         // UR Detected and Non-Fatal Error Detected; but a non-posted one's with
         // Role-Based Error Reporting is Advisory (6.2.3.2.4.1): no severity bit,
@@ -1748,7 +1863,7 @@ static void CfgReport(void)
     if (cfg_seen[0x0d])
     {
         uint32_t ptr = cfg_first[0x0d] & 0xff;
-        bool     pm = false, pcie = false, ok = true, ended = false, unread = false;
+        bool     pm = false, pcie = false, ok = true, ended = false, unread = false, msi = false, msix = false;
         for (int n = 0; n <= 48; n++)           // 48 capabilities fill 40h-FFh; the 49th pointer must be 0
         {
             if (ptr == 0)
@@ -1768,12 +1883,22 @@ static void CfgReport(void)
             }
             pm   |= (cfg_first[ptr / 4] & 0xff) == 0x01;
             pcie |= (cfg_first[ptr / 4] & 0xff) == 0x10;
+            msi  |= (cfg_first[ptr / 4] & 0xff) == 0x05;
+            msix |= (cfg_first[ptr / 4] & 0xff) == 0x11;
             ptr   = (cfg_first[ptr / 4] >> 8) & 0xff;
         }
         if (!unread)
         {
             Check(R_CFG_CAPS, ok && ended && pm && pcie, "capability chain: %s at %02xh, PM %s, PCIe %s",
                   !ok ? "bad pointer" : ended ? "ends" : "loops", ptr, pm ? "found" : "missing", pcie ? "found" : "missing");
+        }
+        // TL.MSI-64: a Function that interrupts implements MSI or MSI-X (6.1.4):
+        // an Interrupt Pin (7.5.1.6), an INTx Message, an MSI seen
+        uint32_t pin = cfg_seen[0x0f] ? (cfg_first[0x0f] >> 8) & 0xff : 0;
+        if (!unread && ok && ended && (pin || intx_seen || msi_seen))
+        {
+            Check(R_MSI_64, msi || msix, "the Function interrupts (Interrupt Pin %u, INTx Messages %s, MSIs %u): no MSI or MSI-X "
+                  "Capability", pin, intx_seen ? "seen" : "none", msi_seen);
         }
     }
 
@@ -1789,6 +1914,24 @@ static void CfgReport(void)
                               (cfg_first[p + 1] & 7) <= 5 && ((cfg_first[p + 1] >> 15) & 1),
               "PCIe Capabilities 0x%04x (version %u, type %u), Device Capabilities 0x%08x (Role-Based Error Reporting %u)",
               caps, ver, type, cfg_first[p + 1], (cfg_first[p + 1] >> 15) & 1);
+    }
+    // TL.CPL-TO: Device Capabilities 2 and Device Control 2 (version 2 on):
+    // Completion Timeout Disable Supported, which an Endpoint that issues
+    // requests must have (7.8.15; judged for one that sent a non-posted
+    // request); Device Control 2's Completion Timeout Value and Disable 0 after
+    // reset (7.8.16): the default range, 50 us to 50 ms, which TL.CPL-TO judges
+    if (p >= 0 && ((cfg_first[p] >> 16) & 0xf) >= 2)
+    {
+        if (cfg_seen[p + 9] && ep_np)
+        {
+            Check(R_CPL_TO, (cfg_first[p + 9] >> 4) & 1, "Device Capabilities 2 0x%08x: Completion Timeout Disable Supported 0, "
+                  "and the endpoint sent %u non-posted request(s)", cfg_first[p + 9], ep_np);
+        }
+        if (cfg_seen[p + 10])
+        {
+            Check(R_CPL_TO, !(cfg_first[p + 10] & 0x1f), "Device Control 2 0x%04x at its first read: Completion Timeout Value "
+                  "%u, Disable %u (0 after reset)", cfg_first[p + 10] & 0xffff, cfg_first[p + 10] & 0xf, (cfg_first[p + 10] >> 4) & 1);
+        }
     }
     if (p >= 0 && cfg_seen[p + 3])
     {
@@ -1818,6 +1961,15 @@ static void CfgReport(void)
                              !(cfg_first[m + 1] & 3),
               "Message Control 0x%04x (Multiple Message Capable %u, Enable %u, Multiple Message Enable %u), "
               "Message Address 0x%08x", ctl, (ctl >> 1) & 7, ctl & 1, (ctl >> 4) & 7, cfg_first[m + 1]);
+    }
+    // TL.MSI-64: a PCI Express Endpoint's MSI Capability supports a 64-bit
+    // Message Address (6.1.4, 7.7); a Legacy Endpoint may have the 32-bit one
+    if (m >= 0 && p >= 0)
+    {
+        uint32_t ctl    = cfg_first[m] >> 16;
+        bool     legacy = ((cfg_first[p] >> 20) & 0xf) == 1;
+        Check(R_MSI_64, ((ctl >> 7) & 1) || legacy, "Message Control 0x%04x: 64 bit Address Capable 0 (a PCI Express Endpoint)",
+              ctl);
     }
 
     // The extended capability chain from 100h
@@ -2424,6 +2576,12 @@ static void TxPkt(const pPkt_t pkt)
     {
         uint32_t bc = ((H(d, 6) & 0xf) << 8) | H(d, 7);
         ep_np_done += !(H(d, 0) & TL_TYPE_WRITE) || (bc ? bc : 4096) <= Len(d) * 4;
+        // TL.REQ-TAG: its tag free again after its last Completion (its bytes
+        // from the Lower Address on are all that is left)
+        if (!(H(d, 0) & TL_TYPE_WRITE) || (bc ? bc : 4096) <= Len(d) * 4 - (H(d, 11) & 3))
+        {
+            ep_req[H(d, 10)].live = false;
+        }
         // TL.CPL-RX: what the endpoint's next Status read must show (7.5.1.2)
         uint32_t st = H(d, 6) >> 5;
         bool     ep = (H(d, 0) & TL_TYPE_WRITE) && (H(d, 2) & 0x40);
@@ -3325,7 +3483,9 @@ static void ChkLinkDown(const int node, void *usrptr)
         req_stale[tag] = req[tag].live;
         req[tag].live  = false;
         ur_next[tag]   = 0;
+        ep_req[tag].live = false;               // ... the endpoint's too (TL.REQ-TAG)
     }
+    ext_tag_en = false;
     mal_tag = -1;
     mal_pme = false;
     mem.clear();
@@ -3894,6 +4054,68 @@ void ChkCompliance(const bool on)
 void ChkRsvdRx(const bool ok, const char *what)
 {
     Check(R_TL_RSVD_RX, ok, "%s", what);
+}
+
+void ChkBeRx(const bool ok, const char *what)
+{
+    Check(R_BE_RX, ok, "%s", what);
+}
+
+void ChkMsi64(const bool got, const uint64_t addr)
+{
+    Check(R_MSI_64, got, "no MSI to the Message Address 0x%llx (Message Upper Address set) after its doorbell",
+          (unsigned long long)addr);
+}
+
+void ChkCplLost(const int tag)
+{
+    cpl_lost_open = true;                       // its Completion Timeout (Non-Fatal) may come any time
+    EpReq &e      = ep_req[tag & 0xff];
+    e.lost        = true;                       // TL.REQ-TAG: its tag free once it may have timed out
+    if (cto_arm && !cto_n++)
+    {
+        cto_t0   = e.live ? e.sent : Now();     // TL.CPL-TO: timed from the first one dropped
+        cto_addr = e.addr;
+    }
+}
+
+void ChkCtoArm(const bool on)
+{
+    if (on)
+    {
+        cto_arm   = true;
+        cto_n     = 0;
+        cto_seen  = 0;
+        cto_nf    = cto_retry = false;
+        return;
+    }
+    if (cto_arm && cto_n && !cto_seen)
+    {
+        if (Now() >= cto_t0 + CHK_CTO_MAX_NS + CHK_CTO_SLACK_NS)
+        {
+            Check(R_CPL_TO, false, "no sign of a Completion Timeout %.3f ms after the request the RC never completed (%u dropped): "
+                  "no Device Status Non-Fatal, no ERR_NONFATAL, not sent again", (Now() - cto_t0) / 1e6, cto_n);
+        }
+        else
+        {
+            VPrint("===> Checker: Completion Timeout: the window closed %.1f us after the request, before 50 ms: not judged\n",
+                   (Now() - cto_t0) / 1000.0);
+        }
+    }
+    else if (cto_arm && cto_n)
+    {
+        // Non-Fatal; Advisory only for a request it sends again, with
+        // Role-Based Error Reporting (6.2.3.2.4.4)
+        Check(R_CPL_TO, cto_nf || (cto_retry && EpRber()), "its Completion Timeout not reported: no Device Status Non-Fatal, no "
+              "ERR_NONFATAL (Advisory only for a request sent again, with Role-Based Error Reporting)");
+    }
+    cto_arm = false;
+}
+
+bool ChkCtoSeen(uint64_t *t0)
+{
+    *t0 = cto_n ? cto_t0 : 0;
+    return cto_seen != 0;
 }
 
 void ChkAckRsvd(void)
