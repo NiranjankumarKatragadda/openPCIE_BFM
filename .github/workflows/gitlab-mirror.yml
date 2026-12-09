@@ -2,16 +2,19 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 #
-# Mirror every push to GitLab: all branches and tags, plain (non-force) pushes.
+# Mirror main and the tags to GitLab, plain (non-force) pushes. Other branches
+# (PR branches, often rebased) are not mirrored.
 # Needs the repo secret GITLAB_MIRROR_SSH_KEY: the private half of a GitLab
 # deploy key with write access that may push to the protected main branch.
-# Without the secret the job does nothing. A branch deleted on GitHub stays on
-# GitLab, and a diverged GitLab branch fails the job instead of being overwritten.
+# Without the secret the job does nothing. A diverged GitLab main fails the job
+# instead of being overwritten.
 
 name: Mirror to GitLab
 
 on:
   push:
+    branches: [main]
+    tags: ['*']
   workflow_dispatch:
 
 permissions:
@@ -46,6 +49,5 @@ jobs:
           chmod 600 ~/.ssh/gitlab_mirror
           echo "gitlab.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAfuCHKVTjquxvt6CM6tdG4SLp1Btn/nOeHHE5UOzRdf" > ~/.ssh/known_hosts
           export GIT_SSH_COMMAND="ssh -i ~/.ssh/gitlab_mirror -o IdentitiesOnly=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o StrictHostKeyChecking=yes"
-          specs=$(git for-each-ref --format='%(refname):refs/heads/%(refname:strip=3)' refs/remotes/origin | grep -vE '/HEAD$|^refs/remotes/origin/gitlab-mr/')
-          git push "$GITLAB_URL" $specs
+          git push "$GITLAB_URL" refs/remotes/origin/main:refs/heads/main
           git push "$GITLAB_URL" --tags
