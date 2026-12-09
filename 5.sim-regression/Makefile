@@ -78,6 +78,9 @@
 # 1.upstream/patches/vproc-coroutine.patch.
 # =============================================================================
 
+COCOTB ?= 0
+export COCOTB
+
 SIM    ?= verilator
 WRAP   ?= n
 LANES  ?= 1
@@ -432,6 +435,7 @@ regression:
 
 help:
 	@sed -n '/^# openPCIE_BFM/,/^# ====/p' Makefile
+
 
 .PHONY: cocotb
 cocotb:

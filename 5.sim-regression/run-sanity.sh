@@ -43,22 +43,40 @@ printf '%-16s %4d s  %-36s %s\n' race-detect 0 "janushdl --race-detect" "${r:-no
 # Cocotb + cocotbext-pcie on openCologne-PCIE's RTL: OC_RTL, else the checkout
 # this BFM is a submodule of (5.sim/vip/openPCIE_BFM), else ~/openCologne-PCIE.
 # Skipped without cocotb-config or any of them; an OC_RTL given but missing fails
-oc_given=${OC_RTL:+1}
-OC_RTL=${OC_RTL:-$(cd ../../../.. && pwd)}
-[ -n "$oc_given" ] || [ -f "$OC_RTL/2.rtl/pcie_top.filelist" ] || OC_RTL=$HOME/openCologne-PCIE
-if [ -n "$oc_given" ] && [ ! -d "$OC_RTL" ]; then
-    fails=$((fails + 1))
-    printf '%-16s %4d s  %-36s %s\n' cocotb 0 "cocotb (OC_RTL)" "FAIL: no $OC_RTL"
-elif command -v cocotb-config >/dev/null 2>&1 && [ -d "$OC_RTL" ]; then
-    t0=$SECONDS
-    make --no-print-directory cocotb OC_RTL="$OC_RTL" > $LOG/cocotb.log 2>&1 && ok=1 || ok=0
-    if [ $ok -eq 0 ]; then
+if [ -n "${DUT_FILELIST:-}" ]; then
+    if command -v cocotb-config >/dev/null 2>&1; then
+        t0=$SECONDS
+        make --no-print-directory cocotb DUT_FILELIST="$DUT_FILELIST" ${DUT_WRAPPER+DUT_WRAPPER="$DUT_WRAPPER"} ${TOPLEVEL+TOPLEVEL="$TOPLEVEL"} > $LOG/cocotb.log 2>&1 && ok=1 || ok=0
+        if [ $ok -eq 0 ]; then
+            fails=$((fails + 1))
+        fi
+        r=$(grep -aoE 'TESTS=[0-9]+ PASS=[0-9]+ FAIL=[0-9]+ SKIP=[0-9]+' $LOG/cocotb.log | paste -sd ';' - | sed 's/;/; /g')
+        printf '%-16s %4d s  %-36s %s\n' cocotb $((SECONDS - t0)) "cocotb (DUT_FILELIST)" "${r:-no TESTS= line, see $LOG/cocotb.log}"
+    else
         fails=$((fails + 1))
+        printf '%-16s %4d s  %-36s %s\n' cocotb 0 "cocotb (DUT_FILELIST)" "FAIL: no cocotb-config"
     fi
-    r=$(grep -aoE 'TESTS=[0-9]+ PASS=[0-9]+ FAIL=[0-9]+ SKIP=[0-9]+' $LOG/cocotb.log | paste -sd ';' - | sed 's/;/; /g')
-    printf '%-16s %4d s  %-36s %s\n' cocotb $((SECONDS - t0)) "cocotb (OC_RTL)" "${r:-no TESTS= line, see $LOG/cocotb.log}"
 else
-    echo "cocotb: SKIPPED (no cocotb-config, or no openCologne-PCIE: set OC_RTL)"
+    oc_given=${OC_RTL:+1}
+    OC_RTL=${OC_RTL:-$(cd ../../../.. && pwd)}
+    [ -n "$oc_given" ] || [ -f "$OC_RTL/2.rtl/pcie_top.filelist" ] || OC_RTL=$HOME/openCologne-PCIE
+    if [ -n "$oc_given" ] && [ ! -d "$OC_RTL" ]; then
+        fails=$((fails + 1))
+        printf '%-16s %4d s  %-36s %s\n' cocotb 0 "cocotb (OC_RTL)" "FAIL: no $OC_RTL"
+    elif command -v cocotb-config >/dev/null 2>&1 && [ -d "$OC_RTL" ]; then
+        t0=$SECONDS
+        make --no-print-directory cocotb OC_RTL="$OC_RTL" > $LOG/cocotb.log 2>&1 && ok=1 || ok=0
+        if [ $ok -eq 0 ]; then
+            fails=$((fails + 1))
+        fi
+        r=$(grep -aoE 'TESTS=[0-9]+ PASS=[0-9]+ FAIL=[0-9]+ SKIP=[0-9]+' $LOG/cocotb.log | paste -sd ';' - | sed 's/;/; /g')
+        printf '%-16s %4d s  %-36s %s\n' cocotb $((SECONDS - t0)) "cocotb (OC_RTL)" "${r:-no TESTS= line, see $LOG/cocotb.log}"
+    elif [ "${COCOTB:-0}" = "1" ]; then
+        fails=$((fails + 1))
+        printf '%-16s %4d s  %-36s %s\n' cocotb 0 "cocotb (COCOTB=1)" "FAIL: no cocotb-config or openCologne-PCIE (set OC_RTL)"
+    else
+        echo "cocotb: SKIPPED (no cocotb-config, or no openCologne-PCIE: set OC_RTL)"
+    fi
 fi
 
 echo "sanity: $fails failed"
