@@ -294,6 +294,7 @@ enum
     S_DISABLE, S_HOT_RESET, S_LOOPBACK, S_COMPLIANCE, S_REENUM, S_D3_L1, S_L1_EXIT, S_L23, S_TX_L0S, S_DEV_NUM,
     S_RSVD_TLP, S_RSVD_ACK, S_MSG_TC,
     S_ZERO_LEN, S_BE_NC, S_CPL_TO, S_MSI_64,
+    S_CPL_PASS, S_MRRS, S_PERST, S_NOISE,
     S_NUM
 };
 
@@ -324,6 +325,8 @@ static const char *stim_name[S_NUM] =
     "requests with reserved bits set", "Acks with reserved bits set", "PM/Error Messages on TC 1-7 (Malformed)",
     "zero-length reads and writes", "non-contiguous Byte Enables", "the endpoint's requests never completed",
     "MSIs to a 64-bit Message Address",
+    "reads behind the endpoint's writes (D2a)", "the endpoint's reads, MRRS 128 or 256", "PERST# (Fundamental Reset)",
+    "line noise, each way (NOISE=US)",
 };
 
 static unsigned stim[S_NUM];
@@ -475,6 +478,13 @@ static void CtoIn(const pPkt_t pkt)
 
 static void VUserInput_2(pPkt_t pkt, int status, void* usrptr)
 {
+    // a packet the Data Link Layer dropped (a bad LCRC, a length its framing
+    // does not match: line noise, Noise()), nullified: not the endpoint's TLP
+    if (status & (PKT_STATUS_BAD_LCRC | PKT_STATUS_NULLIFIED))
+    {
+        DISCARD_PACKET(pkt);
+        return;
+    }
     if (pkt->seq != DLLP_SEQ_ID && (cplrx_on || cto_drop) && ((GET_TLP_TYPE(pkt->data) & TLP_TYPE_MASK) & 0x1e) != 0x0a &&
         ((GET_TLP_TYPE(pkt->data) & TLP_TYPE_MASK) & 0x38) != 0x30)
     {
@@ -1866,6 +1876,32 @@ static void Faults(pcieModelClass *pcie)
 }
 
 #ifdef EP_LINK_COUNTERS
+// What the checker had seen when Noise() cleared the endpoint's link counters
+static ChkLinkCnt lc_base = {0, 0, 0, 0};
+
+// Clears the endpoint's link counters (the Vendor-Specific Capability) after
+// the line noise; LinkCounters() then counts from here
+static void LinkCountersClear(pcieModelClass *pcie)
+{
+    uint32_t ptr = CfgSweepRd(pcie, 0x34) & 0xfc;
+    for (int n = 0; n < 48 && ptr >= 0x40; n++)
+    {
+        uint32_t cap = CfgSweepRd(pcie, ptr);
+        if ((cap & 0xffff00ff) == 0x01100009)
+        {
+            for (int i = 0; i < 12; i += 4)
+            {
+                CfgSweepWr(pcie, ptr + 4 + i, 0);
+            }
+            lc_base = ChkLinkCounts();
+            return;
+        }
+        ptr = (cap >> 8) & 0xfc;
+    }
+}
+#endif
+
+#ifdef EP_LINK_COUNTERS
 //-------------------------------------------------------------
 // LinkCounters()
 //
@@ -1896,6 +1932,7 @@ static void LinkCounters(pcieModelClass *pcie)
     LinkIdle(4 * RplSym(), rc_node);            // the last Acks, and a replay due
 
     uint32_t c[12];
+    ChkLinkCnt base = lc_base;                  // what the line noise made: Noise() cleared them after it
     for (int i = 0; i < 12; i += 4)
     {
         uint32_t v = CfgSweepRd(pcie, ptr + 4 + i);
@@ -1905,8 +1942,13 @@ static void LinkCounters(pcieModelClass *pcie)
         }
     }
 
-    // What must be there: exact, or at least that many
+    // What must be there: exact, or at least that many; since Noise() cleared
+    // them (lc_base: what the checker had seen by then)
     ChkLinkCnt s = ChkLinkCounts();
+    s.recoveries  -= base.recoveries;
+    s.ep_naks     -= base.ep_naks;
+    s.rc_naks     -= base.rc_naks;
+    s.ep_timeouts -= base.ep_timeouts;
     const struct { const char *name; unsigned want; bool exact; } k[12] =
     {
         {"L0 exits",               s.recoveries,                     true},
@@ -2406,6 +2448,197 @@ static void CplTimeout(pcieModelClass *pcie)
         Request(pcie, TL_MRD32, (uint32_t)bar_base[0], 0, &v, 0, "a read after the endpoint's Completion Timeout");
     }
     CfgSweepWr(pcie, CFG_COMMAND, cmd);
+}
+
+//-------------------------------------------------------------
+// CplPass()
+//
+// The tester (not A7RC=1), an endpoint with ep_dma.h's program (one that
+// writes nothing within 20 us of the kick is left out; LitePCIe's DMA:
+// LitePcie()): on EP_PASS_KICK it writes EP_PASS_N blocks to the RC's memory
+// and counts each in BAR0 + EP_PASS_COUNT once its write is queued. The RC
+// holds its UpdateFCs for 10 us, so the writes wait for credits, and reads the
+// count all along: a read Completion must not pass the posted writes before it
+// (2.4.1, Table 2-34 D2a), so every block a Completion counts is in the RC's
+// memory when it arrives (TL.CPL-PASS), as a driver's flush read relies on
+//-------------------------------------------------------------
+
+static PktData_t PassByte(const unsigned b, const unsigned i)
+{
+    return (PktData_t)((b * 29 + i * 13 + 7) & 0xff);
+}
+
+// The blocks 0 to n-1 in the RC's memory
+static bool PassIn(pcieModelClass *pcie, const unsigned n)
+{
+    for (unsigned b = 0; b < n && b < EP_PASS_N; b++)
+    {
+        for (unsigned i = 0; i < EP_PASS_BYTES; i++)
+        {
+            if ((pcie->readRamByte(EP_PASS_BASE + b * EP_PASS_BYTES + i) & 0xff) != PassByte(b, i))
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static void CplPass(pcieModelClass *pcie)
+{
+    if (EP_SCRATCH_BYTES < EP_PASS_COUNT + 4 || !bar_size[0])
+    {
+        return;
+    }
+    for (unsigned b = 0; b < EP_PASS_N; b++)
+    {
+        for (unsigned i = 0; i < EP_PASS_BYTES; i++)
+        {
+            pcie->writeRamByte(EP_PASS_BASE + b * EP_PASS_BYTES + i, ~PassByte(b, i) & 0xff);
+        }
+    }
+    const uint32_t il   = CfgSweepRd(pcie, 0x3c);
+    const uint32_t cmd  = CfgSweepRd(pcie, CFG_COMMAND) & 0xffff;
+    const uint32_t cnt  = (uint32_t)bar_base[0] + EP_PASS_COUNT;
+    const int      tick = (GetLinkSpeed(rc_node) == 2) ? 2 : 4;
+    CfgSweepWr(pcie, CFG_COMMAND, cmd | 0x6);   // Memory Space and Bus Master Enable
+    ChkVolatile(cnt, 4);                        // the endpoint's own count, not memory (TL.ORDER)
+    PktData_t zero[4] = {0, 0, 0, 0};
+    pcie->memWrite(cnt, zero, 4, 0, FW_REQUESTER_ID, SEND);
+    unsigned reqs0, left;
+    ChkEpDma(&reqs0, &left);
+    FaultMark("the endpoint writes blocks, the RC reads their count all along: no Completion before its writes");
+    HoldFc(10000 / tick, rc_node);
+    CfgSweepWr(pcie, 0x3c, (il & ~0xffu) | EP_PASS_KICK);
+    unsigned c = 0, reads = 0, bad = 0;
+    uint64_t t0 = GetLinkTimeNs(rc_node);
+    while (c < EP_PASS_N && GetLinkTimeNs(rc_node) < t0 + 300000)
+    {
+        int tag = NewTag();
+        pcie->memRead(cnt, 4, tag, FW_REQUESTER_ID, SEND);
+        if (WaitForCpl(tag, 4, "the count of the endpoint's writes") != CPL_SUCCESS)
+        {
+            break;
+        }
+        c = ((unsigned)cpl_data[0] << 24) | ((unsigned)cpl_data[1] << 16) | ((unsigned)cpl_data[2] << 8) | cpl_data[3];
+        bool ok = c <= EP_PASS_N && PassIn(pcie, c);
+        reads++;
+        if (!ok && bad++ < 4)
+        {
+            VPrint("===> RC model: a read Completion counts %u block(s) written, not all in memory\n", c);
+        }
+        char what[128];
+        snprintf(what, sizeof what, "a read's Completion counts %u block(s) of the endpoint's writes, before they are all in memory", c);
+        if (c)                                  // 0: nothing to judge yet
+        {
+            ChkCplPass(ok, what);
+        }
+        unsigned reqs;
+        ChkEpDma(&reqs, &left);
+        if (reqs == reqs0 && GetLinkTimeNs(rc_node) > t0 + 20000)
+        {
+            break;                              // it writes nothing on the kick
+        }
+        LinkIdle(Rand(40), rc_node);
+    }
+    CfgSweepWr(pcie, 0x3c, il);
+    CfgSweepWr(pcie, CFG_COMMAND, cmd);
+    if (!reads || (c == 0 && GetLinkTimeNs(rc_node) > t0 + 20000))
+    {
+        VPrint("===> RC model: the endpoint wrote nothing on EP_PASS_KICK: its read ordering not tried\n");
+        return;
+    }
+    VPrint("===> RC model: %u reads of the count behind the endpoint's writes, %u blocks, %u too early\n", reads, c, bad);
+    if (c != EP_PASS_N)
+    {
+        VPrint("**** ERROR: RC model: the endpoint's count stopped at %u of %u blocks\n", c, EP_PASS_N);
+        errors++;
+    }
+    stim[S_CPL_PASS] += reads;
+}
+
+//-------------------------------------------------------------
+// Mrrs()
+//
+// The tester (not A7RC=1): Device Control (7.8.4) written as a driver does.
+// Enable Relaxed Ordering and Enable No Snoop written 1 and read back
+// (CFG.DEV-CTL: their default is 1, or hardwired 0). Then Max_Read_Request_
+// Size 128 and 256 bytes, each with the endpoint's reads: ep_dma.h's program
+// (EP_MRRS_KICK: EP_MRRS_BYTES read from the RC's memory, written back;
+// one that reads nothing within 20 us is left out; LitePCIe's DMA: its
+// Reader, LitePcie()). Every MRd at most the size set (TL.LENGTH); the data
+// written back. Then Device Control as before (MRRS 512 bytes)
+//-------------------------------------------------------------
+
+#define MRRS_WAIT_NS          200000
+
+static PktData_t MrrsByte(const unsigned f, const unsigned i)
+{
+    return (PktData_t)((f * 101 + i * 7 + 3) & 0xff);
+}
+
+static void Mrrs(pcieModelClass *pcie)
+{
+    const int ds = DevCtlDw(pcie);
+    if (!ds)
+    {
+        return;
+    }
+    const uint32_t dc = CfgSweepRd(pcie, ds) & 0xffff;
+    CfgSweepWr(pcie, ds, dc | 0x0810);          // Enable Relaxed Ordering, Enable No Snoop
+    CfgSweepRd(pcie, ds);                       // CFG.DEV-CTL: 1, or 0 if it read 0 at reset
+    CfgSweepWr(pcie, ds, dc);
+#ifndef EP_LITEPCIE_CSR
+    const uint32_t il  = CfgSweepRd(pcie, 0x3c);
+    const uint32_t cmd = CfgSweepRd(pcie, CFG_COMMAND) & 0xffff;
+    CfgSweepWr(pcie, CFG_COMMAND, cmd | 0x6);
+    for (unsigned f = 0; f < 2; f++)
+    {
+        unsigned mrrs = 128u << f;
+        for (unsigned i = 0; i < EP_MRRS_BYTES; i++)
+        {
+            pcie->writeRamByte(EP_MRRS_BASE + i, MrrsByte(f, i));
+            pcie->writeRamByte(EP_MRRS_ECHO + i, ~MrrsByte(f, i) & 0xff);
+        }
+        CfgSweepWr(pcie, ds, (dc & ~0x7000u) | (f << 12));
+        char what[96];
+        snprintf(what, sizeof what, "Max_Read_Request_Size %u bytes: the endpoint reads %u bytes", mrrs, EP_MRRS_BYTES);
+        FaultMark(what);
+        unsigned reqs0, reqs, left;
+        ChkEpDma(&reqs0, &left);
+        CfgSweepWr(pcie, 0x3c, (il & ~0xffu) | EP_MRRS_KICK);
+        uint64_t t0   = GetLinkTimeNs(rc_node);
+        bool     back = false;
+        while (!back && GetLinkTimeNs(rc_node) < t0 + MRRS_WAIT_NS)
+        {
+            LinkIdle(100, rc_node);
+            ChkEpDma(&reqs, &left);
+            if (reqs == reqs0 && GetLinkTimeNs(rc_node) > t0 + 20000)
+            {
+                break;
+            }
+            back = true;
+            for (unsigned i = 0; back && i < EP_MRRS_BYTES; i++)
+            {
+                back = (pcie->readRamByte(EP_MRRS_ECHO + i) & 0xff) == MrrsByte(f, i);
+            }
+        }
+        CfgSweepWr(pcie, 0x3c, il);
+        if (reqs == reqs0)
+        {
+            VPrint("===> RC model: the endpoint read nothing on EP_MRRS_KICK: Max_Read_Request_Size not tried\n");
+            break;
+        }
+        if (!back)
+        {
+            VPrint("**** ERROR: RC model: %s: the data not written back within %u us\n", what, MRRS_WAIT_NS / 1000);
+            errors++;
+        }
+        stim[S_MRRS]++;
+    }
+    CfgSweepWr(pcie, CFG_COMMAND, cmd);
+#endif
+    CfgSweepWr(pcie, ds, dc);                   // Max_Read_Request_Size as before: 512 bytes
 }
 
 //-------------------------------------------------------------
@@ -3145,16 +3378,34 @@ static void LitePcie(pcieModelClass *pcie)
     VPrint("===> LitePCIe: MPS %u, MRRS %u bytes\n", mps, mrrs);
     LpWr(pcie, LP_DMA0 + LP_DMA_LOOPBACK, 1);
 
-    // ---- Prog mode: the MSI after its data ----
+    // ---- Prog mode: the MSI after its data; the loop status behind it ----
+    // The RC holds its UpdateFCs for 10 us, so the Writer's MemWr wait for
+    // credits; the RC reads the Writer's loop status all along: its Completion
+    // must not pass the MemWr before it (2.4.1, D2a), so the buffers it counts
+    // are in memory as it arrives (TL.CPL-PASS)
     LpFill(pcie, 0);
     LpWr(pcie, LP_MSI_ENABLE, 1u << LP_WRITER_IRQ);
+    HoldFc(10000 / ((GetLinkSpeed(rc_node) == 2) ? 2 : 4), rc_node);
     LpStart(pcie, LP_DMA_WRITER, lp_rx_base, false, true);
     LpStart(pcie, LP_DMA_READER, lp_tx_base, false, false);
-    unsigned msis = 0, seen = ChkMsiSeen(), done = 0, w_cnt = 0;
+    unsigned msis = 0, seen = ChkMsiSeen(), done = 0, w_cnt = 0, pass_rd = 0, pass_cnt = 0;
     uint64_t t0 = GetLinkTimeNs(rc_node);
     while (w_cnt < lp_bufs && GetLinkTimeNs(rc_node) < t0 + lp_wait)
     {
         LinkIdle(10, rc_node);
+        if (pass_cnt < lp_bufs)
+        {
+            pass_cnt = LpProgCount(LpRd(pcie, LP_DMA0 + LP_DMA_WRITER + LP_DMA_LOOP_STATUS));
+            unsigned in = LpRxDone(pcie, 0);
+            char     what[128];
+            snprintf(what, sizeof what, "the LitePCIe Writer's loop status counts %u buffer(s), %u in memory at its Completion",
+                     pass_cnt, in);
+            if (pass_cnt)                       // 0: nothing to judge yet
+            {
+                ChkCplPass(in >= ((pass_cnt < lp_bufs) ? pass_cnt : lp_bufs), what);
+                pass_rd++;
+            }
+        }
         if (ChkMsiSeen() == seen + msis)
         {
             continue;
@@ -3193,7 +3444,9 @@ static void LitePcie(pcieModelClass *pcie)
         VPrint("**** ERROR: RC model: LitePCIe Prog mode: %u MSI(s), 1 to %u expected\n", msis, lp_bufs / lp_per_irq);
         errors++;
     }
-    VPrint("===> LitePCIe: Prog mode, %u buffers of %u bytes, %u MSI(s)\n", lp_bufs, lp_bytes, msis);
+    VPrint("===> LitePCIe: Prog mode, %u buffers of %u bytes, %u MSI(s); %u loop status reads behind the Writer\n", lp_bufs,
+           lp_bytes, msis, pass_rd);
+    stim[S_CPL_PASS] += pass_rd;
     LpStop(pcie, LP_DMA_WRITER);
     LpStop(pcie, LP_DMA_READER);
     stim[S_LITEPCIE] += lp_bufs;
@@ -3203,6 +3456,37 @@ static void LitePcie(pcieModelClass *pcie)
     lp_seq0 += 0x40000000u;                 // other data than the pass before
     stim[S_LITEPCIE] += LpLoop(pcie, lp_wait, RETRAIN_DMA_COUNT);
     LpCplTimeout(pcie, lp_wait);            // make CPL_TO=1
+
+    // ---- Max_Read_Request_Size 128 and 256 bytes (7.8.4): the PHY's register
+    // follows Device Control, the Reader's MRd keep to it (TL.LENGTH); a table
+    // through Reader, loopback and Writer, checked ----
+    for (unsigned f = 0; pc >= 0x40 && f < 2; f++)
+    {
+        uint32_t m = 128u << f;
+        CfgSweepWr(pcie, pc + 8, (dc & 0x8fffu) | (f << 12));
+        Check("LitePCIe max_request_size after Device Control's MRRS", LpRd(pcie, LP_PHY_MAX_REQUEST), m);
+        char what[96];
+        snprintf(what, sizeof what, "Max_Read_Request_Size %u bytes: the LitePCIe Reader in Prog mode, %u buffers", m, lp_bufs);
+        FaultMark(what);
+        LpFill(pcie, 0);
+        LpStart(pcie, LP_DMA_WRITER, lp_rx_base, false, false);
+        LpStart(pcie, LP_DMA_READER, lp_tx_base, false, false);
+        unsigned w  = 0;
+        uint64_t t1 = GetLinkTimeNs(rc_node);
+        while (w < lp_bufs && GetLinkTimeNs(rc_node) < t1 + lp_wait)
+        {
+            LinkIdle(100, rc_node);
+            w = LpProgCount(LpRd(pcie, LP_DMA0 + LP_DMA_WRITER + LP_DMA_LOOP_STATUS));
+        }
+        Check(m == 128 ? "LitePCIe with MRRS 128: RX buffers" : "LitePCIe with MRRS 256: RX buffers", LpRxDone(pcie, 0), lp_bufs);
+        LpStop(pcie, LP_DMA_WRITER);
+        LpStop(pcie, LP_DMA_READER);
+        stim[S_MRRS]++;
+    }
+    if (pc >= 0x40)
+    {
+        CfgSweepWr(pcie, pc + 8, dc & 0xffffu);    // Max_Read_Request_Size back to 512 bytes
+    }
 
     LpWr(pcie, LP_DMA0 + LP_DMA_LOOPBACK, 0);
     CfgSweepWr(pcie, ptr, ctl & ~0x00710000u);    // MSI Enable off
@@ -3600,6 +3884,113 @@ static void NoSkp(pcieModelClass *pcie)
         pcie->memRead(bar_base[0] + 0x10, 4, tags[i], FW_REQUESTER_ID, SEND);
     }
     WaitTags(tags, 2, "the Recovery without SKP Ordered Sets");
+}
+
+//-------------------------------------------------------------
+// Noise()
+//
+// make NOISE=US (A7RC_NOISE, read at run time; off by default): noise on the
+// line, random symbols in place of the line's for US microseconds (SetLineNoise(),
+// pcie.c: on the serial line any 10-bit code), at a random moment with reads
+// outstanding. Towards the endpoint, the RC's reads sent in it: it loses
+// symbol lock and must recover (4.2.4.6); the reads it never got the RC
+// replays until REPLAY_NUM rolls over and the RC retrains, which the
+// endpoint must follow into Recovery (3.5.2.1, 4.2.6.5). Towards the RC,
+// reads outstanding and more sent in it: the endpoint's Completions are lost,
+// it replays them, and retrains on its own rollover. The link back
+// in L0 within 1 ms of the noise's end, LinkUp held, every read completed
+// with its data (PL.NOISE; TL.ORDER the data); the link rules (PL., DL., FC.)
+// not judged from the noise on until the link is quiet again (ChkNoise()).
+// 20 us is past four replay timers at Gen1: make NOISE=20
+//-------------------------------------------------------------
+
+#define NOISE_READS           4             // 2 before the noise, 2 in it
+#define NOISE_WAIT_NS         2000000
+
+static void Noise(pcieModelClass *pcie)
+{
+    const char *env = getenv("A7RC_NOISE");
+    const int   us  = (env && *env) ? (int)strtol(env, NULL, 10) : 0;
+    if (us <= 0 || !bar_size[0])
+    {
+        return;
+    }
+    for (int dir = 0; dir < 2; dir++)
+    {
+        // First the error Messages owed (TL.ERR-MSG): a long Recovery would hold them past their limit
+        uint64_t from_ns = GetLinkTimeNs(rc_node);
+        while (ChkErrMsgPending() && GetLinkTimeNs(rc_node) < from_ns + 145000)
+        {
+            LinkIdle(1, rc_node);
+        }
+        char what[128];
+        snprintf(what, sizeof what, "line noise towards the %s for %d us, %d reads outstanding or sent in it", dir ? "RC" : "endpoint", us,
+                 NOISE_READS);
+        int      tags[NOISE_READS];
+        uint32_t d = 0x4e510000u | (dir << 8);
+        for (int i = 0; i < NOISE_READS; i++)
+        {
+            PktData_t w[4] = {(PktData_t)(d >> 24), (PktData_t)((d >> 16) & 0xff), (PktData_t)((d >> 8) & 0xff), (PktData_t)i};
+            pcie->memWrite(bar_base[0] + 0x10 + 4 * (i & 3), w, 4, 0, FW_REQUESTER_ID, SEND);
+        }
+        // towards the RC: reads outstanding as it starts, at a random moment
+        // (their Completions on the wire, queued or not yet due); towards the
+        // endpoint: all in it, so that the RC replays them, not the endpoint
+        const int before = dir ? NOISE_READS / 2 : 0;
+        LinkIdle(dir ? 0 : 4 * RplSym() + a7rc_ack_ticks, rc_node);
+        for (int i = 0; i < before; i++)
+        {
+            tags[i] = FreeTag();
+            pcie->memRead(bar_base[0] + 0x10 + 4 * (i & 3), 4, tags[i], FW_REQUESTER_ID, SEND);
+        }
+        LinkIdle(Rand(400) + 1, rc_node);
+        FaultMark(what);
+        uint32_t downs = GetLinkDowns(rc_node);
+        int      sym   = us * ((GetLinkSpeed(rc_node) == 2) ? 500 : 250);
+        uint64_t end   = GetLinkTimeNs(rc_node) + (uint64_t)us * 1000;
+        ChkNoise(true, end);
+        SetLineNoise(dir ? 0 : sym, dir ? sym : 0, (uint32_t)Rand(0x7fffffff) + 1, rc_node);
+        LinkIdle(Rand(sym / 4) + 1, rc_node);
+        for (int i = before; i < NOISE_READS; i++)
+        {
+            tags[i] = FreeTag();
+            pcie->memRead(bar_base[0] + 0x10 + 4 * (i & 3), 4, tags[i], FW_REQUESTER_ID, SEND);
+            LinkIdle(Rand(100) + 1, rc_node);
+        }
+        while (GetLineNoise(rc_node) > 0 && GetLinkTimeNs(rc_node) < end + NOISE_WAIT_NS)
+        {
+            LinkIdle(1, rc_node);
+        }
+        // every read completed, the link back in L0
+        auto     live = [&]() { int k = 0; for (int i = 0; i < NOISE_READS; i++) { k += ChkTagLive(tags[i]); } return k; };
+        uint64_t t1   = GetLinkTimeNs(rc_node);
+        while (live() && GetLinkTimeNs(rc_node) < t1 + NOISE_WAIT_NS)
+        {
+            LinkIdle(1, rc_node);
+        }
+        LinkIdle(4 * RplSym() + a7rc_ack_ticks, rc_node);   // replays and Acks done: the link quiet
+        int  left = live();
+        bool up   = GetLinkDowns(rc_node) == downs;
+        ChkNoise(false, 0);
+        char res[160];
+        snprintf(res, sizeof res, "after %s: %d read(s) not completed in %.1f ms, LinkUp %s", what, left,
+                 NOISE_WAIT_NS / 1e6, up ? "held" : "lost");
+        ChkNoiseResult(!left && up, res);
+#ifdef EP_LINK_COUNTERS
+        // what the noise made in the endpoint's link counters is not the RC's
+        // faults: cleared, and LinkCounters() counts from here
+        LinkCountersClear(pcie);
+#endif
+        VPrint("===> RC model: %s: the link back in L0 %.1f us after it, LinkUp %s, %d read(s) not completed\n", what,
+               (GetLtssmL0Ns(rc_node) > end) ? (GetLtssmL0Ns(rc_node) - end) / 1000.0 : 0.0, up ? "held" : "lost", left);
+        if (left)
+        {
+            CplLost(what, true);
+        }
+        stim[S_NOISE]++;
+    }
+    uint32_t v;
+    Request(pcie, TL_MRD32, bar_base[0] + 0x10, 0, &v, 0, "a read after the line noise");
 }
 
 //-------------------------------------------------------------
@@ -4641,6 +5032,44 @@ static void Compliance(pcieModelClass *pcie)
     stim[S_COMPLIANCE]++;
     Reenumerate(pcie, "Polling.Compliance");
 }
+
+//-------------------------------------------------------------
+// Perst()
+//
+// The tester: a second Fundamental Reset in the run (4.2.4.7.1, 6.6.1), as a
+// host's slot power or reset control gives it: after traffic, the RC asserts
+// PERST# for PERST_US (PerstLink(); the CEM's T_PERST is 100 us at least),
+// its own LinkUp 0, electrically idle; then releases it and trains from
+// Detect. The endpoint sends nothing meanwhile, then its first ordered set is
+// a TS1 of Polling at 2.5 GT/s (PL.PERST); its Data Link Layer and Function
+// start over (DL.DOWN, FC.INIT-ORDER, CFG.RESET, CFG.DEV-CTL); enumerated
+// again, a write and a read. Off with A7RC_PERST=0 (make PERST=0); another
+// project's run has it only with A7RC_PERST=1
+//-------------------------------------------------------------
+
+#define PERST_US              100
+
+static void Perst(pcieModelClass *pcie)
+{
+    if (!StageOn("A7RC_PERST", "PERST# (a Fundamental Reset)", "PERST=1"))
+    {
+        return;
+    }
+    uint32_t v;
+    Request(pcie, TL_MRD32, bar_base[0] + 0x10, 0, &v, 0, "a read before PERST#");
+    FaultMark("the RC asserts PERST#: a Fundamental Reset of the endpoint, trained and enumerated again");
+    uint32_t downs = GetLinkDowns(rc_node);
+    ChkPerst();
+    PerstLink(PERST_US, rc_node);
+    LinkIdle(1, rc_node);                       // Detect, training, flow control
+    stim[S_PERST]++;
+    if (GetLinkDowns(rc_node) == downs)
+    {
+        VPrint("**** ERROR: RC model: LinkUp never went 0 with PERST#\n");
+        errors++;
+    }
+    Reenumerate(pcie, "PERST#");
+}
 #endif
 
 //-------------------------------------------------------------
@@ -4905,6 +5334,7 @@ extern "C" void VUserMain2(int node)
             Stream(pcie);
             ByteEnables(pcie);               // zero-length and non-contiguous Byte Enables
 #ifndef HM_PROBE                         // make HM_PROBE=1 RC=model: the endpoint puts the faults
+            Noise(pcie);                     // make NOISE=US; off by default; before the faults, the error Messages off
             Unsupported(pcie);
             Messages(pcie);
             UrState(pcie);
@@ -4915,6 +5345,10 @@ extern "C" void VUserMain2(int node)
 #endif
             CplRx(pcie);                     // only with an endpoint that reads on EP_CPL_KICK (ep_dma.h)
             CplTimeout(pcie);                // ... and on EP_CTO_KICK
+#ifndef EP_LITEPCIE_CSR                  // LitePCIe's DMA: in LitePcie()
+            CplPass(pcie);                   // ... and writes on EP_PASS_KICK: reads behind its writes (D2a)
+#endif
+            Mrrs(pcie);                      // Max_Read_Request_Size 128, 256; Device Control written
 #ifndef A7RC_NO_MSI                      // another project's endpoint without the MSI doorbell
             Msi(pcie);
 #endif
@@ -4938,6 +5372,7 @@ extern "C" void VUserMain2(int node)
             LinkReset(pcie, true);           // Hot Reset (make HOT_RESET=0 leaves it out)
             LoopbackStage(pcie);             // the RC as loopback master
             Compliance(pcie);                // make COMPLIANCE=1; off by default
+            Perst(pcie);                     // PERST# (make PERST=0 leaves it out)
             Malformed(pcie);                 // late: the credits are not judged after some
             Overflow(pcie);                // last: the credits are not defined after it
 #endif

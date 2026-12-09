@@ -76,6 +76,10 @@ module tb #(
   bit rc_serclk, rc_clk, ep_serclk, ep_clk;
   bit nreset;     // PERST#: the RC model
   bit ep_nreset;  // the endpoint, a little later
+  logic rc_perst_n;  // PERST# from the RC model (its PERST_N register): a Fundamental Reset in the run
+  logic ep_rst_n;    // the endpoint's reset: both
+
+  assign ep_rst_n = ep_nreset & rc_perst_n;
 
   tb_ser_clocks #(.PPM(0.0))      u_rc_clk (.serclk(rc_serclk), .clk(rc_clk));
   tb_ser_clocks #(.PPM(PPM))      u_ep_clk (.serclk(ep_serclk), .clk(ep_clk));
@@ -135,6 +139,7 @@ module tb #(
       .notReset  (nreset),
       .ClkOut    (),
       .SerClkOut (),
+      .PerstN    (rc_perst_n),
       .LinkIn0   (rc_in[0]),   .LinkIn1   (rc_in[1]),   .LinkIn2   (rc_in[2]),   .LinkIn3   (rc_in[3]),
       .LinkIn4   (rc_in[4]),   .LinkIn5   (rc_in[5]),   .LinkIn6   (rc_in[6]),   .LinkIn7   (rc_in[7]),
       .LinkIn8   (rc_in[8]),   .LinkIn9   (rc_in[9]),   .LinkIn10  (rc_in[10]),  .LinkIn11  (rc_in[11]),
@@ -155,9 +160,10 @@ module tb #(
   ) u_ep (
       .Clk       (ep_clk),
       .SerClk    (ep_serclk),
-      .notReset  (ep_nreset),
+      .notReset  (ep_rst_n),
       .ClkOut    (),
       .SerClkOut (),
+      .PerstN    (),
       .LinkIn0   (ep_in[0]),   .LinkIn1   (ep_in[1]),   .LinkIn2   (ep_in[2]),   .LinkIn3   (ep_in[3]),
       .LinkIn4   (ep_in[4]),   .LinkIn5   (ep_in[5]),   .LinkIn6   (ep_in[6]),   .LinkIn7   (ep_in[7]),
       .LinkIn8   (ep_in[8]),   .LinkIn9   (ep_in[9]),   .LinkIn10  (ep_in[10]),  .LinkIn11  (ep_in[11]),

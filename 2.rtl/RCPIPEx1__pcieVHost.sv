@@ -58,6 +58,7 @@ module RCPIPEx1__pcieVHost
 ) (
     input  logic                     pclk,
     input  logic                     nreset,
+    output logic                     PerstN,   // PERST# to the slot (the model's PERST_N register)
     // the link, one symbol per element (PIPEx1__pcieVHost)
     input  vh_rx_sym_t [DataWidth/8-1:0] Rx,
     output vh_sym_t    [DataWidth/8-1:0] Tx,

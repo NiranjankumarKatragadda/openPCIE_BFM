@@ -25,7 +25,9 @@ Usage: mutants.py [--jobs N] [--out DIR] [--ep FILE] [--need NAME=ARGS]...
            of Idle data shows: at 8, as in openCologne-PCIE, one pass of the
            model's loop already sends more than 16), hot-reset, loopback,
            compliance (the Hot Reset, Loopback, Polling.Compliance stages run:
-           HOT_RESET=1, LOOPBACK=1, COMPLIANCE=1; the first two by default here). A mutant whose need is
+           HOT_RESET=1, LOOPBACK=1, COMPLIANCE=1; the first two by default here),
+           perst (the PERST# stage runs: PERST=1, by default here), noise
+           (the line noise stage runs: NOISE=20 GEN=1). A mutant whose need is
            not given is not applicable here (n/a)
 
 Each mutant has a profile (lite or full, 3.sw/a7rc/README.md): full where its
@@ -332,6 +334,34 @@ MUTANTS = [
     ('cfg-bar-pf', 'CFG.BAR-PF', None, 'lite', [
         ('ep', r'type0\.type0_struct\.bar\[0\] += 0x00000000;', 'type0.type0_struct.bar[0] = 0x00000008; /* MUTANT: prefetchable, 32-bit */',
          'replace')]),
+    # The endpoint's writes (ep_dma.h, EP_PASS_KICK): a block counted before its
+    # write is queued, so a read of the count passes it (D2a)
+    ('tl-cpl-pass', 'TL.CPL-PASS', None, 'lite', [
+        ('dma', re.escape('pcie->writeRamWord(bar0 + EP_PASS_COUNT, b + 1);'),
+         'pcie->writeRamWord(bar0 + EP_PASS_COUNT, (b + 2 > EP_PASS_N) ? EP_PASS_N : b + 2);   /* MUTANT: counted before its write */',
+         'replace')]),
+    # Device Control: Max_Read_Request_Size 1024 bytes at reset; its reads
+    # (ep_dma.h, EP_MRRS_KICK) ignore Max_Read_Request_Size
+    ('cfg-dev-ctl', 'CFG.DEV-CTL', None, 'lite', [
+        ('ep', re.escape('pcie_caps.pcie_caps_struct.device_control = 0x2810;'),
+         'pcie_caps.pcie_caps_struct.device_control = 0x3810; /* MUTANT: MRRS 1024 at reset */', 'replace')]),
+    ('tl-mrrs', 'TL.LENGTH', None, 'lite', [
+        ('dma', re.escape('uint32_t mrrs = 128u << (((dc >> 12) & 7) > 5 ? 5 : ((dc >> 12) & 7));'),
+         'uint32_t mrrs = 512;   /* MUTANT: Max_Read_Request_Size ignored */', 'replace')]),
+    # PERST# ignored: the endpoint model's LTSSM and Data Link Layer go on
+    # through it (its PIPE wrapper is reset, the line idle), in L0 after it
+    ('pl-perst', 'PL.PERST', 'perst', 'lite', [
+        ('ltssm', re.escape('return (rst & 1) || fell;'), 'return node != 1 && ((rst & 1) || fell);   /* MUTANT: PERST# ignored */',
+         'replace')]),
+    # An endpoint that never goes to Recovery: not on its partner's TS1/TS2
+    # in L0, not on its own REPLAY_NUM rollover (make NOISE=20 GEN=1: the
+    # tester's line noise; GEN=1, as the change to Gen2 needs a Recovery)
+    ('pl-noise', 'PL.NOISE', 'noise', 'lite', [
+        ('ltssm', re.escape('            if (!ts1_count[0] && !ts2_count[0])\n            {\n                n = (left'),
+         '            if (node == 1 || (!ts1_count[0] && !ts2_count[0]))   /* MUTANT: no Recovery on TS1 */\n            {\n'
+         '                n = (left', 'replace'),
+        ('ltssm', re.escape('void RetrainLink(const int node)\n{\n    ltssm_retrain_req[node] = true;'),
+         'void RetrainLink(const int node)\n{\n    ltssm_retrain_req[node] = node != 1;   /* MUTANT: no retraining */', 'replace')]),
 ]
 
 

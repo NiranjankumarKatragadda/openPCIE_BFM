@@ -1,6 +1,6 @@
 --- a/src/codec.h
 +++ b/src/codec.h
-@@ -105,6 +105,17 @@
+@@ -105,6 +105,20 @@
  
      bool     ts_active;
      int     last_lane0_sym;
@@ -15,10 +15,13 @@
 +    bool     tx_bad_disp_sent;
 +    bool     tx_bad_code;       // FAULT_TX_BAD_CODE: the next symbol goes as BAD_CODE10
 +    bool     tx_bad_code_sent;
++    int      tx_noise;          // openPCIE: SetLineNoise(): symbol times of random symbols still to send ...
++    int      rx_noise;          // ... and to take in place of what comes
++    uint32_t noise_rng;         // ... their generator (xorshift32)
  } CodecState_t, *pCodecState_t;
  
  // -------------------------------------------------------------------------
-@@ -113,6 +124,12 @@
+@@ -113,6 +127,14 @@
  
  extern unsigned int Encode    (const int      data, const int no_scramble, const int no_8b10b,  const int lane, const int linkwidth, const int node);
  extern unsigned int Decode    (const int      data, const int no_scramble, const int no_8b10b,  const int lane, const int linkwidth, const int node);
@@ -27,13 +30,15 @@
 +extern bool         TxBadDisparitySent(const int node);                     // ... one went out (and clears that)
 +extern void         SetTxBadCode      (const bool on, const int node);      // openPCIE: FAULT_TX_BAD_CODE armed for the next symbol
 +extern bool         TxBadCodeSent     (const int node);                     // ... it went out (and clears that)
++extern void         SetCodecNoise     (const int tx_sym, const int rx_sym, const uint32_t seed, const int node);   // openPCIE: SetLineNoise()
++extern int          GetCodecNoise     (const int node);
 +extern void         SwapLaneDisparity (const int linkwidth, const int node);   // openPCIE: lane reversal
  extern uint32_t     PciCrc    (const uint32_t Data, const uint32_t CrcIn,  const uint32_t Bits, const uint32_t poly, const uint32_t crcsize);
  extern void         InitCodec (const int node);
  
 --- a/src/codec.c
 +++ b/src/codec.c
-@@ -188,11 +188,79 @@
+@@ -188,11 +188,117 @@
  //
  // -------------------------------------------------------------------------
  
@@ -108,6 +113,44 @@
 +    return code3 << 6 | code5;
 +}
 +
++// openPCIE: line noise (SetLineNoise(), pcie.c), each way for so many symbol
++// times: random symbols in place of the line's. On the serial line any 10-bit
++// code (most are code or disparity errors; a comma may land anywhere); at the
++// PIPE, as a PHY passes it on: a data byte, one in 16 a K code
++static const int noise_k[] = {COM, STP, SDP, END, EDB, PAD, SKP, FTS, IDL, 0x19c, 0x1dc};
++
++static uint32_t NoiseNext(const int node)
++{
++    uint32_t x = this->noise_rng ? this->noise_rng : 0x9e3779b9u;
++    x ^= x << 13;
++    x ^= x >> 17;
++    x ^= x << 5;
++    this->noise_rng = x;
++    return x;
++}
++
++static unsigned int NoiseSym(const int no_8b10b, const int node)
++{
++    uint32_t r = NoiseNext(node);
++    if (!no_8b10b)
++    {
++        return (r >> 8) & 0x3ff;
++    }
++    return ((r & 0xf) == 0) ? (unsigned int)noise_k[(r >> 4) % (sizeof noise_k / sizeof noise_k[0])] : (r >> 8) & 0xff;
++}
++
++void SetCodecNoise (const int tx_sym, const int rx_sym, const uint32_t seed, const int node)
++{
++    this->tx_noise  = tx_sym;
++    this->rx_noise  = rx_sym;
++    this->noise_rng = seed ? seed : 0x9e3779b9u;
++}
++
++int GetCodecNoise (const int node)
++{
++    return this->tx_noise + this->rx_noise;
++}
++
 +unsigned int Encode (const int data, const int no_scramble, const int no_8b10b, const int lane, const int linkwidth, const int node)
 +{
 +    unsigned int code, c;
@@ -115,7 +158,7 @@
      if (!no_scramble && data <= 0xff)
      {
          c = data ^ Bitrev8[(this->elfsr & 0xff00) >> 8];
-@@ -209,59 +277,37 @@
+@@ -209,65 +315,53 @@
  
      if (!no_8b10b)
      {
@@ -124,9 +167,7 @@
 -        {
 -            // Pick 5 bit table based on running disparity
 -            tbl5 = (this->rd[lane] == -1) ? NegTable5 : PosTable5;
-+        int nrd;
-+        code = Code10(c, this->rd[lane], &nrd);
- 
+-
 -            // 3 bit table based in the disparity of the 5 bit table and current
 -            // running disparity. If total Positive, choose NegTable3 else PosTable3.
 -            tbl3 = (tbl5[c & 0x1f].disparity == (this->rd[lane] == 1 ? 0 : 2)) ? NegTable3 : PosTable3;
@@ -134,7 +175,9 @@
 -            // Extract codes
 -            code5 = tbl5[c & 0x1f].code;
 -            code3 = tbl3[c >> 5].code ;
--
++        int nrd;
++        code = Code10(c, this->rd[lane], &nrd);
+ 
 -            // Bit reverse 3b/4b code to avoid a run of 5 bits
 -            if (((code5 & 0x30) == 0x30 && (code3 & 0x7) == 0x7) || ((code5 & 0x30) == 0x0 && (code3 & 0x7) == 0x0))
 +        // openPCIE: FAULT_TX_BAD_DISP: a data byte from the column of the
@@ -200,10 +243,27 @@
      }
      else
      {
-@@ -278,9 +324,61 @@
+         code = c;
+     }
+ 
++    // openPCIE: line noise (SetLineNoise()): a random symbol goes in its place
++    if (this->tx_noise > 0)
++    {
++        code = NoiseSym(no_8b10b, node);
++        if (lane == (linkwidth-1))
++        {
++            this->tx_noise--;
++        }
++    }
++
+     return code;
+ }
+ 
+@@ -278,9 +372,71 @@
  //
  // -------------------------------------------------------------------------
  
+-unsigned int Decode (const int data, const int no_scramble, const int no_8b10b, const int lane, const int linkwidth, const int node)
 +// openPCIE: on a lane reversal, each lane's running disparity stays with its
 +// physical line (SetLaneReverse() in pcie.c); the scrambler is one for all
 +// lanes
@@ -249,20 +309,30 @@
 +}
 +
 +bool TxBadCodeSent (const int node)
-+{
+ {
 +    bool sent = this->tx_bad_code_sent;
 +    this->tx_bad_code_sent = false;
 +    return sent;
 +}
 +
- unsigned int Decode (const int data, const int no_scramble, const int no_8b10b, const int lane, const int linkwidth, const int node)
- {
++unsigned int Decode (const int data_in, const int no_scramble, const int no_8b10b, const int lane, const int linkwidth, const int node)
++{
++    // openPCIE: line noise (SetLineNoise()): a random symbol in place of what came
++    int data = data_in;
++    if (this->rx_noise > 0)
++    {
++        data = (int)NoiseSym(no_8b10b, node);
++        if (lane == (linkwidth-1))
++        {
++            this->rx_noise--;
++        }
++    }
      int Raw, Control;
 +    bool code_err = false;   // openPCIE: the code is in no column
  
      if (!no_8b10b)
      {
-@@ -333,11 +431,42 @@
+@@ -333,11 +489,42 @@
          Control = (Data5to2and) || (Data5to2nor) || (ThreeZeros && !Data4 && Data5 && Data9to7and) || (ThreeOnes && Data4 && !Data5 & Data9to7nor);
  
          Raw = (Control << 8) | (Hibits << 5) | LowBits;
@@ -306,7 +376,7 @@
      }
  
      // Scrambling
-@@ -412,7 +541,13 @@
+@@ -412,7 +599,16 @@
      for (idx = 0; idx < MAX_LINK_WIDTH; idx++)
      {
          this->rd[idx]    = 1;
@@ -317,6 +387,9 @@
 +    this->tx_bad_disp_sent = false;
 +    this->tx_bad_code      = false;
 +    this->tx_bad_code_sent = false;
++    this->tx_noise         = 0;
++    this->rx_noise         = 0;
++    this->noise_rng        = 0;
  
      this->elfsr = DEFAULTLFSRVALUE;
      this->dlfsr = DEFAULTLFSRVALUE;
@@ -418,7 +491,7 @@
  EXTERN uint32_t   GetCycleCount           (const int node);
  EXTERN void       ConfigurePcie           (const config_t type, const int value, const int node);
  
-@@ -569,6 +637,29 @@
+@@ -569,6 +637,31 @@
  EXTERN void       PcieSeed                (const uint32_t seed, const int node);
  EXTERN void       SetTxEnabled            (const int      node);
  EXTERN void       SetTxDisabled           (const int      node);
@@ -436,6 +509,8 @@
 +EXTERN void       SetTsShort              (const int      every, const int n, const int node);   // openPCIE: every 'every'th TS sent 15 symbols long, n times
 +EXTERN void       GetTsShort              (uint32_t *cut, uint32_t *run8, const int node);       // openPCIE: ... when the last cut one went, and its 8th whole one after (GetCycleCount())
 +EXTERN void       SendDuplicate           (const int      node);
++EXTERN void       SetLineNoise            (const int tx_sym, const int rx_sym, const uint32_t seed, const int node);   // openPCIE: random symbols on the line, so many symbol times each way
++EXTERN int        GetLineNoise            (const int      node);   // openPCIE: noise symbol times still to go, both ways
 +EXTERN uint32_t   GetCompleterId          (const int      node);
 +// openPCIE: LinkUp lost (3.2.1): the Data Link Layer to DL_Inactive, its retry
 +// buffer, queue, sequence numbers and flow control reset; InitFc() again
@@ -1455,7 +1530,7 @@
              CheckFree(this->nak_to_send_p->data);
              CheckFree(this->nak_to_send_p);
          }
-@@ -1571,7 +2047,62 @@
+@@ -1571,7 +2047,81 @@
      packet->Retry = 0;
      packet->ByteCount = 8;
  
@@ -1494,9 +1569,28 @@
 +        {
 +            pred = q;
 +        }
++        // openPCIE: behind the UpdateFCs already put in front of nxt, as in
++        // the branch above: in front of them the newest went first, and a
++        // credit limit moved back (2.6.1.2; the RC model's UpdateFC-P 261,
++        // 264, 262, with the least credits and its Acks on the wire)
++        pPkt_t at = NULL;
++        while (q != NULL && (at ? at->NextPkt : nxt) != NULL && (at ? at->NextPkt : nxt)->data != NULL &&
++               (at ? at->NextPkt : nxt)->data[0] == SDP && ((at ? at->NextPkt : nxt)->data[1] & 0xc0) == 0x80)
++        {
++            at = at ? at->NextPkt : nxt;
++        }
 +        if (q == NULL)
 +        {
 +            AddPktToQueue(this, packet);        // not in the list: as upstream
++        }
++        else if (at != NULL)
++        {
++            packet->NextPkt = at->NextPkt;
++            at->NextPkt     = packet;
++            if (this->end_p == at)
++            {
++                this->end_p = packet;
++            }
 +        }
 +        else
 +        {
@@ -1519,7 +1613,7 @@
  
      if (!queue)
      {
-@@ -1624,7 +2155,33 @@
+@@ -1624,7 +2174,33 @@
      packet->Retry = 0;
      packet->ByteCount = 8;
  
@@ -1554,7 +1648,7 @@
  
      if (!queue)
      {
-@@ -1700,7 +2257,7 @@
+@@ -1700,7 +2276,7 @@
      int lanes, sequence;
      int old_draining_state = this->draining_queue;
      uint32_t  LinkIn  [MAX_LINK_WIDTH];
@@ -1563,7 +1657,7 @@
  
      if (node < 0 || node > VP_MAX_NODES)
      {
-@@ -1726,15 +2283,19 @@
+@@ -1726,15 +2302,19 @@
          this->SkipScheduled -= this->SkipScheduled ? 1 : 0;
      }
  
@@ -1585,7 +1679,7 @@
                                      lanes, this->LinkWidth, node), lanes != this->LinkWidth-1, node);
  
              // When the last OS symbol is being output, display the OS
-@@ -1744,7 +2305,7 @@
+@@ -1744,7 +2324,7 @@
                      DispRaw(this, LinkOut[sequence], false);
              }
  
@@ -1594,7 +1688,7 @@
              {
                  DispOS(this, Type, NULL, lanes, false, node);
              }
-@@ -1811,10 +2372,22 @@
+@@ -1811,10 +2391,22 @@
          VWrite(PVH_FATAL, 0, 0, node);
      }
  
@@ -1618,7 +1712,7 @@
      {
          for (unsigned lanes = 0; lanes < (this->LinkWidth); lanes++)
          {
-@@ -1836,7 +2409,9 @@
+@@ -1836,7 +2428,9 @@
              }
              else if (sequence == TS_DATA_RATE_SEQ)
              {
@@ -1629,7 +1723,7 @@
              }
              else if (sequence == TS_CONTROL_SEQ)
              {
-@@ -1847,13 +2422,13 @@
+@@ -1847,13 +2441,13 @@
                  LinkOut[sequence][lanes] = identifier;
              }
  
@@ -1645,7 +1739,7 @@
                      DispRaw(this, LinkOut[seq], false);
              }
  
-@@ -1869,6 +2444,25 @@
+@@ -1869,6 +2463,25 @@
      }
  
      this->draining_queue = old_draining_state;
@@ -1671,7 +1765,7 @@
  }
  
  void SendTs (const int identifier, const int lane_num, const int link_num, const int n_fts, const int control, const bool is_gen2, const int node)
-@@ -2050,6 +2644,55 @@
+@@ -2050,6 +2663,55 @@
  }
  
  // -------------------------------------------------------------------------
@@ -1727,7 +1821,7 @@
  // ResetEventCount()
  //
  // Clear count for each lane for give OS/TS type. Returns
-@@ -2103,6 +2746,13 @@
+@@ -2103,6 +2765,13 @@
              this->linkevent.Ts2Count[i] = 0;
          }
      }
@@ -1741,7 +1835,7 @@
      else
      {
          VPrint("ResetEventCount: %s***Error --- invalid type (%d) at node %d%s\n", fmterrstr, type, node, fmtnormstr);
-@@ -2149,6 +2799,10 @@
+@@ -2149,6 +2818,10 @@
      {
          ptr = this->linkevent.Ts2Count;
      }
@@ -1752,7 +1846,7 @@
      else
      {
          VPrint("ReadEventCount: %s***Error --- invalid type (%d) at node %d%s\n", fmterrstr, type, node, fmtnormstr);
-@@ -2491,6 +3145,37 @@
+@@ -2491,6 +3164,37 @@
  }
  
  // -------------------------------------------------------------------------
@@ -1790,7 +1884,7 @@
  // SetTxDisabled()
  //
  // -------------------------------------------------------------------------
-@@ -2511,6 +3196,435 @@
+@@ -2511,6 +3215,456 @@
  }
  
  // -------------------------------------------------------------------------
@@ -1908,6 +2002,27 @@
 +{
 +    *cut  = this->ts_short_tick;
 +    *run8 = this->ts_run8_tick;
++}
++
++// -------------------------------------------------------------------------
++// SetLineNoise() / GetLineNoise()
++//
++// openPCIE: noise on the line, for a model testing its partner's recovery
++// from lost symbol lock (4.2.4.6): random symbols go out in place of the next
++// 'tx_sym' symbol times (codec.c's Encode(): the scrambler and running
++// disparity go on below them), and come in place of the next 'rx_sym' the
++// receiver takes (Decode()), from 'seed'. GetLineNoise(): symbol times still to
++// go, both ways
++// -------------------------------------------------------------------------
++
++void SetLineNoise (const int tx_sym, const int rx_sym, const uint32_t seed, const int node)
++{
++    SetCodecNoise(tx_sym, rx_sym, seed, node);
++}
++
++int GetLineNoise (const int node)
++{
++    return GetCodecNoise(node);
 +}
 +
 +// -------------------------------------------------------------------------
@@ -2431,7 +2546,7 @@
          uint32_t tl_fmt      = (tl_word0 >> 29) & 0x3;
 --- a/src/ltssm.h
 +++ b/src/ltssm.h
-@@ -75,6 +75,49 @@
+@@ -75,6 +75,52 @@
  // Link initialisation
  EXTERN void InitLink             (const int linkwidth,         const int node);
  EXTERN void InitLinkGen          (const int linkwidth,         const int gen,   const int node);
@@ -2470,6 +2585,9 @@
 +EXTERN void LinkEnterL2          (const int node);   // ... L2/L3 Ready (4.2.6.8): until the partner leaves it (or RetrainLink(), a Root Port)
 +EXTERN void LinkTxL0s            (const int ticks,             const int node);   // Tx_L0s for 'ticks' (4.2.6.6.2): EIOS, idle, N_FTS FTS, SKP
 +EXTERN void SetLtssmDetectHold   (const int us,                const int node);   // the next Detect electrically idle for so long first
++EXTERN void PerstLink            (const int us,                const int node);   // a Root Port's PERST#: LinkUp 0, PERST_N 0 for so long, then trained from Detect
++EXTERN bool GetLtssmPerst        (const int node);   // ... PERST# asserted now
++EXTERN uint64_t GetLtssmPerstNs  (const int node);   // ... released then (GetLinkTimeNs(); 0: never)
 +EXTERN uint32_t GetLtssmLoopbackTs(const int node);  // loopback master: TS1s sent in Loopback.Active (N_FTS 1, 2, ...)
 +EXTERN uint64_t GetLtssmComplianceNs(const int node);   // its last Polling.Compliance began (GetLinkTimeNs()), 0: none
 +
@@ -4474,12 +4592,13 @@
  
  //-------------------------------------------------------------
  // PcieVhost
-@@ -43,14 +40,15 @@
+@@ -43,14 +40,16 @@
  (
    input             Clk,
    input             notReset,
 -  output reg        Gen2ClkSel,
 +  output bit        Gen2ClkSel,
++  output bit        PerstN,             // openPCIE: PERST# a Root Port drives to the slot (PERST_N register)
  
    output            ClkOut,
  
@@ -4495,7 +4614,7 @@
  
    input       [9:0] LinkIn0,   LinkIn1,   LinkIn2,   LinkIn3,
    input       [9:0] LinkIn4,   LinkIn5,   LinkIn6,   LinkIn7,
-@@ -64,41 +62,38 @@
+@@ -64,41 +63,38 @@
    // Transaction taps (openPCIE): each TLP this node sends (Tx) or
    // receives (Rx), one DW per ClkOut with start/end flags, byte 0 in
    // [31:24]; each DLLP as one word. They follow the link, a few clocks late.
@@ -4563,7 +4682,7 @@
  
  // VP Interface wires
  wire  [31:0] Addr;
-@@ -116,7 +111,7 @@
+@@ -116,7 +112,7 @@
  wire   [9:0] In [0:15];
  
  wire clk_main;
@@ -4572,7 +4691,7 @@
  
  // --------------------------------
  // Internal clocks
-@@ -130,9 +125,14 @@
+@@ -130,9 +126,14 @@
    else
    begin
      // When using a GEN2 clock, create a half speed clock
@@ -4589,7 +4708,7 @@
      end
  
      // Clock MUX to select between GEN1 and GEN2 clock sources
-@@ -156,14 +156,7 @@
+@@ -156,14 +157,7 @@
             .Addr           (Addr),
             .WE             (WE),
             .RD             (RD),
@@ -4604,7 +4723,7 @@
             .DataOut        (DataOut),
             .DataIn         (DataIn),
             .WRAck          (WRAck),
-@@ -178,18 +171,8 @@
+@@ -178,18 +172,8 @@
  // Combinatorial logic
  // --------------------------------
  
@@ -4625,7 +4744,7 @@
  
  
  // --------------------------------
-@@ -200,109 +183,123 @@
+@@ -200,109 +184,134 @@
  begin
      for (i = 0; i < 16; i = i + 1)
      begin
@@ -4649,6 +4768,7 @@
 -    {TlpRxData,  TlpRxSop, TlpRxEop, TlpRxValid} = 35'h0;
 -    {DllpTxData, DllpTxValid}                    = 33'h0;
 -    {DllpRxData, DllpRxValid}                    = 33'h0;
++    PerstN                 = 1'b1;
  end
  
  // --------------------------------
@@ -4676,11 +4796,21 @@
  
 -// Transaction taps: one queued entry per clock, per stream
 -always @(posedge clk_main)
++// openPCIE: notReset's falls, counted (RESET_STATE bits 15:1): a reset in the
++// run shows to the C model even where its clock stops in reset (Gen2Clk = 1
++// at 2.5 GT/s), so it never ran while RESET_STATE bit 0 was set
++bit [14:0] ResetCount;
++
++always @(negedge notReset)
+ begin
++    ResetCount             <= ResetCount + 15'd1;
++end
++
 +// Transaction taps: one queued entry per clock, per stream. openPCIE: plain
 +// always, reset on notReset: the queues are popped here and pushed by VProc,
 +// which always_ff forbids (one process per variable)
 +always @(posedge clk_main or negedge notReset)
- begin
++begin
 +    if (notReset == 1'b0)
 +    begin
 +        {TlpTxData,  TlpTxSop, TlpTxEop, TlpTxValid} <= '0;
@@ -4772,7 +4902,8 @@
 -        `RESET_STATE:
 +        RESET_STATE:
          begin
-             DataIn     = {15'h0000, ~notReset};
+-            DataIn     = {15'h0000, ~notReset};
++            DataIn     = {ResetCount, ~notReset};
          end
  
 -        `LINK_STATE:
@@ -4791,16 +4922,28 @@
          begin
              if (WE === 1'b1)
              begin
-@@ -311,7 +308,7 @@
+@@ -311,7 +320,19 @@
              DataIn      = {31'h00000000, Gen2ClkSel};
          end
  
 -        `PVH_INVERT:
++        // openPCIE: PERST# (Fundamental Reset, 6.6.1), bit 0: 1 released, 0
++        // asserted. Not reset by notReset: the model's own reset is not the
++        // slot's
++        PERST_N:
++        begin
++            if (WE === 1'b1)
++            begin
++                PerstN = DataOut[0];
++            end
++            DataIn      = {31'h00000000, PerstN};
++        end
++
 +        PVH_INVERT:
          begin
              if (WE === 1'b1)
                  {ReverseOut, ReverseIn, InvertOut, InvertIn} = DataOut[3:0] ;
-@@ -319,24 +316,24 @@
+@@ -319,24 +340,24 @@
          end
  
          // Transaction taps (openPCIE)
@@ -4835,7 +4978,7 @@
          end
          endcase
      end
-@@ -350,39 +347,39 @@
+@@ -350,39 +371,39 @@
  // variables for VProc access
  // --------------------------------
  
@@ -4908,7 +5051,7 @@
  
  endmodule
  
-@@ -395,7 +392,8 @@
+@@ -395,7 +416,8 @@
    parameter  LinkWidth         = 16,
    parameter  NodeNum           = 8,
    parameter  EndPoint          = 0,
@@ -4918,7 +5061,15 @@
  )
  (
    input      Clk,
-@@ -413,9 +411,13 @@
+@@ -404,6 +426,7 @@
+   
+   output     ClkOut,
+   output     SerClkOut,
++  output     PerstN,                  // openPCIE: PERST# a Root Port drives to the slot (PcieVhost)
+   
+   input      LinkIn0,    LinkIn1,    LinkIn2,    LinkIn3,
+   input      LinkIn4,    LinkIn5,    LinkIn6,    LinkIn7,
+@@ -413,9 +436,13 @@
    output     LinkOut0,   LinkOut1,   LinkOut2,   LinkOut3,
    output     LinkOut4,   LinkOut5,   LinkOut6,   LinkOut7,
    output     LinkOut8,   LinkOut9,   LinkOut10,  LinkOut11,
@@ -4933,7 +5084,7 @@
  wire [9:0] PLinkIn0,   PLinkIn1,   PLinkIn2,   PLinkIn3;
  wire [9:0] PLinkIn4,   PLinkIn5,   PLinkIn6,   PLinkIn7;
  wire [9:0] PLinkIn8,   PLinkIn9,   PLinkIn10,  PLinkIn11;
-@@ -428,8 +430,9 @@
+@@ -428,8 +455,9 @@
  
  wire       Gen2ClkSel;
  wire       serclk_main;
@@ -4944,7 +5095,7 @@
  
  //-------------------------------------------------------------
  // Select serial clock
-@@ -443,17 +446,19 @@
+@@ -443,17 +471,19 @@
  
  // If using  GEN2 clocks, use a clock mux to control the serial clock speed
  // (The main clock is controlled inside the PcieVhost component.)
@@ -4971,7 +5122,7 @@
  end
  
    // Clock mux to select between GEN1 (divide by 2) or GEN2 serial clocks.
-@@ -466,6 +471,7 @@
+@@ -466,6 +496,7 @@
      .clkout           (serclk_main)
    );
  
@@ -4979,7 +5130,11 @@
  endgenerate
  
    assign SerClkOut         = serclk_main;
-@@ -489,10 +495,8 @@
+@@ -486,13 +517,12 @@
+     .Clk               (Clk),
+     .notReset          (notReset),
+     .Gen2ClkSel        (Gen2ClkSel),
++    .PerstN            (PerstN),
      
      .ClkOut            (ClkOut),
      
@@ -4991,7 +5146,7 @@
      .LinkIn0           (PLinkIn0),
      .LinkIn1           (PLinkIn1),
      .LinkIn2           (PLinkIn2),
-@@ -531,12 +535,14 @@
+@@ -531,12 +561,14 @@
  // Instantiate a serialiser
  //-------------------------------------------------------------
  
@@ -5023,15 +5178,19 @@
  
  //-------------------------------------------------------------
  // pcieVhostPipex1 module
-@@ -45,16 +42,18 @@
+@@ -43,18 +40,22 @@
+   input                          nreset,
+ 
    output                         Gen2ClkSel,
-   output                         ClkOut,
+-  output                         ClkOut,
  
 -`ifdef VERILATOR
 -  output                         ElecIdleOut,
 -  input                          ElecIdleIn,
 -`endif
--
++  output                         PerstN,       // openPCIE: PERST# a Root Port drives (PcieVhost)
++  output                         ClkOut,
+ 
 +  // openPCIE: electrical idle is NOSIG (the K flag and 0xFF: no 8b/10b code)
 +  // on the PIPE data, per symbol, on every simulator. Upstream had Z on a
 +  // 4-state simulator and a side-band under Verilator (ElecIdleOut/ElecIdleIn),
@@ -5049,7 +5208,7 @@
  
    // Transaction taps (openPCIE), on ClkOut: see pcieVHost.v
    output [31:0]                  TlpTxData,
-@@ -67,6 +66,8 @@
+@@ -67,6 +68,8 @@
    output                         DllpRxValid
  );
  
@@ -5058,7 +5217,7 @@
  //-------------------------------------------------------------
  // Local parameter constant definitions
  //-------------------------------------------------------------
-@@ -83,26 +84,60 @@
+@@ -83,26 +86,60 @@
  
  wire  [DataWidth-1:0]        RxDataSampleShift;
  wire  [DataWidth/8-1:0]      RxDataKSampleShift;
@@ -5132,31 +5291,31 @@
  
  //-------------------------------------------------------------
  // Select local clocks
-@@ -117,20 +152,22 @@
+@@ -117,20 +154,22 @@
    else
    begin
  
 -    initial
--    begin
--      pclk_div2         <= 1'b0;
--      pcieclk_div2      <= 1'b0;
--    end
--
--    always @(posedge pclk)
 +    // openPCIE: always_ff, reset on nreset to upstream's start value, 0 (the
 +    // clock muxes hold both clocks off in reset)
 +    always_ff @(posedge pclk or negedge nreset)
      begin
--      pclk_div2         <= ~pclk_div2;
+-      pclk_div2         <= 1'b0;
+-      pcieclk_div2      <= 1'b0;
 +      if (nreset == 1'b0)
 +        pclk_div2       <= 1'b0;
 +      else
 +        pclk_div2       <= ~pclk_div2;
      end
  
--    always @(posedge pcieclk)
+-    always @(posedge pclk)
 +    always_ff @(posedge pcieclk or negedge nreset)
      begin
+-      pclk_div2         <= ~pclk_div2;
+-    end
+-
+-    always @(posedge pcieclk)
+-    begin
 -      pcieclk_div2      <= ~pcieclk_div2;
 +      if (nreset == 1'b0)
 +        pcieclk_div2    <= 1'b0;
@@ -5165,7 +5324,7 @@
      end
  
      clkmux clkmux_pclk
-@@ -164,32 +201,63 @@
+@@ -164,32 +203,63 @@
      assign TxSampleClk        = pcieclk_main;
      assign RxDataSampleShift  = RxData;
      assign RxDataKSampleShift = RxDataK;
@@ -5235,7 +5394,7 @@
    end
    else
    begin
-@@ -198,6 +266,7 @@
+@@ -198,6 +268,7 @@
      begin
        RxDataSample           <= RxData;
        RxDataKSample          <= RxDataK;
@@ -5243,7 +5402,7 @@
  
        // After sampling, set count to PIPE bytes minus 1
        rxcount                <= (DataWidth/8)-1;
-@@ -207,22 +276,27 @@
+@@ -207,22 +278,27 @@
      begin
        RxDataSample           <= RxDataSampleShift;
        RxDataKSample          <= RxDataKSampleShift;
@@ -5278,7 +5437,11 @@
  end
  
  //-------------------------------------------------------------
-@@ -244,20 +318,18 @@
+@@ -241,23 +317,22 @@
+     .Clk                   (pcieclk),  // Use input pcieclk clock as PcieVhost will divide inside
+     .notReset              (nreset),
+     .Gen2ClkSel            (Gen2ClkSel),
++    .PerstN                (PerstN),
  
      .ClkOut                (ClkOut),
  
@@ -5318,3 +5481,16 @@
  void DispTl           (const pPcieModelState_t const state,   const pPkt_t const pkt,  const bool rx);
  
  #endif
+--- a/src/pcie_vhost_map.h
++++ b/src/pcie_vhost_map.h
+@@ -64,6 +64,10 @@
+ #define TAP_DLLP_TX            216
+ #define TAP_DLLP_RX            217
+ 
++// openPCIE: PERST# (Fundamental Reset), a Root Port drives it to the slot:
++// bit 0, 1 released, 0 asserted; out on PcieVhost's PerstN
++#define PERST_N                218
++
+ #define PVH_STOP        0xfffffffd
+ #define PVH_FINISH      0xfffffffe
+ #define PVH_FATAL       0xffffffff 

@@ -55,6 +55,11 @@
 # LOOPBACK 0: the tester's Loopback left out (default 1: 2 ms of link time)
 # COMPLIANCE 1: Hot Reset, then the RC electrically idle 60 ms: the endpoint's
 #        Polling.Compliance (PL.COMPLIANCE; default 0, off), read at run time
+# PERST  0: the tester's second Fundamental Reset (PERST#, PL.PERST) left out
+#        (default 1: 100 us of PERST#, then training), read at run time
+# NOISE  US: line noise for US microseconds, towards the endpoint, then the RC,
+#        reads outstanding (PL.NOISE; default 0, off; 20 is past four replay
+#        timers at Gen1), read at run time
 # PROFILE lite or full (default): lite judges only what a Linux host uses
 # RUN_US time limit in us (default 8000; 12000 with IDLE_TO=1 or IFACE=serial, 35000 with
 #        LOCK_TO=1, 70000 with COMPLIANCE=1)
@@ -129,6 +134,14 @@ LOOPBACK ?= 1
 export A7RC_LOOPBACK = $(LOOPBACK)
 COMPLIANCE ?= 0
 export A7RC_COMPLIANCE = $(COMPLIANCE)
+
+# PERST: 0 leaves the tester's PERST# out (on unless set to 0 here; off unless
+# set in another project's runs); NOISE: line noise, us each way (default 0,
+# off); read at run time
+PERST ?= 1
+export A7RC_PERST = $(PERST)
+NOISE ?= 0
+export A7RC_NOISE = $(NOISE)
 
 # PROFILE: lite, what a Linux host uses with an endpoint driver: the full-only
 # rules not judged, the full-only stimulus left out; full, everything (default
@@ -404,7 +417,7 @@ lint:
 # must fail the rule it breaks. x1, at the PIPE, without a PHY
 MUTANT_JOBS ?= 3
 mutants:
-	@$(PYTHON) $(BFM)/4.build/mutants.py --jobs $(MUTANT_JOBS) --out work/mutants --need gen2= --need idle-to=IDLE_TO=1 --need idle-count= --need hot-reset= --need loopback= --need compliance="COMPLIANCE=1 RUN_US=70000" -- run SIM=$(SIM) RUN_US=30000
+	@$(PYTHON) $(BFM)/4.build/mutants.py --jobs $(MUTANT_JOBS) --out work/mutants --need gen2= --need idle-to=IDLE_TO=1 --need idle-count= --need hot-reset= --need loopback= --need compliance="COMPLIANCE=1 RUN_US=70000" --need noise="NOISE=20 GEN=1" --need perst= -- run SIM=$(SIM) RUN_US=30000
 
 sanity:
 	@bash run-sanity.sh

@@ -93,6 +93,7 @@ package openPCIE_BFM_pkg;
     TAP_TLP_RX_EOP     = 215,
     TAP_DLLP_TX        = 216,
     TAP_DLLP_RX        = 217,
+    PERST_N            = 218,  // PERST# a Root Port drives to the slot (PerstN)
     PVH_STOP           = 32'hFFFF_FFFD,
     PVH_FINISH         = 32'hFFFF_FFFE,
     PVH_FATAL          = 32'hFFFF_FFFF

@@ -74,6 +74,7 @@ module PIPEx1__pcieVHost
 ) (
     input  logic                     pclk,     // the symbol clock / (DataWidth/8)
     input  logic                     nreset,
+    output logic                     PerstN,   // PERST_N register: PERST# a Root Port drives to the slot
 
     // the PIPE link of this node, one symbol per element (openPCIE_BFM_pkg):
     // electrical idle is NOSIG (K flag, 0xFF) per symbol, on every simulator
@@ -172,6 +173,7 @@ module PIPEx1__pcieVHost
       .pclk       (pclk),
       .nreset     (nreset),
       .Gen2ClkSel (  /*LINT:OK*/),  // Gen1 only
+      .PerstN     (PerstN),
       .ClkOut     (  /*LINT:OK*/),  // the test bench makes the clocks
       .RxData     (RxData),
       .RxDataK    (RxDataK),

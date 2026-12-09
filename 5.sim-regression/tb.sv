@@ -55,6 +55,10 @@ module tb #(
   bit   ep_nreset;  // the endpoint, a little later
   bit   rate_sel;
   logic rc_gen2;
+  logic rc_perst_n;  // PERST# from the RC model (its PERST_N register): a Fundamental Reset in the run
+  logic ep_rst_n;    // the endpoint's reset: both
+
+  assign ep_rst_n = ep_nreset & rc_perst_n;
 
   initial begin
     pclk      = 1'b0;
@@ -138,7 +142,7 @@ module tb #(
         .rx_elec_idle (p_rx_elec_idle),
         .rx_data      (p_rx_data),
         .rx_datak     (p_rx_datak),
-        .rcvr_present (ep_nreset),
+        .rcvr_present (ep_rst_n),
         .host_rx      (ep_rx),
         .host_tx      (ep_tx_q)
     );
@@ -190,6 +194,7 @@ module tb #(
     ) u_rc (
         .pclk               (pclk),
         .nreset             (nreset),
+        .PerstN             (rc_perst_n),
         .Rx               (rc_rx),
         .Tx               (rc_tx),
         .pipe_dn_pclk       (),
@@ -239,7 +244,8 @@ module tb #(
         .DataWidth (16)
     ) u_ep (
         .pclk               (pclk),
-        .nreset             (ep_nreset),
+        .nreset             (ep_rst_n),
+        .PerstN             (),
         .Rx               (ep_rx),
         .Tx               (ep_tx),
         .pipe_dn_pclk       (),
@@ -303,6 +309,7 @@ module tb #(
         .gen2               (rate_sel),
         .nreset             (nreset),
         .Gen2ClkSel         (rc_gen2),
+        .PerstN             (rc_perst_n),
         .Rx               (rc_rx),
         .Tx               (rc_tx),
         .pipe_dn_pclk       (),
@@ -354,8 +361,9 @@ module tb #(
     ) u_ep (
         .pclk               (pclk),
         .gen2               (rate_sel),
-        .nreset             (ep_nreset),
+        .nreset             (ep_rst_n),
         .Gen2ClkSel         (),
+        .PerstN             (),
         .Rx               (ep_rx),
         .Tx               (ep_tx),
         .pipe_dn_pclk       (),

@@ -110,6 +110,9 @@ EXTERN void LinkEnterL1          (const int node);   // EIOS, electrical idle: L
 EXTERN void LinkEnterL2          (const int node);   // ... L2/L3 Ready (4.2.6.8): until the partner leaves it (or RetrainLink(), a Root Port)
 EXTERN void LinkTxL0s            (const int ticks,             const int node);   // Tx_L0s for 'ticks' (4.2.6.6.2): EIOS, idle, N_FTS FTS, SKP
 EXTERN void SetLtssmDetectHold   (const int us,                const int node);   // the next Detect electrically idle for so long first
+EXTERN void PerstLink            (const int us,                const int node);   // a Root Port's PERST#: LinkUp 0, PERST_N 0 for so long, then trained from Detect
+EXTERN bool GetLtssmPerst        (const int node);   // ... PERST# asserted now
+EXTERN uint64_t GetLtssmPerstNs  (const int node);   // ... released then (GetLinkTimeNs(); 0: never)
 EXTERN uint32_t GetLtssmLoopbackTs(const int node);  // loopback master: TS1s sent in Loopback.Active (N_FTS 1, 2, ...)
 EXTERN uint64_t GetLtssmComplianceNs(const int node);   // its last Polling.Compliance began (GetLinkTimeNs()), 0: none
 

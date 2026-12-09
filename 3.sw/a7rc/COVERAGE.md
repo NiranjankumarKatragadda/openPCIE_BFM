@@ -1,6 +1,6 @@
 # openPCIE_BFM: requirements coverage
 
-Every Endpoint requirement of the PCI Express Base Specification 2.1 (chapters 2 to 7) against what the [Artix-7 RC model](README.md) checks today (93 rules: 06c1eac's 74, and link down, Hot Reset, Disabled, Loopback, Polling.Compliance, L1, L2/L3 Ready, the receive rules after it, Rx_L0s for an endpoint with L0s; the Completion Timeout, zero-length and non-contiguous Byte Enables, the endpoint's tags, 64-bit MSI, prefetchable BARs). One row per requirement, or per group of tightly related ones. Section numbers are 2.1's.
+Every Endpoint requirement of the PCI Express Base Specification 2.1 (chapters 2 to 7) against what the [Artix-7 RC model](README.md) checks today (97 rules: 06c1eac's 74, and link down, Hot Reset, Disabled, Loopback, Polling.Compliance, L1, L2/L3 Ready, the receive rules after it, Rx_L0s for an endpoint with L0s; the Completion Timeout, zero-length and non-contiguous Byte Enables, the endpoint's tags, 64-bit MSI, prefetchable BARs; a read Completion behind the endpoint's writes, Device Control at reset, a second PERST#, line noise). One row per requirement, or per group of tightly related ones. Section numbers are 2.1's.
 
 - **Binds:** EP Tx (what the endpoint sends), EP Rx (how it handles what it receives), EP Cfg (its configuration registers).
 - **Status:** covered; partly (what is missing is said); not covered; n/a (an optional feature the endpoints under test lack, named).
@@ -12,11 +12,11 @@ Every Endpoint requirement of the PCI Express Base Specification 2.1 (chapters 2
 
 | Status | Rows | lite | full | mixed |
 |---|---|---|---|---|
-| covered | 146 | 113 | 31 | 2 |
-| partly | 36 | 29 | 7 | 0 |
-| not covered | 28 | 22 | 5 | 1 |
+| covered | 151 | 118 | 31 | 2 |
+| partly | 34 | 27 | 7 | 0 |
+| not covered | 26 | 20 | 5 | 1 |
 | n/a | 32 | 1 | 30 | 1 |
-| all | 242 | 165 | 73 | 4 |
+| all | 243 | 166 | 73 | 4 |
 
 The [ranked gap list](#ranked-gaps) is at the end.
 
@@ -76,7 +76,7 @@ The [ranked gap list](#ranked-gaps) is at the end.
 | 2.3.1.1 | Read Completions split only at RCB, in address order; Byte Count and Lower Address, also for UR/CA | EP Tx | covered | lite | active: `Stream()`, `RetrainBurst()` (512-byte reads); `TL.CPL-FIELDS`, `TL.ORDER` |
 | 2.3.2 | Requester: Completion matched by tag; UR/CA ends the request; Unexpected Completion discarded | EP Rx | covered | lite | active: `CplRx()`, `TL.CPL-RX` |
 | 2.4.1 | Posted must not pass posted (MSI behind its data) | EP Tx | covered | lite | active: `Msi()` markers, `LitePcie()` IRQs, `TL.MSI` |
-| 2.4.1 | Read Completion must not pass the endpoint's earlier posted write (D2a) | EP Tx | not covered | lite | the RC does not read while the endpoint writes |
+| 2.4.1 | Read Completion must not pass the endpoint's earlier posted write (D2a) | EP Tx | covered | lite | active: `CplPass()` (ep_dma.h's writes, each counted in BAR0; the RC's UpdateFCs held 10 µs, the count read all along), `LitePcie()` Prog mode (the Writer's loop status read all along, the UpdateFCs held); `TL.CPL-PASS`: what a Completion counts is in memory as it arrives |
 | 2.4.1 | Posted requests must be able to pass blocked non-posted ones (A3, A4: no deadlock) | EP Rx | partly | lite | `Dma()` holds the RC's UpdateFCs, but sends no requests meanwhile |
 | 2.4.1 | Read returns data of earlier writes (Producer/Consumer) | EP Rx | covered | lite | active: `Mix()`, `Burst()`, `Stream()`, `TL.ORDER` |
 | 2.4.1 | Completions of one request stay in order (D5b) | EP Tx | covered | lite | passive: `TL.CPL-FIELDS`, `TL.ORDER` |
@@ -151,7 +151,8 @@ The [ranked gap list](#ranked-gaps) is at the end.
 | 4.2.4.4 | Lane polarity inversion on every receiver lane | EP Rx | covered | lite | active: openPCIE `SIM_POLARITY=1` (all lanes together) |
 | 4.2.4.5 | N_FTS advertised; FTS sent on L0s exit | EP Tx | n/a | full | beyond a minimal endpoint (project decision: no L0s/ASPM, the resources kept for the application) |
 | 4.2.4.6 | Errors outside L0 do not move the LTSSM | EP Rx | partly | lite | active: `RxFaults()` (TS cut short, `PL.TS-SHORT`); no symbol errors in training |
-| 4.2.4.7.1, 6.6.1 | Fundamental Reset: Detect, 2.5 GT/s, registers to defaults | EP Rx | partly | lite | one PERST# per run (start offset `START_US`); a second reset never |
+| 4.2.4.6, 3.5.2.1 | Link errors in L0 (lost symbol lock): recovered through Recovery, LinkUp held; the partner's REPLAY_NUM rollover followed | EP Rx | covered | lite | active: `Noise()` (`make NOISE=US`: random symbols towards the endpoint, then the RC, reads outstanding); `PL.NOISE` |
+| 4.2.4.7.1, 6.6.1 | Fundamental Reset: Detect, 2.5 GT/s, registers to defaults | EP Rx | covered | lite | active: `Perst()` (PERST# 100 µs after traffic, the RC's `PerstN`; `make PERST=0` leaves it out); `PL.PERST` (silent in it, then a TS1 of Polling at 2.5 GT/s first), `DL.DOWN`, `CFG.RESET`, `CFG.DEV-CTL`; enumerated again |
 | 4.2.4.8 | Training starts at 2.5 GT/s; data rate negotiated | EP Tx | covered | lite | passive: `PL.SPEED`, `PL.TS-FIELDS` |
 | 4.2.4.9 | Width negotiation; xN Port also forms a x1 Link | EP Rx | partly | lite | openPCIE x4, lane reversal; a lane missing (train down) planned item 5 |
 | 4.2.4.10 | Lane-to-lane de-skew in Configuration, Recovery, L0s | EP Rx | not covered | lite | no skew injected (planned item 5) |
@@ -230,7 +231,7 @@ The [ranked gap list](#ranked-gaps) is at the end.
 | 6.2.9 | Internal errors | EP Tx | n/a | full | optional, AER |
 | 6.5.7 | A PCI Express Endpoint: MRdLk UR, no locked requests | EP Rx, EP Tx | covered | full | active: `Unsupported()`; `TL.UR`, `TL.FMT-TYPE` |
 | 6.5.6 | Legacy Endpoint lock support | EP Rx | n/a | full | no Legacy Endpoint |
-| 6.6.1 | Detect within 20 ms of Fundamental Reset; configuration ready by 100 ms (CRS before) | EP Tx | partly | lite | `TL.CRS`; the 20 ms and 100 ms not timed |
+| 6.6.1 | Detect within 20 ms of Fundamental Reset; configuration ready by 100 ms (CRS before) | EP Tx | partly | lite | `TL.CRS`; `PL.PERST`: the first TS1 within 20 ms of the PERST# `Perst()` releases; the 100 ms not timed |
 | 6.6.1 | Hot Reset / DL_Down: Function reset to defaults | EP Cfg | covered | lite | active: `LinkReset()`, `Messages()`, `LoopbackStage()`, `PmL1()`; `CFG.RESET` (Command, Device Control, MSI Enable, PowerState) |
 | 6.6.2 | Function Level Reset | EP Cfg | n/a | lite if advertised | FLR Capable 0 in the endpoints under test (not checked) |
 | 6.7 | Hot-Plug | EP Cfg | n/a | full | Downstream Port registers; Attention Messages covered in 2.2.8.7 |
@@ -273,8 +274,8 @@ The [ranked gap list](#ranked-gaps) is at the end.
 | 7.8.3 | Device Capabilities: MPS Supported defined, Role-Based Error Reporting 1, read-only | EP Cfg | covered | lite | `CFG.PCIE-CAP`, `CFG.RO` |
 | 7.8.3 | Device Capabilities: Extended Tag, Phantom Functions, L0s/L1 Acceptable Latency, FLR Capable consistent with behaviour | EP Cfg | not covered | lite | not judged |
 | 7.8.4 | Device Control: Max_Payload_Size honoured both ways | EP Rx, EP Tx | covered | lite | active: `MPS=128/256`; `TL.LENGTH`, `TL.MALFORMED` |
-| 7.8.4 | Device Control: Max_Read_Request_Size honoured | EP Tx | partly | lite | `TL.LENGTH` at the default 512; never set lower |
-| 7.8.4 | Device Control defaults (MPS 128, MRRS 512, RO and No Snoop 1, enables 0) | EP Cfg | not covered | lite | first read not judged |
+| 7.8.4 | Device Control: Max_Read_Request_Size honoured | EP Tx | covered | lite | active: `Mrrs()` (MRRS 128 and 256, ep_dma.h's reads), `LitePcie()` (the Reader at MRRS 128 and 256, the PHY's register); `TL.LENGTH` (as the RC set it) |
+| 7.8.4 | Device Control defaults (MPS 128, MRRS 512, RO and No Snoop 1, enables 0) | EP Cfg | covered | lite | `CFG.DEV-CTL`: at its first read and after every reset; Relaxed Ordering and No Snoop written 1 (`Mrrs()`): read 0 at reset, they must stay 0 (hardwired) |
 | 7.8.5 | Device Status: error bits RW1C | EP Cfg | covered | lite | `CFG.ERR-STATUS`, `CFG.RW1C` |
 | 7.8.5 | Transactions Pending | EP Cfg | not covered | lite | not read during DMA |
 | 7.8.6 | Link Capabilities: speed and width defined | EP Cfg | covered | lite | `CFG.LINK` |
@@ -296,18 +297,18 @@ The [ranked gap list](#ranked-gaps) is at the end.
 
 The not-covered and partly-covered "must" requirements, most likely to find a real endpoint bug first, then cheapest. Cost: S (a checker line or a few reads), M (a new tester stage), L (new link-level stimulus in `ltssm.c` or the benches). Plan: the matching planned item (1 Hot Reset and Link Disable, 2 D3hot to L1, 3 requests and Messages to refuse or ignore, 4 Loopback and Polling.Compliance, 5 x4 faults, 6 Gen2), or new.
 
-Closed since the list was first made: Hot Reset and link down, L2/L3 Ready, D3hot to L1, Link Disable, D3hot to D0 with No_Soft_Reset 0, PM/Error Messages on TC 1-7, Device Numbers (its old 1-4, 9, 10, 14, 15); then the Completion Timeout, zero-length and non-contiguous Byte Enables, the endpoint's tags, 64-bit MSI, prefetchable BARs (1, 3, 5, 10, 15, and 16 with 1). Narrowed: Loopback, Polling.Compliance, ASPM Support, reserved bits (16, 17, 22, 24, now 11-14).
+Closed since the list was first made: Hot Reset and link down, L2/L3 Ready, D3hot to L1, Link Disable, D3hot to D0 with No_Soft_Reset 0, PM/Error Messages on TC 1-7, Device Numbers (its old 1-4, 9, 10, 14, 15); then the Completion Timeout, zero-length and non-contiguous Byte Enables, the endpoint's tags, 64-bit MSI, prefetchable BARs (1, 3, 5, 10, 15, and 16 with 1); then the read Completion behind the endpoint's writes, a second PERST#, Device Control at reset and a smaller Max_Read_Request_Size (2, 8, 21), and line noise (a new row, 4.2.4.6). Narrowed: Loopback, Polling.Compliance, ASPM Support, reserved bits (16, 17, 22, 24, now 11-14).
 
 | # | § | Gap | Profile | Bug odds | Cost | Plan |
 |---|---|---|---|---|---|---|
 | 1 | 2.8, 6.2.7, 7.8.16 | Completion Timeout required (not before 50 µs, by 50 ms, Non-Fatal), Device Control 2 values | lite | medium | S | done: `TL.CPL-TO`, `CplTimeout()`, `CPL_TO=1` |
-| 2 | 2.4.1 | Endpoint's read Completion must not pass its own earlier posted write (DMA writes, then an RC read) | lite | medium | M | new |
+| 2 | 2.4.1 | Endpoint's read Completion must not pass its own earlier posted write (DMA writes, then an RC read) | lite | medium | M | done: `TL.CPL-PASS`, `CplPass()`, `LitePcie()` |
 | 3 | 2.2.5, 2.3.1.1 | Zero-length read (flush) and non-contiguous Byte Enables to each BAR | lite | medium | S | done: `TL.BE-RX`, `ByteEnables()` |
 | 4 | 2.2.4.1 | 64-bit BAR placed above 4 GB: 4 DW requests decoded | lite | medium | S | done: `A7RC_BAR64_HI` |
 | 5 | 2.2.6.2 | Endpoint tags unique while outstanding; 5-bit without Extended Tag | lite | medium | S | done: `TL.REQ-TAG` |
 | 6 | 4.2.4.10, 4.2.4.9, 4.2.2, 4.2.7.1 | x4: skew, a missing lane, framing and SKP on every lane | lite | medium | L | 5 |
 | 7 | 4.2.6.4.2, 4.2.4.2 | Failed speed change fallback; EIEOS every 32 TS at 5.0 GT/s | lite | medium | M | 6 |
-| 8 | 4.2.4.7.1, 6.6.1 | A second Fundamental Reset (PERST#) in a run | lite | medium | M | new |
+| 8 | 4.2.4.7.1, 6.6.1 | A second Fundamental Reset (PERST#) in a run | lite | medium | M | done: `PL.PERST`, `Perst()` |
 | 9 | 2.2.6.3-2.2.6.6 | Endpoint requests: TC0, RO/No Snoop only when enabled, Attr 0 on MSI and Messages | lite | low | S | new |
 | 10 | 6.1.4, 7.7 | MSI present when the Function interrupts; 64-bit Message Address supported and used | lite | low | S | done: `TL.MSI-64` |
 | 11 | 4.2.6.10 | Loopback: Active data other than TS1, SKP adjustment, the slave's 2 ms of idle | full | low | S | 4 |
@@ -320,7 +321,7 @@ Closed since the list was first made: Hot Reset and link down, L2/L3 Ready, D3ho
 | 18 | 4.2.6.4.1, 7.8.7 | Extended Synch: 1024 TS1 in Recovery.RcvrLock | full | low | S | new |
 | 19 | 7.5.1.1, 7.5.1.3, 7.5.1.6, 7.5.2.2 | Command hardwired bits, Cache Line Size RW, Interrupt Pin, Min_Gnt/Max_Lat | lite | low | S | new |
 | 20 | 7.6, 5.3.1.2 | PMC read-only and fields; D1/D2 writes ignored when unsupported | lite | low | S | 2 |
-| 21 | 7.8.4 | Device Control defaults at power-up; a smaller Max_Read_Request_Size honoured | lite | low | S | new |
+| 21 | 7.8.4 | Device Control defaults at power-up; a smaller Max_Read_Request_Size honoured | lite | low | S | done: `CFG.DEV-CTL`, `TL.LENGTH`, `Mrrs()` |
 | 22 | 6.2.5 | Signaled System Error with SERR# Enable | full | low | S | new |
 | 23 | 4.2.6.3, 4.2.6.4.3 | Configuration and Recovery.RcvrCfg timeouts to Detect | lite | low | M | 1 |
 

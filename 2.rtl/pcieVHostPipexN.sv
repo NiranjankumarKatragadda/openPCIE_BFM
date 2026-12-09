@@ -31,6 +31,7 @@ module pcieVHostPipexN
     input  logic                             pclk,     // pcieclk / (DataWidth/8), synchronous
     input  logic                             nreset,
     output logic                             Gen2ClkSel,
+    output logic                             PerstN,   // PERST#, a Root Port's (PERST_N register)
     output logic                             ClkOut,
     input  logic [Lanes*DataWidth    -1:0]   RxData,
     input  logic [Lanes*DataWidth/8  -1:0]   RxDataK,
@@ -168,6 +169,7 @@ module pcieVHostPipexN
       .Clk        (pcieclk),
       .notReset   (nreset),
       .Gen2ClkSel (Gen2ClkSel),
+      .PerstN     (PerstN),
       .ClkOut     (ClkOut),
       .ElecIdleOut(link_out_idle),
       .ElecIdleIn (link_in_idle),

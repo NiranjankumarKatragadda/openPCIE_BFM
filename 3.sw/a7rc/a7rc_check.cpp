@@ -130,11 +130,13 @@ static int AckTable(const int gen)
 // UpdateFC for each finite type at least every 30 us, -0%/+50% (2.6.1.2)
 #define CHK_UPDATEFC_NS       45000
 
-// The RC model leaves Max_Read_Request_Size at its default, 512 bytes (7.8.4).
-// An endpoint completer splits reads on 128 bytes (2.3.1.1: the RCB of all but
-// a Root Complex)
+// The RC model's own reads: at most 512 bytes (its Max_Read_Request_Size). The
+// endpoint's: at most its Device Control's, as the RC wrote or read it (7.8.4;
+// 512 bytes, the default, until then: chk_mrrs). An endpoint completer splits
+// reads on 128 bytes (2.3.1.1: the RCB of all but a Root Complex)
 #define CHK_MRRS_BYTES        512
 #define CHK_RCB_BYTES         128
+static uint32_t chk_mrrs = CHK_MRRS_BYTES;
 
 
 #define CHK_PRINT_MAX         10        // violations printed per rule
@@ -162,6 +164,9 @@ static int AckTable(const int gen)
 #define CHK_RCVRLOCK_NS       23900000  // Recovery.RcvrLock times out, to Recovery.Speed: 24 ms (4.2.6.4.1),
                                         // less the time the RC takes to see the Recovery (receiver lock)
 #define CHK_SC_TS2            32        // TS2s with speed_change before Recovery.Speed (4.2.6.4.3)
+#define CHK_PERST_GRACE_NS    1000      // PERST#: what the endpoint sent before it, still on the link and in its PIPE
+#define CHK_PERST_DETECT_NS   20000000  // ... the LTSSM in Detect within 20 ms of its end (6.6.1): a TS1 by then
+#define CHK_NOISE_L0_NS       1000000   // line noise: the link back in L0 within 1 ms of its end (PL.NOISE)
 #define CHK_IDLE_TO_NS        2000000   // Recovery.Idle times out: 2 ms (4.2.6.4.4)
 #define CHK_IDLE_TO_EARLY_NS  5000      // ... less 5 us: the endpoint may begin it before the RC
 #define CHK_IDLE_TO_LATE_NS   100000    // ... plus 5%
@@ -197,6 +202,7 @@ enum
     R_DL_DOWN, R_CFG_RESET, R_PL_HOT_RESET, R_PL_DISABLED, R_PM_L1_ENTRY, R_PM_SEQ, R_PL_L1_EXIT, R_PM_L23,
     R_CFG_DEV_NUM, R_TL_RSVD_RX, R_DL_RSVD_RX, R_PL_LOOPBACK, R_PL_COMPLIANCE, R_PL_RX_L0S,
     R_CPL_TO, R_BE_RX, R_REQ_TAG, R_MSI_64, R_CFG_BAR_PF,
+    R_CPL_PASS, R_CFG_DEV_CTL, R_PL_PERST, R_PL_NOISE,
     R_NUM
 };
 
@@ -219,7 +225,7 @@ static Rule rules[R_NUM] =
 {
     {"TL.FMT-TYPE",     "2.2.1",   LITE, "Fmt/Type defined for an endpoint: no MRdLk, no Cfg, no I/O (but a Legacy Endpoint); Message routing it may use"},
     {"TL.RSVD",         "2.2.1",   LITE, "reserved header bits 0; TH, IDO, AT 0 (not enabled)"},
-    {"TL.LENGTH",       "2.2.2",   LITE, "Length matches the payload; payload <= MPS, read <= MRRS"},
+    {"TL.LENGTH",       "2.2.2",   LITE, "Length matches the payload; payload <= MPS, read <= MRRS (7.8.4: as the RC set it, 128 to 512 bytes)"},
     {"TL.ECRC",         "2.7.1",   FULL, "no ECRC (TD 0): the endpoint has no AER, so ECRC generation is off, also for requests with ECRC"},
     {"TL.POISON",       "2.7.2.2",   LITE, "EP 1 only on a TLP with data"},
     {"TL.REQ-ID",       "2.2.6.2", LITE, "requests carry the captured bus/device, function 0"},
@@ -310,6 +316,10 @@ static Rule rules[R_NUM] =
     {"TL.REQ-TAG",      "2.2.6.2", LITE, "the endpoint's non-posted requests: a Tag none of its outstanding requests has (until their last Completion, or their Completion Timeout: 50 us); 0-31 only unless Extended Tag Field Enable (Device Control 8) is set"},
     {"TL.MSI-64",       "6.1.4",   LITE, "a Function that interrupts (Interrupt Pin, INTx Messages, MSIs) has an MSI or MSI-X Capability; a PCI Express Endpoint's MSI Capability is 64 bit Address Capable (7.7; a Legacy Endpoint may be 32-bit); with a Message Upper Address set, the MSI goes to the whole address in a 4 DW header (2.2.4.1), never to its low 32 bits alone"},
     {"CFG.BAR-PF",      "7.5.2.1", LITE, "a PCI Express Endpoint's prefetchable memory BAR is 64-bit (type 10b; a non-prefetchable one may be 32-bit): every memory BAR's type bits, at its sizing read"},
+    {"TL.CPL-PASS",     "2.4.1",   LITE, "a read Completion must not pass the endpoint's own earlier posted writes (Table 2-34, D2a): what a register read reports written (a DMA count, a status) is in the RC's memory when its Completion arrives"},
+    {"CFG.DEV-CTL",     "7.8.4",   LITE, "Device Control at its first read and after every reset: the error reporting enables, Max_Payload_Size (128 bytes), Phantom Functions Enable, bit 15 0; Max_Read_Request_Size 010b (512 bytes); Enable Relaxed Ordering and Enable No Snoop 1, or hardwired 0 (a 1 written reads 0)"},
+    {"PL.PERST",        "4.2.4.7.1", LITE, "a Fundamental Reset in the run (PERST#, 6.6.1): the endpoint sends nothing while it is asserted; once released its first ordered set is a TS1 of Polling (Link and Lane PAD) at 2.5 GT/s (4.2.4.8), no packet before; the first by 20 ms (Detect, 6.6.1)"},
+    {"PL.NOISE",        "4.2.4.6", LITE, "line noise (make NOISE=US) towards the endpoint, then towards the RC, reads outstanding: the link back in L0 within 1 ms of its end, LinkUp held (Recovery: 4.2.4.6, the REPLAY_NUM rollover's retraining, 3.5.2.1), every read completed with its data; the link rules not judged from the noise until the link is quiet again"},
 };
 
 static int PcieCapDw(void);
@@ -612,6 +622,23 @@ static bool     ack_rsvd_open = false;
 static int      ack_rsvd_seq  = 0;
 // TL.MALFORMED: a Malformed PME_Turn_Off (TC 1-7): its PME_TO_Ack would show it taken
 static bool     mal_pme       = false;
+// CFG.DEV-CTL: Device Control's next read shows its defaults (the first, and
+// after a Function reset); Enable Relaxed Ordering (4) and Enable No Snoop (11)
+// read 0 there: hardwired, so a 1 written must read 0
+static bool     devctl_pend   = true;
+static uint32_t devctl_hw0    = 0;
+// PL.PERST: a Fundamental Reset under way (ChkPerst()), from when
+static bool     perst_open    = false;
+static uint64_t perst_t0      = 0;
+// PL.NOISE: line noise (ChkNoise()): the link rules (PL., DL., FC.) not judged;
+// the link due back in L0 by noise_due (0: judged)
+static bool     noise_on      = false;
+static uint64_t noise_due     = 0;
+// The link rules not judged until then: the packet PERST# cut short (ChkPerst())
+static uint64_t link_off_until = 0;
+// The endpoint's own registers in memory space, which it changes itself
+// (ChkVolatile()): never in the memory shadow (TL.ORDER)
+static std::vector<std::pair<uint64_t, uint32_t>> volatiles;
 
 // ---- Helpers --------------------------------------------------------------
 
@@ -633,6 +660,13 @@ static bool chk_lite = false;
 static void Check(const int r, const bool ok, const char *fmt, ...)
 {
     if (chk_lite && rules[r].profile == FULL)
+    {
+        return;
+    }
+    // line noise (ChkNoise()), PERST# (ChkPerst()): what they made on the
+    // link is not the endpoint's
+    if ((noise_on || (link_off_until && Now() < link_off_until)) && r != R_PL_NOISE && rules[r].id[2] == '.' &&
+        (!strncmp(rules[r].id, "PL", 2) || !strncmp(rules[r].id, "DL", 2) || !strncmp(rules[r].id, "FC", 2)))
     {
         return;
     }
@@ -1021,6 +1055,15 @@ static void TxMemWrite(const PktData_t *d)
             continue;
         }
         uint64_t a = base + i;
+        bool     vol = false;
+        for (const auto &v : volatiles)
+        {
+            vol |= a >= v.first && a < v.first + v.second;
+        }
+        if (vol)
+        {
+            continue;                           // ChkVolatile(): the endpoint's own register
+        }
         nowrite.erase(a);                       // written again: a dropped write's byte no longer shows
         if (pois)
         {
@@ -1216,9 +1259,9 @@ static void RxTlpHeader(const PktData_t *d, const uint32_t symbols, const uint32
           "Fmt/Type 0x%02x: DW0 bytes 1-2 0x%02x%02x (reserved, IDO, TH, AT)", H(d, 0), H(d, 1), H(d, 2));
 
     Check(R_LENGTH, symbols == lcrc_at + 5 && (!data || len * 4 <= chk_mps) &&
-                    !((type == 0x00 || type == 0x01) && !data && len * 4 > CHK_MRRS_BYTES),
-          "Fmt/Type 0x%02x, Length %u DW, %u symbols to END (header: %u)", H(d, 0), data ? len : 0, symbols,
-          lcrc_at + 5);
+                    !((type == 0x00 || type == 0x01) && !data && len * 4 > chk_mrrs),
+          "Fmt/Type 0x%02x, Length %u DW, %u symbols to END (header: %u); MPS %d, MRRS %u", H(d, 0), (data || type <= 1) ? len : 0,
+          symbols, lcrc_at + 5, chk_mps, chk_mrrs);
 
     Check(R_ECRC, !TLP_HAS_DIGEST(d), "Fmt/Type 0x%02x with TD 1", H(d, 0));
     Check(R_POISON, !(H(d, 2) & 0x40) || data, "Fmt/Type 0x%02x poisoned (EP 1) without data", H(d, 0));
@@ -1679,6 +1722,8 @@ static void CfgWritten(const Req &r)
     if (pc >= 0 && k == pc + 2 && (r.be & 2))
     {
         ext_tag_en = (r.wdata >> 8) & 1;        // TL.REQ-TAG: Extended Tag Field Enable
+        uint32_t f = (r.wdata >> 12) & 7;       // TL.LENGTH: Max_Read_Request_Size (5, 6, 7 reserved)
+        chk_mrrs   = 128u << ((f > 5) ? 5 : f);
     }
     // PM.L1-ENTRY: PowerState (PMCSR 1:0)
     int pm = PmCapDw();
@@ -1742,6 +1787,28 @@ static void CfgRead(const int k, const uint32_t v)
     }
     if (pc >= 0 && k == pc + 2)
     {
+        // CFG.DEV-CTL: the defaults (7.8.4); Enable Relaxed Ordering and Enable
+        // No Snoop 1, or hardwired 0: then a 1 written reads 0
+        if (devctl_pend)
+        {
+            Check(R_CFG_DEV_CTL, !(v & 0x82ef) && (v & 0x7000) == 0x2000,
+                  "Device Control 0x%04x at its first read or after a reset: enables, Max_Payload_Size, Phantom Functions "
+                  "Enable, bit 15 0 and Max_Read_Request_Size 010b expected", v & 0xffff);
+            devctl_pend = false;
+            devctl_hw0  = ~v & 0x0810;
+        }
+        else if (cfg_wr_pend[k] && (cfg_wr_be[k] & 3) == 3 && (cfg_wr_data[k] & v & devctl_hw0))
+        {
+            Check(R_CFG_DEV_CTL, false, "Device Control 0x%04x after writing 0x%04x: Enable Relaxed Ordering or Enable No Snoop "
+                  "read 0 after reset but 1 now: their default is 1 (hardwired 0 only)", v & 0xffff, cfg_wr_data[k] & 0xffff);
+            devctl_hw0 &= ~v;
+        }
+        else if (cfg_wr_pend[k] && (cfg_wr_be[k] & 3) == 3 && (cfg_wr_data[k] & devctl_hw0))
+        {
+            Check(R_CFG_DEV_CTL, true, "");     // hardwired 0, as it read
+        }
+        uint32_t f = (v >> 12) & 7;
+        chk_mrrs   = 128u << ((f > 5) ? 5 : f);
         ext_tag_en = (v >> 8) & 1;              // TL.REQ-TAG
         if (cto_arm && cto_n && !cto_seen && (v & 0x00020000))
         {
@@ -2273,12 +2340,16 @@ static void RxTlp(const pPkt_t pkt, const int edb)
         Check(R_LCRC, false, "TLP of %u symbols, LCRC expected at %u", (unsigned)c.size() - 1, lcrc_at);
         return;
     }
+    // the LCRC before END, where CalcLcrc() puts it: a packet longer than its
+    // header says (line noise) is judged by its last 4 symbols, not by the ones
+    // where its header puts the LCRC
+    size_t at = c.size() - 6;
     CalcLcrc(c.data());
     bool good = true, inverted = true;
     for (int i = 0; i < 4; i++)
     {
-        good     &= c[lcrc_at + i] == d[lcrc_at + i];
-        inverted &= (~c[lcrc_at + i] & 0xff) == d[lcrc_at + i];
+        good     &= c[at + i] == d[at + i];
+        inverted &= (~c[at + i] & 0xff) == d[at + i];
     }
     Check(R_LCRC, edb ? inverted : good, "TLP sequence number %d, %s", pkt->seq, edb ? "EDB without the inverted LCRC" : "bad LCRC");
     if (edb || !good)
@@ -2448,6 +2519,12 @@ static void RxTlp(const pPkt_t pkt, const int edb)
     else
     {
         Check(R_SEQ, false, "TLP %d, expected %d", seq, ep_next_seq);
+        // in the noise (PL.NOISE): the TLPs before it were lost on the line,
+        // so the RC drops it too (3.5.3.1) and takes it from the replay
+        if (noise_on)
+        {
+            return;
+        }
         ep_next_seq = (seq + 1) & 0xfff;
     }
 }
@@ -2801,8 +2878,12 @@ static uint64_t PlSym(void)
 }
 
 // Back in L0: the speed change the Recovery made, and a new SKP interval
+static void PlNoiseDue(void);
+static void PlPerst(const char *what, const pTS_t ts, const bool ts1);
+
 static void PlTick(void)
 {
+    PlNoiseDue();
     uint64_t l0 = GetLtssmL0Ns(chk_node);
     if (l0 == pl_l0_ns || GetLtssmState(chk_node) != CHK_LTSSM_L0)
     {
@@ -3107,6 +3188,10 @@ static void OsMonitor(int type, int lane, pTS_t ts, void *usrptr)
         return;
     }
     PlTick();
+    if (lane == 0 && perst_open && type != SKP)
+    {
+        PlPerst(type == TS1_ID ? "TS1" : type == TS2_ID ? "TS2" : type == IDL ? "EIOS" : "ordered set", ts, type == TS1_ID);
+    }
     uint64_t now  = GetLinkTimeNs(chk_node);
     int      st   = GetLtssmState(chk_node);
     st            = (st == CHK_LTSSM_L0S) ? CHK_LTSSM_L0 : st;   // the RC's transmitter only: the endpoint's in L0
@@ -3354,6 +3439,10 @@ static void OsMonitor(int type, int lane, pTS_t ts, void *usrptr)
 static void Monitor(const pPkt_t pkt, const int rx, const int edb, void *usrptr)
 {
     PlTick();
+    if (rx && perst_open)
+    {
+        PlPerst(pkt->seq == DLLP_SEQ_ID ? "DLLP" : "TLP", NULL, false);
+    }
     if (rx)
     {
         // PM.L1-SEQ: nothing from the endpoint while the RC is in L1 or L2
@@ -3509,7 +3598,13 @@ static void ChkLinkDown(const int node, void *usrptr)
     corr_since = fatal_since = false;
     rxcpl_ur = rxcpl_ca = rxcpl_poison = rxcpl_err_nf = cpl_lost_open = false;
     cfg_sc_seen = false;                        // CRS allowed again (2.3.1)
-    chk_mps = 128;
+    chk_mps  = 128;
+    chk_mrrs = CHK_MRRS_BYTES;                  // Device Control's default (7.8.4)
+    if (noise_on)
+    {
+        Check(R_PL_NOISE, false, "LinkUp went 0 after the line noise: the endpoint did not recover in Recovery");
+        noise_due = 0;
+    }
     for (int k = 0; k < CFG_DWS; k++)
     {
         cfg_wr_pend[k] = cfg_keep_pend[k] = false;
@@ -3579,6 +3674,10 @@ int ChkReport(void)
     if (dis_open)
     {
         Check(R_PL_DISABLED, false, "the endpoint never trained again after Disabled");
+    }
+    if (perst_open)
+    {
+        Check(R_PL_PERST, false, "no TS1 from the endpoint after PERST# was released (%.3f ms)", (Now() - perst_t0) / 1e6);
     }
     for (int em = 0; em < EM_NUM; em++)
     {
@@ -3954,6 +4053,8 @@ void ChkFnReset(void)
 {
     int pc = PcieCapDw(), m = MsiCapDw(), pm = PmCapDw();
     cfg_reset_pend[1] = true;
+    devctl_pend       = true;                   // CFG.DEV-CTL
+    chk_mrrs          = CHK_MRRS_BYTES;
     if (pc >= 0)
     {
         cfg_reset_pend[pc + 2] = true;
@@ -4145,4 +4246,103 @@ void ChkFcResync(void)
         }
     }
     fc_mal_off = false;
+}
+
+// PL.PERST: the endpoint's first ordered set or packet after PERST# (a
+// Fundamental Reset), or one while it is asserted. A TS1 of Polling: Link
+// and Lane PAD, at 2.5 GT/s
+static void PlPerst(const char *what, const pTS_t ts, const bool ts1)
+{
+    bool ts1_poll = ts1 && ts && ts->linknum == CHK_PAD && ts->lanenum == CHK_PAD && GetLinkSpeed(chk_node) == 1;
+    if (GetLtssmPerst(chk_node))
+    {
+        if (Now() - perst_t0 > CHK_PERST_GRACE_NS)
+        {
+            Check(R_PL_PERST, false, "a %s from the endpoint %.3f us after PERST# was asserted", what, (Now() - perst_t0) / 1000.0);
+            perst_open = false;
+        }
+        return;
+    }
+    uint64_t rel = GetLtssmPerstNs(chk_node);
+    Check(R_PL_PERST, ts1_poll && Now() - rel <= CHK_PERST_DETECT_NS,
+          "its first after PERST# was released (%.3f us before): a %s%s (Link 0x%x, Lane 0x%x, Gen%d), a TS1 of Polling (Link "
+          "and Lane PAD) at 2.5 GT/s expected, by 20 ms", (Now() - rel) / 1000.0, what, ts1_poll ? " too late" : "",
+          ts ? ts->linknum : 0, ts ? ts->lanenum : 0, GetLinkSpeed(chk_node));
+    perst_open = false;
+}
+
+void ChkPerst(void)
+{
+    perst_open     = true;
+    perst_t0       = Now();
+    link_off_until = perst_t0 + CHK_PERST_GRACE_NS;
+}
+
+void ChkVolatile(const uint64_t addr, const uint32_t n)
+{
+    volatiles.push_back({addr, n});
+    for (uint32_t i = 0; i < n; i++)
+    {
+        mem.erase(addr + i);
+        maybe.erase(addr + i);
+    }
+}
+
+// PL.NOISE: the link back in L0 in time
+static void PlNoiseDue(void)
+{
+    if (noise_on && noise_due && Now() > noise_due && GetLtssmState(chk_node) != CHK_LTSSM_L0)
+    {
+        Check(R_PL_NOISE, false, "the link not back in L0 %.3f us after the line noise ended (LTSSM state %d)",
+              CHK_NOISE_L0_NS / 1000.0, GetLtssmState(chk_node));
+        noise_due = 0;
+    }
+}
+
+void ChkNoise(const bool on, const uint64_t end_ns)
+{
+    if (on)
+    {
+        noise_on  = true;
+        noise_due = end_ns + CHK_NOISE_L0_NS;
+        return;
+    }
+    // the link quiet again: what the link rules time starts from here
+    noise_on  = false;
+    noise_due = 0;
+    uint64_t l0 = L0Now();
+    for (int s = 0; s < 4096; s++)
+    {
+        rc_tx_ns[s]   = rc_pending[s] ? l0 : rc_tx_ns[s];
+        rc_tx_wall[s] = rc_pending[s] ? Now() : rc_tx_wall[s];
+        ep_tx_ns[s]   = l0;
+    }
+    ep_ack_ns = ep_ack_prev_ns = l0;
+    ep_last_rpl   = -1;
+    rc_nak_owed   = rc_nak_since = false;
+    ep_rpl_noprog[0] = ep_rpl_noprog[1] = 0;
+    ep_rpl_ok[0]     = ep_rpl_ok[1]     = true;
+    ep_ts_since   = false;
+    rc_bad_seq    = -1;
+    rc_bad_frame  = false;
+    for (int t = 0; t < FC_NUMTYPES; t++)
+    {
+        ep_fc_last_ns[t] = ep_fc_last_ns[t] ? l0 : 0;
+    }
+    pl_skp_base    = Now();
+    pl_skp_first   = true;
+    pl_ep_training = false;
+    pl_ep_eidle    = false;
+    pl_tsc_run     = false;
+    pl_eios_n      = 0;
+}
+
+void ChkNoiseResult(const bool ok, const char *what)
+{
+    Check(R_PL_NOISE, ok, "%s", what);
+}
+
+void ChkCplPass(const bool ok, const char *what)
+{
+    Check(R_CPL_PASS, ok, "%s", what);
 }

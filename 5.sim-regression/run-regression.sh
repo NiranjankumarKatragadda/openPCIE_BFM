@@ -114,6 +114,18 @@ r=$(grep -a -m1 'RC MODEL RESULT\|time limit' $LOG/lite.log)
 case "$r" in *"RESULT: PASS"*) grep -a -q 'Checker: profile lite:' $LOG/lite.log && ok=1 || ok=0;; *) ok=0;; esac
 report lite $((SECONDS - t0)) $ok "PROFILE=lite" "${r:-no result}"
 
+# Line noise (make NOISE=20): random symbols towards the endpoint, then the RC,
+# reads outstanding; the endpoint recovers through Recovery, LinkUp held
+# (PL.NOISE). At the PIPE, then on the serial line (any 10-bit code: symbol lock lost)
+for c in "noise:" "noise-serial:IFACE=serial"; do
+    n=${c%%:*}; v=${c#*:}
+    t0=$SECONDS
+    make --no-print-directory run SIM=verilator $v "$@" NOISE=20 > $LOG/$n.log 2>&1
+    r=$(grep -a -m1 'RC MODEL RESULT\|time limit' $LOG/$n.log)
+    case "$r" in *"RESULT: PASS"*) grep -a -q -E 'PL\.NOISE +[0-9.]+ +[1-9][0-9]* +0 ' $LOG/$n.log && ok=1 || ok=0;; *) ok=0;; esac
+    report $n $((SECONDS - t0)) $ok "$v NOISE=20" "${r:-no result}"
+done
+
 # The checker against broken endpoints (../4.build/mutants.py)
 t0=$SECONDS
 make --no-print-directory mutants SIM=verilator MUTANT_JOBS=6 > $LOG/mutants.log 2>&1 && ok=1 || ok=0

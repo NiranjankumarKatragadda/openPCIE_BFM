@@ -117,4 +117,15 @@ void ChkCplLost(const int tag);                     // the RC never completes th
 void ChkCtoArm(const bool on);
 bool ChkCtoSeen(uint64_t *t0);
 
+void ChkCplPass(const bool ok, const char *what);   // what a read reported written was in memory at its Completion, or not (TL.CPL-PASS)
+void ChkPerst(void);
+void ChkVolatile(const uint64_t addr, const uint32_t n);   // the endpoint's own register there, not memory: no TL.ORDER                                // the RC asserts PERST# now (PerstLink()): the endpoint judged until its first TS1 (PL.PERST)
+
+// Line noise (PL.NOISE): ChkNoise(true, end) from the noise on, which ends at
+// link time 'end' (the link due back in L0 1 ms later); the link rules are
+// not judged until ChkNoise(false), once the link is quiet again.
+// ChkNoiseResult(): the stage's own verdict (reads completed, LinkUp held)
+void ChkNoise(const bool on, const uint64_t end_ns);
+void ChkNoiseResult(const bool ok, const char *what);
+
 #endif

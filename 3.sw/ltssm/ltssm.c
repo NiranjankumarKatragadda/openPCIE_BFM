@@ -858,6 +858,9 @@ static void RecoveryStuck(const uint64_t entry_ns, bool *told, const char *subst
 // Recovery()
 // -------------------------------------------------------------------------
 
+static bool PerstIn(const int node);
+static void PerstHold(const int node);
+
 static int Recovery (const int gen, const int target_state, const int node)
 {
     uint32_t ts1_count[MAX_LINK_WIDTH], ts2_count[MAX_LINK_WIDTH], idl_count[MAX_LINK_WIDTH];
@@ -969,6 +972,12 @@ static int Recovery (const int gen, const int target_state, const int node)
                     return LTSSM_DETECT;
                 }
                 RecoveryStuck(entry_ns, &told, "RcvrLock", node);
+                if (PerstIn(node))              // openPCIE: PERST# (PerstHold()), also in Recovery
+                {
+                    PerstHold(node);
+                    SetTxEnabled(node);
+                    return LTSSM_DETECT;
+                }
                 // The Artix-7 RC holds the speed_change bit for its first TS1 at the old rate
                 sc = directed && !(rc && !changed && tx_count < (autonomous ? A7RC_LOCK_HOLD_OWN : A7RC_LOCK_HOLD_PARTNER));
                 SendTsGen(TS1_ID, ENABLE_LANENUMS, ltssm_linknum[node], ltssm_n_fts[node], ltssm_ts_ctl[node],
@@ -1054,6 +1063,12 @@ static int Recovery (const int gen, const int target_state, const int node)
             for (i = 0; i < timeout; i++)
             {
                 RecoveryStuck(entry_ns, &told, "RcvrCfg", node);
+                if (PerstIn(node))
+                {
+                    PerstHold(node);
+                    SetTxEnabled(node);
+                    return LTSSM_DETECT;
+                }
                 rate = ltssm_rate[node] | (directed ? TS_DATA_RATE_CHANGE_SPEED : 0) | (directed && autonomous ? TS_DATA_RATE_CHANGE_AUTO : 0);
                 SendTsGen(TS2_ID, ENABLE_LANENUMS, ltssm_linknum[node], ltssm_n_fts[node], ltssm_ts_ctl[node], rate, node);
                 ReadEventCount(TS2_ID, ts2_count, node);
@@ -1705,6 +1720,57 @@ static int LinkState (const int ltssm_state, const int target_state, const int l
 }
 
 // -------------------------------------------------------------------------
+// PerstIn() / PerstHold()
+//
+// openPCIE: PERST# asserted in the run, the node's reset (RESET_STATE; a Root
+// Port asserts it with PerstLink()): a Fundamental Reset (4.2.4.7.1). LinkUp
+// 0, the Data Link Layer reset (LinkDown()), electrically idle at 2.5 GT/s
+// until it is released; the LTSSM then starts from Detect (6.6.1). The
+// node's user code resets the rest (its link down callback)
+//
+// -------------------------------------------------------------------------
+
+static bool     ltssm_rst_seen       [VP_MAX_NODES];   // the reset count read once
+static uint32_t ltssm_rst_count      [VP_MAX_NODES];   // ... its value then
+
+// RESET_STATE: bit 0 the reset now, bits 15:1 its falls so far. A fall since
+// the last look is a reset too: with Gen2Clk 1 at 2.5 GT/s the node's clock
+// stops in reset, and this code never runs while bit 0 is set
+static bool PerstIn(const int node)
+{
+    uint32_t rst = 0;
+    VRead(RESET_STATE, &rst, 1, node);
+    uint32_t n   = (rst >> 1) & 0x7fff;
+    bool     fell = ltssm_rst_seen[node] && n != ltssm_rst_count[node];
+    ltssm_rst_seen[node]  = true;
+    ltssm_rst_count[node] = n;
+    return (rst & 1) || fell;
+}
+
+static void PerstHold(const int node)
+{
+    if (!ltssm_disable_disp_state[node]) VPrint("---> PERST# asserted: Fundamental Reset (node %d)\n", node);
+    VWrite(LINK_STATE, 0xffff, 1, node);
+    LinkDown(node);
+    ToGen1(node);
+    ltssm_cur[node]         = LTSSM_DETECT;
+    ltssm_rest[node]        = LTSSM_L0;
+    ltssm_retrain_req[node] = false;
+    ltssm_speed_req[node]   = false;
+    if (!ltssm_in_recovery[node])
+    {
+        ltssm_recovery_from[node]  = GetLinkTimeNs(node);
+        ltssm_recovery_tfrom[node] = GetCycleCount(node);
+        ltssm_in_recovery[node]    = true;
+    }
+    while (PerstIn(node))
+    {
+        SendIdle(L0_POLL_TICKS, node);
+    }
+    if (!ltssm_disable_disp_state[node]) VPrint("---> PERST# released: Detect (node %d)\n", node);
+}
+
+// -------------------------------------------------------------------------
 // InitLink()/InitLinkGen()
 //
 // Exported user function to initiate a PCIe link initialisation.
@@ -1746,13 +1812,21 @@ void LinkIdle(const int ticks, const int node)
 
     while (left > 0)
     {
-        int start = LTSSM_RECOVERY;
+        int      start = LTSSM_RECOVERY;
+        uint32_t downs = ltssm_downs[node];     // (PERST# takes LinkUp before the training below)
 
-        // openPCIE: resting in L1 or L2 (LinkEnterL1/L2()): electrically idle until
+        // openPCIE: PERST# asserted (PerstHold()): from Detect once released
+        if (PerstIn(node))
+        {
+            PerstHold(node);
+            start = LTSSM_DETECT;
+        }
+        // openPCIE: resting in L1 or L2 (LinkEnterL1/L2()), or after the
+        // PERST# a Root Port asserted (PerstLink()): electrically idle until
         // the partner leaves electrical idle, after it was seen idle (4.2.6.7.2,
         // 4.2.6.8.1); from L1 also for a TLP of ours or RetrainLink(), from L2
         // for a Root Port's RetrainLink() (power back: Detect)
-        if (ltssm_rest[node] != LTSSM_L0)
+        else if (ltssm_rest[node] != LTSSM_L0)
         {
             bool out  = RxIdleExit(node);
             bool want = ltssm_retrain_req[node] || ltssm_speed_req[node] ||
@@ -1767,7 +1841,8 @@ void LinkIdle(const int ticks, const int node)
                 left -= n;
                 continue;
             }
-            if (!ltssm_disable_disp_state[node]) VPrint("---> Leaving %s%s (node %d)\n", ltssm_rest[node] == LTSSM_L1 ? "L1" : "L2",
+            if (!ltssm_disable_disp_state[node]) VPrint("---> Leaving %s%s (node %d)\n", ltssm_rest[node] == LTSSM_L1 ? "L1" :
+                                                        ltssm_rest[node] == LTSSM_L2 ? "L2" : "PERST#",
                                                         want ? ", directed" : ": the partner out of electrical idle", node);
             start                  = (ltssm_rest[node] == LTSSM_L1) ? LTSSM_RECOVERY : LTSSM_DETECT;
             ltssm_rest[node]       = LTSSM_L0;
@@ -1803,7 +1878,11 @@ void LinkIdle(const int ticks, const int node)
             ltssm_recovery_tfrom[node] = GetCycleCount(node);
             ltssm_in_recovery[node]    = true;
         }
-        uint32_t downs = ltssm_downs[node];
+        // a Root Port's PERST# (PerstLink()) took LinkUp before this call
+        if (ltssm_rest[node] == LTSSM_DETECT || start == LTSSM_DETECT)
+        {
+            downs = ~ltssm_downs[node];
+        }
 
         ltssm_state = start;
         do
@@ -2074,6 +2153,45 @@ void LinkTxL0s(const int ticks, const int node)
 void SetLtssmDetectHold(const int us, const int node)
 {
     ltssm_detect_hold[node] = us;
+}
+
+static bool     ltssm_perst          [VP_MAX_NODES];   // PerstLink(): PERST# asserted now
+static uint64_t ltssm_perst_ns       [VP_MAX_NODES];   // ... released then (GetLinkTimeNs())
+
+// openPCIE: a Root Port's PERST# to the slot (a Fundamental Reset, 4.2.4.7.1,
+// 6.6.1): electrically idle, LinkUp 0 (its own Data Link Layer reset too), the
+// PERST_N register 0 for 'us', then 1; the next LinkIdle() trains the link
+// from Detect, as at power-up (ltssm_rest DETECT: no L0 time meanwhile)
+void PerstLink(const int us, const int node)
+{
+    if (!ltssm_disable_disp_state[node]) VPrint("---> PERST# asserted for %d us (node %d)\n", us, node);
+    VWrite(LINK_STATE, 0xffff, 1, node);
+    LinkDown(node);
+    ToGen1(node);
+    ltssm_cur[node]            = LTSSM_DETECT;
+    ltssm_recovery_from[node]  = GetLinkTimeNs(node);
+    ltssm_recovery_tfrom[node] = GetCycleCount(node);
+    ltssm_in_recovery[node]    = true;
+    VWrite(PERST_N, 0, 1, node);
+    ltssm_perst[node]    = true;
+    IdleFor((uint64_t)us * 1000, node);
+    VWrite(PERST_N, 1, 1, node);
+    ltssm_perst[node]    = false;
+    ltssm_perst_ns[node] = GetLinkTimeNs(node);
+    if (!ltssm_disable_disp_state[node]) VPrint("---> PERST# released (node %d)\n", node);
+    ltssm_rest[node]        = LTSSM_DETECT;
+    ltssm_rest_idle[node]   = true;
+    ltssm_retrain_req[node] = true;
+}
+
+bool GetLtssmPerst(const int node)
+{
+    return ltssm_perst[node];
+}
+
+uint64_t GetLtssmPerstNs(const int node)
+{
+    return ltssm_perst_ns[node];
 }
 
 uint32_t GetLtssmLoopbackTs(const int node)

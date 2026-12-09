@@ -48,6 +48,7 @@ module PIPExN__pcieVHost
     input  logic                     gen2,     // the link rate: 5.0 GT/s
     input  logic                     nreset,
     output logic                     Gen2ClkSel, // GEN2_CLK register: the test bench's clocks are Gen2
+    output logic                     PerstN,     // PERST_N register: PERST# a Root Port drives to the slot
 
     // the PIPE link of this node, one symbol per element, lane l in elements
     // [l*DataWidth/8 +: DataWidth/8] (openPCIE_BFM_pkg): electrical idle is
@@ -155,6 +156,7 @@ module PIPExN__pcieVHost
         .pclk       (pclk),
         .nreset     (nreset),
         .Gen2ClkSel (Gen2ClkSel),
+        .PerstN     (PerstN),
         .ClkOut     (  /*LINT:OK*/),  // the test bench makes the clocks
         .RxData     (RxData),
         .RxDataK    (RxDataK),
@@ -185,6 +187,7 @@ module PIPExN__pcieVHost
         .pclk       (pclk),
         .nreset     (nreset),
         .Gen2ClkSel (Gen2ClkSel),
+        .PerstN     (PerstN),
         .ClkOut     (  /*LINT:OK*/),  // the test bench makes the clocks
         .RxData     (RxData),
         .RxDataK    (RxDataK),

@@ -61,17 +61,18 @@ This VIP is used within [openPCIE](https://github.com/chili-chips/openPCIE) (Art
 What it adds to the upstream _pcieVHost_:
 
 #### The Artix-7 RC model
-> pcieVHost set up as the AMD `PCIE_2_1` root port, calibrated against the hard macro. It trains the link, runs the RC firmware's requests and checks the Endpoint against 93 rules of the PCIE spec.
+> pcieVHost set up as the AMD `PCIE_2_1` root port, calibrated against the hard macro. It trains the link, runs the RC firmware's requests and checks the Endpoint against 97 rules of the PCIE spec.
 
 | What it has | Count | Details |
 |---|---|---|
-| Checker rules, each with its PCIe 2.1 section; profiles lite (what a Linux host uses: 73) and full (88) | 88 | [checkers](3.sw/a7rc/README.md#drive-and-check), [profiles](3.sw/a7rc/README.md#profiles-lite-and-full) |
+| Checker rules, each with its PCIe 2.1 section; profiles lite (what a Linux host uses: 82) and full (97) | 97 | [checkers](3.sw/a7rc/README.md#drive-and-check), [profiles](3.sw/a7rc/README.md#profiles-lite-and-full) |
 | Host faults: 12 Data Link (`Faults()`), a framing error, 2 symbol errors on the serial line, 6 Malformed TLPs (`Malformed()`), a Receiver Overflow; requests with the memory space off or AtomicOps (`UrState()`); SKP Ordered Sets of 1 to 5 SKP, TS cut short (`RxFaults()`); odd Completions to the endpoint's reads (`CplRx()`) | 29 | [stimulus](3.sw/a7rc/README.md#drive-and-check) |
 | Stress stages: slow Acks, posted bursts, UpdateFCs held during the EP's DMA, speed changes, Recovery at random points, Recovery with bursts or the DMA in flight | 6 |
 | Soak, on request: N reads at the highest rate, all 32 tags busy (`make SOAK=N`; 20000 reads, 16 a microsecond, about 10 min) | 1 | [stimulus](3.sw/a7rc/README.md#drive-and-check) |
 | Recovery.Idle timeout, on request: the RC withholds Idle data, the EP must time out to Recovery.RcvrLock (`make IDLE_TO=1`; 2-4 ms more) | 1 | [stimulus](3.sw/a7rc/README.md#drive-and-check) |
-| Mutants: broken EP models, each must fail its rule (`make mutants`) | 50 | [the checker against broken endpoints](3.sw/a7rc/README.md#drive-and-check) |
-| PCIe 2.1 Endpoint requirements (chapters 2-7): 135 covered, 37 partly, 38 not covered, 32 n/a | 242 | [coverage and gaps](3.sw/a7rc/COVERAGE.md) |
+| Line noise, on request: random symbols each way, reads outstanding; the EP must recover through Recovery, LinkUp held (`make NOISE=20`) | 1 | [stimulus](3.sw/a7rc/README.md#drive-and-check) |
+| Mutants: broken EP models, each must fail its rule (`make mutants`) | 62 | [the checker against broken endpoints](3.sw/a7rc/README.md#drive-and-check) |
+| PCIe 2.1 Endpoint requirements (chapters 2-7): 151 covered, 34 partly, 26 not covered, 32 n/a | 243 | [coverage and gaps](3.sw/a7rc/COVERAGE.md) |
 
 #### Fixes and new features
 > Gen2 speed change through Recovery, lane reversal and polarity, one electrical-idle rule with no X or Z, transaction taps, fault injection, co-routines in VProc (about 22 times faster), no `#` delays on register outputs (Verilator 2 to 3 times faster; [timescale and delays](2.rtl/README.md#timescale)). Details: [what we added or removed](1.upstream/README.md#pcievhost-what-we-added-or-removed), [the issues we fixed](1.upstream/README.md#simulation-issues).
@@ -115,7 +116,7 @@ How the model attaches to a design, what it exposes, how to build it: [integrati
 | Path | What | License |
 |---|---|---|
 | `2.rtl/` | [integration notes](2.rtl/README.md): three ways to attach, taps, VProc and mem_model, timescale, build defines. Our SystemVerilog: `PIPExN__pcieVHost.sv` (x1/x4, Gen1/Gen2), `pcieVHostPipexN.sv` (our PIPE wrapper for N lanes, derived from upstream's `pcieVHostPipex1`), `PIPEx1__pcieVHost.sv` and `RCPIPEx1__pcieVHost.sv` (x1 Gen1), `pipe_mac_adapter.sv` (MAC side of PIPE), `pipe_phy_core.sv` (PHY side of PIPE), `pipe_x4_view.sv`; `openPCIE_BFM_pkg.sv`, what every model shares, in place of upstream's `` `include `` headers and macros; `bfm.filelist`, all of them in compile order | BSD-3-Clause; `pcieVHostPipexN.sv`, `openPCIE_BFM_pkg.sv` GPL-3.0-or-later |
-| `3.sw/a7rc/` | [the Artix-7 RC model and its 93 rules](3.sw/a7rc/README.md): `VUserMain2.cpp` (VProc node 2), its checker `a7rc_check.cpp`, `ep_dma.h`, `ep_msi.h`, `ep_msg.h` | BSD-3-Clause |
+| `3.sw/a7rc/` | [the Artix-7 RC model and its 97 rules](3.sw/a7rc/README.md): `VUserMain2.cpp` (VProc node 2), its checker `a7rc_check.cpp`, `ep_dma.h`, `ep_msi.h`, `ep_msg.h` | BSD-3-Clause |
 | `3.sw/ltssm/` | the LTSSM helper both nodes link in: `ltssm.c` (ours), `ltssm.c.orig` (upstream), `ltssm-openpcie.patch` | GPL-3.0-or-later |
 | `1.upstream/` | [what we changed in upstream](1.upstream/README.md), and the issues fixed | BSD-3-Clause |
 | `1.upstream/patches/` | our changes to upstream: `pcievhost-taps.patch` (applied at import), `pcievhost-speed.patch`, `vproc-coroutine.patch`, `f_VProc.patch`, `f_mem_model.patch` (applied at build) | GPL-3.0-or-later |
