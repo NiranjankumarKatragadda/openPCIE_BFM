@@ -114,6 +114,19 @@ r=$(grep -a -m1 'RC MODEL RESULT\|time limit' $LOG/lite.log)
 case "$r" in *"RESULT: PASS"*) grep -a -q 'Checker: profile lite:' $LOG/lite.log && ok=1 || ok=0;; *) ok=0;; esac
 report lite $((SECONDS - t0)) $ok "PROFILE=lite" "${r:-no result}"
 
+# The testcases (make CASE=..., 3.sw/a7rc/README.md, Testcases), one run of these stages only: the
+# rules each needs checked at least once, none violated
+t0=$SECONDS
+make --no-print-directory run SIM=verilator "$@" CASE=ur,msi-be,msi-off,cpl-unexp,dllp-rsvd,mps-over,malformed,credits > $LOG/cases.log 2>&1
+r=$(grep -a -m1 'RC MODEL RESULT\|time limit' $LOG/cases.log)
+ok=0
+case "$r" in *"RESULT: PASS"*) ok=1
+    for k in CFG.UR-DETECTED DL.RSVD-RX TL.MPS-SUPPORTED TL.MALFORMED TL.MSI; do
+        grep -a -q -E "${k//./\\.} +[0-9.]+ +[1-9][0-9]* +0 " $LOG/cases.log || ok=0
+    done;;
+esac
+report cases $((SECONDS - t0)) $ok "CASE=ur,msi-be,...,credits" "${r:-no result}"
+
 # Line noise (make NOISE=20): random symbols towards the endpoint, then the RC,
 # reads outstanding; the endpoint recovers through Recovery, LinkUp held
 # (PL.NOISE). At the PIPE, then on the serial line (any 10-bit code: symbol lock lost)

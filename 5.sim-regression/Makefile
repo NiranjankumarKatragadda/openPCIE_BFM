@@ -61,6 +61,9 @@
 #        reads outstanding (PL.NOISE; default 0, off; 20 is past four replay
 #        timers at Gen1), read at run time
 # PROFILE lite or full (default): lite judges only what a Linux host uses
+# CASE   one testcase: after the firmware and the configuration sweep, only
+#        that stage of the tester (3.sw/a7rc/README.md, Testcases), e.g.
+#        CASE=ur; read at run time (A7RC_CASE; default: every stage)
 # RUN_US time limit in us (default 8000; 12000 with IDLE_TO=1 or IFACE=serial, 35000 with
 #        LOCK_TO=1, 70000 with COMPLIANCE=1)
 # SEEDS  make regress: seeds 1 to SEEDS (default 10), REGRESS_JOBS at a time
@@ -98,6 +101,8 @@ BURST  ?= 64
 export A7RC_BURST = $(BURST)
 BURST_ROUNDS ?= 1
 export A7RC_BURST_ROUNDS = $(BURST_ROUNDS)
+CASE   ?=
+export A7RC_CASE = $(CASE)
 ACK    ?=
 START_US ?=
 export A7RC_START_US = $(START_US)
