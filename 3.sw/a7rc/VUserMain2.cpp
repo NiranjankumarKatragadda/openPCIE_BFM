@@ -46,6 +46,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <string>
+#include <unistd.h>
 
 #include "VProcClass.h"
 #include "pcieModelClass.h"
@@ -6082,8 +6083,12 @@ extern "C" void VUserMain2(int node)
         VPrint("\n===> RC MODEL RESULT: PASS\n\n");
     }
     // the report out before the run ends: XSIM may drop what is still buffered
-    // (WRAP=x1 lost its last 100 lines, the result among them)
+    // (WRAP=x1 lost its last 100 lines, the result among them). Its kernel,
+    // xsimk, writes into a pipe, and A7RC=1 lost the report's end there in 2
+    // of 3 regressions: printed after the $finish line, then cut. Half a
+    // second of wall time for the pipe to drain before $finish
     fflush(stdout);
+    usleep(500000);
 
     // PVH_FATAL ends the run through tb.Fatal's $fatal, so make exits non-zero
     vp2->write((errors || result != RESULT_PASS) ? PVH_FATAL : PVH_FINISH, 0, 0);
