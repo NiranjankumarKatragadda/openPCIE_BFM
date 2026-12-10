@@ -71,6 +71,7 @@ void ChkIdleTimeout(const uint64_t ns);             // Recovery.Idle without Idl
 #define CHK_FAULT_UR_DROP    0x80000                // the RC's next MWr goes with the memory space off: a UR, dropped (TL.UR-STATE)
 #define CHK_FAULT_CPL_UNEXP  0x100000               // the RC's next Completion to the endpoint is an Unexpected Completion (TL.CPL-RX)
 #define CHK_FAULT_CPL_LOST   0x200000               // an endpoint read the RC never completes: its Completion Timeout may come any time
+#define CHK_FAULT_DLLP_RSVD  0x400000               // the RC's DLLPs of a reserved Type or VC1-7, until ChkDllpRsvdRx(): discarded by the endpoint (DL.RSVD-RX)
 void ChkOverflow(const unsigned lost);              // ... and that many of them were lost: a Receiver Overflow
 void ChkExpectUrState(const int tag);               // the next request with 'tag' is a UR for the memory space off or an AtomicOp (TL.UR-STATE)
 void ChkMalformedDropped(const int tag);            // the request with 'tag', Malformed by an optional check (6.2.3.4), got no Completion: dropped
@@ -79,6 +80,7 @@ void ChkTsShort(const bool on);                     // the RC cuts TS short (Set
 void ChkFcResync(void);                             // after the Malformed TLPs, the endpoint's credits all back: judged again from now
 void ChkCplEcho(const int k, const bool ok, const unsigned n);   // the endpoint wrote back the data of its read k, as sent or not, n times (TL.CPL-RX)
 bool ChkEpPostCredits(unsigned *hdr, unsigned *data);   // the endpoint's InitFC1-P (0: infinite), once seen
+unsigned ChkRcPostLeft(void);                       // posted header credits the RC has left for the endpoint now (255: infinite)
 void ChkMsiExpect(const uint32_t addr);             // from now, the endpoint writes a marker to 'addr' before each MSI (TL.MSI); 0: no markers
 unsigned ChkMsiSeen(void);                          // MSIs seen: writes to the programmed Message Address
 bool ChkErrMsgPending(void);                        // an error Message still owed (TL.ERR-MSG)
@@ -106,6 +108,8 @@ void ChkLoopback(const bool on, const unsigned n);  // on: the RC as loopback ma
 void ChkCompliance(const bool on);                  // the RC electrically idle from its next LinkUp 0; false: judged (PL.COMPLIANCE)
 void ChkRsvdRx(const bool ok, const char *what);    // requests with reserved bits set handled as without (TL.RSVD-RX)
 void ChkAckRsvd(void);                              // the RC's Ack with reserved bits set (FAULT_TX_ACK_RSVD): no replay of what it Acked by now (DL.RSVD-RX)
+void ChkDllpRsvdRx(const bool ok, const char *what);   // after CHK_FAULT_DLLP_RSVD: no error logged, the link works on, or not (DL.RSVD-RX)
+void ChkReqD3(const bool ok, const char *what);     // no request of the endpoint's in D3hot, or one (TL.REQ-D3)
 void ChkBeRx(const bool ok, const char *what);      // zero-length and non-contiguous Byte Enables honoured, or not (TL.BE-RX)
 void ChkMsi64(const bool got, const uint64_t addr); // an MSI to 'addr', above 4 GB, came after its doorbell, or not (TL.MSI-64)
 
