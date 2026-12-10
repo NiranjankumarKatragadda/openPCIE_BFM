@@ -25,6 +25,8 @@
 # 3.sw/ltssm/ltssm.c, with its LTSSM patch (3.sw/ltssm/README.md).
 # 1.upstream/patches/pcievhost-speed.patch and 1.upstream/patches/vproc-coroutine.patch are applied
 # at build time (4.build/build-vip.sh, VIP_PATCH and VPROC_PATCH).
+# At the end it checks that both still apply to the new import (they hold our
+# fixes of upstream bugs, 1.upstream/README.md).
 #
 # DEPS_WORK (default ~/.cache/openPCIE_BFM-deps) holds the upstream
 # clones. Needs git, patch, sed.
@@ -121,6 +123,20 @@ fi
 # ---- upstream READMEs: centred blocks in <div>, which GitLab also honors ---------
 sed -i -e '/<p align="center">/,/<\/p>/{s#<p align="center">#<div align="center">#;s#</p>#</div>#}' \
   "$D"/{vproc,pcievhost,mem_model}/README.md
+
+# ---- our fixes of upstream bugs: do they still apply? ------------------------
+# pcievhost-speed.patch and vproc-coroutine.patch carry our fixes of upstream
+# bugs (1.upstream/README.md, Simulation issues: Model pcievhost, "fixed here",
+# e.g. 98 and 100). build-vip.sh applies them at build time; check them here, on
+# the new import, so an upgrade stops now, not at the next build. A hunk that
+# no longer applies: upstream changed that code. If upstream fixed the bug, drop
+# the hunk and mark the issue in 1.upstream/README.md; otherwise port it.
+for pp in pcievhost:pcievhost-speed.patch vproc:vproc-coroutine.patch; do
+  if ! patch -s --dry-run -p1 -d "$D/${pp%%:*}" < "$HERE/../1.upstream/patches/${pp#*:}"; then
+    echo "ERROR: 1.upstream/patches/${pp#*:} no longer applies to the new ${pp%%:*}"; exit 1
+  fi
+done
+echo "our patches apply: pcievhost-speed.patch, vproc-coroutine.patch"
 
 echo "imported: VProc $VPROC_REF, pcieVHost $PCIEVHOST_REF, mem_model $MEM_MODEL_REF"
 echo "next: update 1.upstream/vip/README.md, then run the self-test on every simulator"
