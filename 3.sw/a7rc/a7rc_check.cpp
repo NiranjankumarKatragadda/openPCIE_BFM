@@ -2367,7 +2367,12 @@ static void RxTlp(const pPkt_t pkt, const int edb)
     bool     has_data = d[TLP_TYPE_BYTE_OFFSET] & TL_TYPE_WRITE;
     uint32_t lcrc_at  = 15 + 4 * ((has_data ? Len(d) : 0) + TLP_HAS_DIGEST(d) + TLP_HDR_4DW(d));
     std::vector<PktData_t> c = Copy(d);
-    if (c.size() < lcrc_at + 5)
+    // Shorter than its header says: with a good LCRC before END the link layer
+    // takes it (Acked, its sequence number used), and it is a Malformed TLP
+    // (2.2.2), for TL.LENGTH below; only one without room for its header and
+    // LCRC is judged here
+    bool short_tlp = c.size() < lcrc_at + 5;
+    if (short_tlp && c.size() < 15u + 4u * TLP_HDR_4DW(d) + 6u)
     {
         Check(R_LCRC, false, "TLP of %u symbols, LCRC expected at %u", (unsigned)c.size() - 1, lcrc_at);
         return;
@@ -2440,7 +2445,7 @@ static void RxTlp(const pPkt_t pkt, const int edb)
 
         // Transaction Layer rules, once per TLP
         RxTlpHeader(d, c.size() - 1, lcrc_at);
-        if ((H(d, 0) & 0x1e) == 0x0a)
+        if ((H(d, 0) & 0x1e) == 0x0a && !short_tlp)   // a short one's data is not where its header says
         {
             RxCpl(d);
         }
