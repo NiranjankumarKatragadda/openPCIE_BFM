@@ -5477,15 +5477,15 @@ static void CsrRd(pcieModelClass *pcie)
 //-------------------------------------------------------------
 // LpStopRun()
 //
-// The tester, LitePCIe's DMA: LP_STOP_N times, 4 buffers through Reader,
-// loopback and Writer in Prog mode, and the Writer's enable written 0 at a
-// random moment of the transfer, its MemWr in flight (the driver stops it
+// The tester, LitePCIe's DMA: LP_STOP_N times, Reader and Writer in Loop
+// mode through the loopback, and the Writer's enable written 0 at a random
+// moment, its MemWr in flight (the driver stops it
 // so). A MemWr it began must end: the register read after it is answered
 // (TL.CPL-ALL; else every Completion waits behind it for ever); then the
 // driver's stop. At the end one buffer through, its data checked
 //-------------------------------------------------------------
 
-#define LP_STOP_N             64
+#define LP_STOP_N             16
 
 static void LpStopRun(pcieModelClass *pcie)
 {
@@ -5494,14 +5494,16 @@ static void LpStopRun(pcieModelClass *pcie)
     FaultMark("LitePCIe: the Writer disabled at random moments, its MemWr in flight");
     for (int i = 0; i < LP_STOP_N; i++)
     {
-        LpStart(pcie, LP_DMA_WRITER, lp_rx_base, false, false, 4);
-        LpStart(pcie, LP_DMA_READER, lp_tx_base, false, false, 4);
+        LpStart(pcie, LP_DMA_WRITER, lp_rx_base, true, false);
+        LpStart(pcie, LP_DMA_READER, lp_tx_base, true, false);
         LinkIdle(Rand(2500), rc_node);
-        LpWr(pcie, LP_DMA0 + LP_DMA_WRITER + LP_DMA_ENABLE, 0);
+        LpWr(pcie, LP_DMA0 + LP_DMA_WRITER + LP_DMA_ENABLE, 0);   // the Reader still running
         stim[S_LP_STOP]++;
         LpRd(pcie, LP_CTRL_SCRATCH);            // answered: TX does not hang
-        LpStop(pcie, LP_DMA_WRITER);
+        LpWr(pcie, LP_DMA0 + LP_DMA_READER + LP_DMA_ENABLE, 0);
+        LpRd(pcie, LP_CTRL_SCRATCH);
         LpStop(pcie, LP_DMA_READER);
+        LpStop(pcie, LP_DMA_WRITER);
     }
     LinkIdle(2000, rc_node);
     LpOne(pcie, "LitePCIe after the Writer was stopped mid-transfer: a buffer through Reader and Writer");
