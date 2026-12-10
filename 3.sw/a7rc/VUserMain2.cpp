@@ -5971,6 +5971,7 @@ extern "C" void VUserMain2(int node)
             UrState(pcie);
             Odd(pcie);
             Faults(pcie);
+            MpsOver(pcie);                   // Max_Payload_Size above Supported (full)
 #ifndef A7RC_NO_DMA                      // another project's endpoint without DMA
             Dma(pcie);
 #endif
@@ -6016,7 +6017,6 @@ extern "C" void VUserMain2(int node)
             LoopbackStage(pcie);             // the RC as loopback master
             Compliance(pcie);                // make COMPLIANCE=1; off by default
             Perst(pcie);                     // PERST# (make PERST=0 leaves it out)
-            MpsOver(pcie);                   // Max_Payload_Size above Supported (full)
             Malformed(pcie);                 // late: the credits are not judged after some
             Overflow(pcie);                // last: the credits are not defined after it
 #endif
