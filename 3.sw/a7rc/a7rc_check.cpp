@@ -2115,6 +2115,19 @@ static void CplOrder(const PktData_t *d, const Req &r, const uint32_t n, const u
         if (nw != nowrite.end() && !late)
         {
             bool taken = v == nw->second.first && v != e;
+            if (taken && e < 0)
+            {
+                // never written: the byte may hold that value by chance; only
+                // the whole DW, all four of the write's bytes, is evidence
+                uint64_t dw = (r.start + off + i) & ~3ull;
+                for (uint64_t b = dw; b < dw + 4 && taken; b++)
+                {
+                    auto     o = nowrite.find(b);
+                    uint64_t j = b - r.start - off;     // its index in this Completion's data
+                    taken = o != nowrite.end() && b >= r.start + off && j < n &&
+                            (p[skip + j] & 0xff) == o->second.first;
+                }
+            }
             if (!nw_failed)
             {
                 Check(nw->second.second, !taken, "tag %u, address 0x%llx: 0x%02x, the data of a write "
