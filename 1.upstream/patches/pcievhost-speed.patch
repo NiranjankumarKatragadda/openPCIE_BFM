@@ -3337,7 +3337,7 @@
 +        if (len_bad || (state->Endpoint && state->ur_bit))
 +        {
 +            bool ovf = !len_bad && !state->usrconf.DisableFc && RxOverflow(flw, type, payload_length);
-+            uint32_t mps = 128u << ((ReadConfigSpace(state->ur_reg, state->thisnode) >> 5) & 7);
++            uint32_t mps = 128u << ((((ReadConfigSpace(state->ur_reg, state->thisnode) >> 5) & 7) < (ReadConfigSpace(state->ur_reg - 4, state->thisnode) & 7)) ? ((ReadConfigSpace(state->ur_reg, state->thisnode) >> 5) & 7) : (ReadConfigSpace(state->ur_reg - 4, state->thisnode) & 7));   // openPCIE: at most Max_Payload_Size Supported (7.8.4)
 +            uint32_t len = GET_TLP_LENGTH(pkt->data) ? GET_TLP_LENGTH(pkt->data) : 1024;   // 0: 1024 DW
 +            bool lax = (state->fault & FAULT_RX_MALFORMED_OK) != 0;
 +            // openPCIE: a PM or Error Message on a TC other than 0 is Malformed

@@ -396,6 +396,8 @@ extern "C" void VUserMain1(int node)
 #ifdef HM_PROBE
     SetPktMonitor(HmProbeMon, NULL, node);       // the hard macro measured (hm_probe.h)
     SetOsMonitor(HmProbeOs, NULL, node);
+#else
+    SetPktMonitor(EpMsiMon, NULL, node);         // the doorbell's writes as received (ep_msi.h)
 #endif
 #endif
     ep_pcie = pcie;
