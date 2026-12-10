@@ -45,6 +45,8 @@
 #include <random>
 #include <stdlib.h>
 #include <string.h>
+#include <string>
+#include <unistd.h>
 
 #include "VProcClass.h"
 #include "pcieModelClass.h"
@@ -295,6 +297,7 @@ enum
     S_RSVD_TLP, S_RSVD_ACK, S_MSG_TC,
     S_ZERO_LEN, S_BE_NC, S_CPL_TO, S_MSI_64,
     S_CPL_PASS, S_MRRS, S_PERST, S_NOISE,
+    S_DLLP_RSVD, S_MSI_BE, S_MSI_OFF, S_MPS_OVER, S_CPL_UNEXP, S_CSR_RD, S_LP_STOP, S_LP_SHORT, S_REQ_D3,
     S_NUM
 };
 
@@ -327,6 +330,9 @@ static const char *stim_name[S_NUM] =
     "MSIs to a 64-bit Message Address",
     "reads behind the endpoint's writes (D2a)", "the endpoint's reads, MRRS 128 or 256", "PERST# (Fundamental Reset)",
     "line noise, each way (NOISE=US)",
+    "DLLPs of a reserved Type or VC1", "doorbells with partial Byte Enables", "MSI/Bus Master Enable off, an MSI waiting",
+    "Max_Payload_Size over Supported", "Unexpected Completions, nothing read", "LitePCIe register reads, > 1 DW or partial",
+    "LitePCIe Writer stopped mid-transfer", "LitePCIe descriptors of 4 bytes", "D3hot, the DMA running",
 };
 
 static unsigned stim[S_NUM];
@@ -335,6 +341,11 @@ static unsigned stim[S_NUM];
 struct Halt
 {
     uint32_t marker;
+};
+
+// make CASE=<name>: the testcases ran, the rest left out
+struct Done
+{
 };
 
 // The endpoint answers no more: the tester ends, and the run with a verdict,
@@ -5070,6 +5081,621 @@ static void Perst(pcieModelClass *pcie)
     }
     Reenumerate(pcie, "PERST#");
 }
+
+//-------------------------------------------------------------
+// DllpRsvd()
+//
+// The tester: DLLPs the endpoint must discard without further action (3.5.2.2,
+// Table 3-1): a Type of 01h and 11h (reserved: an Ack and a Nak with a VC
+// bit set; as an Ack or Nak they would name a TLP the endpoint never sent, a
+// Data Link Protocol Error), 31h (reserved), and UpdateFC-P, -NP and -Cpl of
+// VC1 with 0 credits (as VC0's they would stop the endpoint's requests and
+// Completions). Then a write, reads, its read back: the link works on;
+// Device Status: no error logged (DL.RSVD-RX, CFG.ERR-STATUS)
+//-------------------------------------------------------------
+
+static void DllpRsvd(pcieModelClass *pcie)
+{
+    const int dc = DevCtlDw(pcie);
+    if (!dc || bar_size[0] < 0x40)
+    {
+        return;
+    }
+    DevStatusCheck(pcie, dc);                   // judged, cleared: what follows starts from 0
+    LinkIdle(4 * RplSym() + a7rc_ack_ticks, rc_node);
+    FaultMark("DLLPs of a reserved Type (01h, 11h, 31h) and UpdateFCs of VC1: discarded");
+    ChkFault(CHK_FAULT_DLLP_RSVD);
+    const int far = (ChkEpNextSeq() + 1000) & 0xfff;   // as an Ack or Nak: 1000 TLPs ahead, never sent
+    // the Type byte whole (sendFC() takes VC0 only): an FC DLLP's layout,
+    // DataFC where an Ack or Nak has its sequence number
+    pcie->sendFC(DL_ACK | 1, 0, 0, far);        // 01h: Ack, VC bit set
+    pcie->sendFC(DL_NAK | 1, 0, 0, far);        // 11h: Nak, VC bit set
+    pcie->sendFC(0x31, 0, 0, 0);                // 31h: Vendor Specific, VC bit set
+    pcie->sendFC(DL_UPDATEFC_P | 1, 0, 0, 0);   // VC1
+    pcie->sendFC(DL_UPDATEFC_NP | 1, 0, 0, 0);
+    pcie->sendFC(DL_UPDATEFC_CPL | 1, 0, 0, 0);
+    stim[S_DLLP_RSVD] += 6;
+    LinkIdle(100, rc_node);
+
+    const uint32_t a     = bar_base[0] + 0x20;
+    PktData_t      w4[4] = {0x6c, 0x7d, 0x8e, 0x9f};
+    pcie->memWrite(a, w4, 4, 0, FW_REQUESTER_ID, SEND);
+    int  errs0 = errors;
+    FaultReads(pcie, 2, "a read after DLLPs of a reserved Type");
+    int  tag = NewTag();
+    pcie->memRead(a, 4, tag, FW_REQUESTER_ID, SEND);
+    int  st  = WaitForCpl(tag, 4, "the write after DLLPs of a reserved Type, read back");
+    bool rd  = st == CPL_SUCCESS && cpl_data[0] == 0x6c && cpl_data[1] == 0x7d && cpl_data[2] == 0x8e && cpl_data[3] == 0x9f;
+    LinkIdle(4 * RplSym() + a7rc_ack_ticks, rc_node);   // past the endpoint's replay timer
+    uint32_t ds = CfgSweepRd(pcie, dc);         // CFG.ERR-STATUS judges it too
+    bool     ok = rd && errors == errs0 && !(ds & 0x00060000);
+    char     what[160];
+    snprintf(what, sizeof what, "DLLPs of a reserved Type and of VC1: read back %s, Device Status 0x%04x (Non-Fatal or Fatal set: taken)",
+             rd ? "good" : "wrong or missing", ds >> 16);
+    ChkDllpRsvdRx(ok, what);
+    DevStatusCheck(pcie, dc);
+}
+
+#ifndef A7RC_NO_MSI
+//-------------------------------------------------------------
+// MsiOn()
+//
+// The MSI Capability programmed as Msi() does (Message Address and Data, one
+// vector), MSI Enable and Bus Master Enable on, the markers expected. Returns
+// its offset, 0 without one; *ctl its first DW as read, *cmd the Command
+//-------------------------------------------------------------
+
+static uint32_t MsiOn(pcieModelClass *pcie, uint32_t *ctl, uint32_t *cmd)
+{
+    uint32_t ptr = CfgSweepRd(pcie, 0x34) & 0xfc;
+    *ctl         = 0;
+    for (int n = 0; n < 48 && ptr >= 0x40; n++)
+    {
+        *ctl = CfgSweepRd(pcie, ptr);
+        if ((*ctl & 0xff) == 0x05)
+        {
+            break;
+        }
+        ptr = (*ctl >> 8) & 0xfc;
+    }
+    if (ptr < 0x40 || (*ctl & 0xff) != 0x05)
+    {
+        VPrint("**** ERROR: RC model: no MSI Capability (build with -DA7RC_NO_MSI for an endpoint without MSI)\n");
+        errors++;
+        return 0;
+    }
+    bool b64 = (*ctl >> 23) & 1;
+    *cmd     = CfgSweepRd(pcie, CFG_COMMAND) & 0xffff;
+    CfgSweepWr(pcie, CFG_COMMAND, *cmd | 0x6);   // Memory Space and Bus Master Enable
+    CfgSweepWr(pcie, ptr + 4, EP_MSI_ADDR);
+    if (b64)
+    {
+        CfgSweepWr(pcie, ptr + 8, 0);
+    }
+    CfgSweepWr(pcie, ptr + (b64 ? 12 : 8), EP_MSI_DATA);
+    CfgSweepWr(pcie, ptr, (*ctl & ~0x00700000u) | 0x00010000);
+    ChkMsiExpect(EP_MSI_MARKER);
+    return ptr;
+}
+
+// MSIs within 'ns' after 'seen': waits for 'want' of them (0: the whole time)
+static unsigned MsiWait(const unsigned seen, const unsigned want, const uint64_t ns)
+{
+    uint64_t t0 = GetLinkTimeNs(rc_node);
+    while ((!want || ChkMsiSeen() < seen + want) && GetLinkTimeNs(rc_node) < t0 + ns)
+    {
+        LinkIdle(100, rc_node);
+    }
+    return ChkMsiSeen() - seen;
+}
+
+//-------------------------------------------------------------
+// MsiBe()
+//
+// The tester: the doorbell (ep_msi.h) takes a whole DW only: writes to it
+// with First DW BE 0011 and 1000 ring nothing, no marker, no MSI; a whole DW
+// after them one MSI (our choice, ep_msi.h; a partial write's other bytes
+// are not the RC's)
+//-------------------------------------------------------------
+
+static void MsiBe(pcieModelClass *pcie)
+{
+    uint32_t ctl, cmd, ptr = MsiOn(pcie, &ctl, &cmd);
+    if (!ptr)
+    {
+        return;
+    }
+    const uint32_t bar0 = bar_base[0] ? bar_base[0] : FW_WINDOW_BASE;
+    FaultMark("the MSI doorbell written with First DW BE 0011 and 1000: no MSI");
+    unsigned  seen = ChkMsiSeen();
+    PktData_t b[4] = {0x4d, 0x53, 0x42, 0x45};
+    pcie->memWrite(bar0 + EP_MSI_DOORBELL + 4 * 5, b, 2, 0, FW_REQUESTER_ID, SEND);       // First DW BE 0011
+    pcie->memWrite(bar0 + EP_MSI_DOORBELL + 4 * 6 + 3, b, 1, 0, FW_REQUESTER_ID, SEND);   // First DW BE 1000
+    stim[S_MSI_BE] += 2;
+    unsigned got = MsiWait(seen, 0, 20000);
+    if (got)
+    {
+        VPrint("**** ERROR: RC model: %u MSI(s) after doorbell writes with First DW BE 0011 and 1000 (ep_msi.h: a whole DW rings)\n",
+               got);
+        errors++;
+    }
+    seen = ChkMsiSeen();
+    MsiRing(pcie, bar0, 7, MSI_MARK(0x400));
+    got = MsiWait(seen, 1, MSI_WAIT_NS);
+    LinkIdle(1000, rc_node);
+    if (ChkMsiSeen() - seen != 1)
+    {
+        VPrint("**** ERROR: RC model: a whole-DW doorbell after the partial ones: %u MSI(s), 1 expected\n", ChkMsiSeen() - seen);
+        errors++;
+    }
+    CfgSweepWr(pcie, ptr, ctl & ~0x00710000u);
+    CfgSweepWr(pcie, CFG_COMMAND, cmd);
+}
+
+//-------------------------------------------------------------
+// MsiOff()
+//
+// The tester: MSI Enable, then Bus Master Enable, cleared while an MSI waits
+// in the endpoint. The RC holds its UpdateFCs and rings the doorbell once more
+// than the endpoint's posted credits take (a marker and an MSI each), so the
+// last MSI waits for a credit; the Configuration Write that clears the bit
+// follows at once. From that write's Completion on no MSI may come (6.1.4,
+// 7.5.1.1: TL.MSI, TL.REQ-BME); the requests behind are answered (a BAR0
+// read, a Configuration Read, the doorbell again: the endpoint dropped the
+// MSI, it is not held for ever); set again, the doorbell works
+//-------------------------------------------------------------
+
+static void MsiOff(pcieModelClass *pcie)
+{
+    const uint32_t bar0 = bar_base[0] ? bar_base[0] : FW_WINDOW_BASE;
+    const int      tick = (GetLinkSpeed(rc_node) == 2) ? 2 : 4;
+    for (int round = 0; round < 2; round++)
+    {
+        uint32_t ctl, cmd, ptr = MsiOn(pcie, &ctl, &cmd);
+        if (!ptr)
+        {
+            return;
+        }
+        LinkIdle(4 * RplSym() + a7rc_ack_ticks, rc_node);   // the credits back
+        unsigned left  = ChkRcPostLeft();
+        unsigned rings = (left > 2 * EP_MSI_SLOTS) ? EP_MSI_SLOTS : left / 2 + 1;
+        FaultMark(round ? "Bus Master Enable cleared while an MSI waits for credits" : "MSI Enable cleared while an MSI waits for credits");
+        HoldFc(20000 / tick, rc_node);
+        stim[S_FC_HOLD]++;
+        for (unsigned i = 0; i < rings; i++)
+        {
+            MsiRing(pcie, bar0, i, MSI_MARK(0x500 + 0x100 * round + i));
+        }
+        if (round)
+        {
+            CfgSweepWr(pcie, CFG_COMMAND, (cmd & ~0x4u) | 0x2);   // Bus Master Enable 0
+        }
+        else
+        {
+            CfgSweepWr(pcie, ptr, ctl & ~0x00710000u);  // MSI Enable 0
+        }
+        stim[S_MSI_OFF]++;
+        unsigned seen = ChkMsiSeen();               // from the Completion on: none
+        uint32_t v;
+        int      errs0 = errors;
+        Request(pcie, TL_MRD32, bar0 + 0x10, 0, &v, 0, "a BAR0 read after the bit was cleared");
+        CfgSweepRd(pcie, CFG_COMMAND);
+        MsiRing(pcie, bar0, rings, MSI_MARK(0x5f0 + round));
+        Request(pcie, TL_MRD32, bar0 + 0x10, 0, &v, 0, "a BAR0 read after a doorbell with the bit cleared");
+        if (errors != errs0)
+        {
+            VPrint("**** ERROR: RC model: the endpoint held its MSI with %s Enable cleared: requests behind it not answered\n",
+                   round ? "Bus Master" : "MSI");
+        }
+        unsigned got = MsiWait(seen, 0, 20000);
+        VPrint("===> RC model: %u ring(s), %u posted header credits left; %u MSI(s) after the %s Enable write completed\n", rings, left,
+               got, round ? "Bus Master" : "MSI");
+        if (got)
+        {
+            VPrint("**** ERROR: RC model: %u MSI(s) after %s Enable was cleared\n", got, round ? "Bus Master" : "MSI");
+            errors++;
+        }
+        // set again: the doorbell works (none owed for the dropped ones)
+        ptr = MsiOn(pcie, &ctl, &cmd);
+        seen = ChkMsiSeen();
+        MsiRing(pcie, bar0, rings + 1, MSI_MARK(0x5f8 + round));
+        if (MsiWait(seen, 1, MSI_WAIT_NS) < 1)
+        {
+            VPrint("**** ERROR: RC model: no MSI for a doorbell after %s Enable was set again\n", round ? "Bus Master" : "MSI");
+            errors++;
+        }
+        LinkIdle(1000, rc_node);
+        CfgSweepWr(pcie, ptr, ctl & ~0x00710000u);
+        CfgSweepWr(pcie, CFG_COMMAND, cmd);
+    }
+}
+#endif
+
+//-------------------------------------------------------------
+// MpsOver()
+//
+// The tester, full: Device Control Max_Payload_Size written one step above
+// Max_Payload_Size Supported (software must not, 7.8.4). A read of that size:
+// the endpoint's Completions at most what it supports (TL.MPS-SUPPORTED); a
+// write one DW over Supported, within what was written: Malformed, dropped,
+// Fatal (TL.MALFORMED, CFG.ERR-STATUS; our choice). Then Device Control as
+// before
+//-------------------------------------------------------------
+
+static void MpsOver(pcieModelClass *pcie)
+{
+    const int dc = DevCtlDw(pcie);
+    if (!dc || bar_size[0] < 0x1000 || FullOnly("Max_Payload_Size written above Max_Payload_Size Supported"))
+    {
+        return;
+    }
+    uint32_t cap = CfgSweepRd(pcie, dc - 4) & 7;
+    uint32_t big = 128u << (cap + 1);
+    unsigned hdr, data;
+    uint32_t over = (128u << cap) + 4;
+    if (cap >= 2 || !ChkEpPostCredits(&hdr, &data) || (data && data * 16 < over))
+    {
+        VPrint("===> RC model: Max_Payload_Size over Supported not tried: Supported %u bytes, posted data credits %u\n", 128u << cap,
+               data);
+        return;
+    }
+    FaultMark("Device Control Max_Payload_Size above Max_Payload_Size Supported");
+    LinkIdle(4 * RplSym() + a7rc_ack_ticks, rc_node);
+    uint32_t v = CfgSweepRd(pcie, dc);
+    CfgSweepWr(pcie, dc, (v & 0x0000ff1f) | ((cap + 1) << 5));   // Device Status written 0: kept
+    stim[S_MPS_OVER]++;
+
+    // a read of 'big' bytes: the endpoint's Completions of what it supports
+    int tag = FreeTag();
+    pcie->memRead(bar_base[0], big, tag, FW_REQUESTER_ID, SEND);
+    WaitTags(&tag, 1, "a read of Max_Payload_Size as written");
+
+    // a write one DW over what it supports: Malformed
+    PktData_t buf[MAX_PAYLOAD_BYTES];
+    for (uint32_t i = 0; i < over; i++)
+    {
+        buf[i] = Rand(256);
+    }
+    FaultMark("a write one DW over Max_Payload_Size Supported, within Device Control's (Malformed)");
+    ChkFault(CHK_FAULT_MALFORMED);
+    pcie->memWrite(bar_base[0], buf, over, 0, FW_REQUESTER_ID, SEND);
+    FaultReads(pcie, 1, "a read after a write over Max_Payload_Size Supported");
+    tag = FreeTag();
+    pcie->memRead(bar_base[0], 64, tag, FW_REQUESTER_ID, SEND);   // its data never read back (TL.MALFORMED)
+    WaitTags(&tag, 1, "a read of the Malformed write's first bytes");
+    CfgSweepWr(pcie, dc, v & 0x0000ffff);
+    DevStatusCheck(pcie, dc);
+}
+
+//-------------------------------------------------------------
+// CplUnexp()
+//
+// The tester: a CplD to the endpoint for a request it never sent (no read of
+// its outstanding): an Unexpected Completion, dropped, no answer, Non-Fatal or
+// Advisory (2.3.2, 6.2.3.2.4: TL.CPL-RX, TL.CPL-MATCH: a Completion back
+// would match no request of the RC's, CFG.ERR-STATUS). Then a read: the
+// endpoint works on
+//-------------------------------------------------------------
+
+static void CplUnexp(pcieModelClass *pcie)
+{
+    const int dc = DevCtlDw(pcie);
+    if (!dc)
+    {
+        return;
+    }
+    DevStatusCheck(pcie, dc);
+    FaultMark("an Unexpected Completion: a CplD for a request the endpoint never sent");
+    PktData_t d[4] = {0x55, 0xaa, 0x55, 0xaa};
+    ChkFault(CHK_FAULT_CPL_UNEXP);
+    pcie->partCompletionDelay(EP_CPL_BASE, d, CPL_SUCCESS, 0xf, 0x0, 1, 1, 0x1d, FW_REQUESTER_ID, (uint32_t)(FW_EP >> 16), false,
+                              false, false);
+    stim[S_CPL_UNEXP]++;
+    LinkIdle(4 * RplSym() + a7rc_ack_ticks, rc_node);
+    FaultReads(pcie, 2, "a read after an Unexpected Completion");
+    DevStatusCheck(pcie, dc);
+}
+
+#ifdef EP_LITEPCIE_CSR
+// The LitePCIe registers, Memory Space and Bus Master Enable, the loopback on
+static void LpOn(pcieModelClass *pcie)
+{
+    lp_csr       = (bar_base[0] ? bar_base[0] : FW_WINDOW_BASE) + EP_LITEPCIE_CSR;
+    uint32_t cmd = CfgSweepRd(pcie, CFG_COMMAND);
+    CfgSweepWr(pcie, CFG_COMMAND, (cmd & 0xffff) | 0x6);
+    LpWr(pcie, LP_DMA0 + LP_DMA_LOOPBACK, 1);
+}
+
+// One descriptor pushed in Prog mode: 'bytes' at 'a', no IRQ
+static void LpPush(pcieModelClass *pcie, const uint32_t eng, const uint64_t a, const uint32_t bytes)
+{
+    const uint32_t b = LP_DMA0 + eng;
+    LpWr(pcie, b + LP_DMA_TABLE_VALUE_HI, LP_DMA_LAST_DISABLE | LP_DMA_IRQ_DISABLE | bytes);
+    LpWr(pcie, b + LP_DMA_TABLE_VALUE_LO, (uint32_t)a);
+    LpWr(pcie, b + LP_DMA_TABLE_WE, (uint32_t)(a >> 32));
+}
+
+// Prog mode, the descriptors pushed: disable, table reset, then 'push'
+template <typename P>
+static void LpProg(pcieModelClass *pcie, const uint32_t eng, const P &push)
+{
+    const uint32_t b = LP_DMA0 + eng;
+    LpWr(pcie, b + LP_DMA_ENABLE, 0);
+    LpWr(pcie, b + LP_DMA_FLUSH, 1);
+    LpWr(pcie, b + LP_DMA_LOOP_PROG_N, 0);
+    push();
+    LpWr(pcie, b + LP_DMA_ENABLE, 1);
+}
+
+// One buffer through Reader, loopback and Writer: its data checked
+static void LpOne(pcieModelClass *pcie, const char *what)
+{
+    LpFill(pcie, 0);
+    LpStart(pcie, LP_DMA_WRITER, lp_rx_base, false, false, 1);
+    LpStart(pcie, LP_DMA_READER, lp_tx_base, false, false, 1);
+    unsigned w  = 0;
+    uint64_t t0 = GetLinkTimeNs(rc_node);
+    while (w < 1 && GetLinkTimeNs(rc_node) < t0 + LP_WAIT_NS)
+    {
+        LinkIdle(100, rc_node);
+        w = LpProgCount(LpRd(pcie, LP_DMA0 + LP_DMA_WRITER + LP_DMA_LOOP_STATUS));
+    }
+    Check(what, w, 1);
+    LpCheck(pcie, 0);
+    LpStop(pcie, LP_DMA_WRITER);
+    LpStop(pcie, LP_DMA_READER);
+}
+
+//-------------------------------------------------------------
+// CsrRd()
+//
+// The tester, an endpoint with LitePCIe's DMA: reads of its registers longer
+// than one DW (64, 40 and 128 DWs of the identifier) and with partial Byte
+// Enables (1 and 2 bytes, 6 across two DWs). The checker judges each
+// Completion: payload at most Max_Payload_Size, split only at the RCB (128
+// bytes), Byte Count and Lower Address by 2.2.9 and Table 2-21, all bytes
+// returned (TL.LENGTH, TL.CPL-FIELDS, TL.CPL-ALL)
+//-------------------------------------------------------------
+
+static void CsrRd(pcieModelClass *pcie)
+{
+    LpOn(pcie);
+    static const struct
+    {
+        uint32_t off, bytes;
+    } rd[] = {{LP_IDENTIFIER, 256}, {LP_IDENTIFIER + 0x74, 160}, {LP_IDENTIFIER + 4, 512}, {LP_CTRL_SCRATCH + 1, 1},
+              {LP_CTRL_SCRATCH, 2}, {LP_CTRL_SCRATCH + 2, 1}, {LP_IDENTIFIER + 1, 6}, {LP_IDENTIFIER + 3, 1}};
+    FaultMark("LitePCIe register reads of 64, 40 and 128 DWs and with partial Byte Enables");
+    for (const auto &r : rd)
+    {
+        int tag = FreeTag();
+        pcie->memRead(lp_csr + r.off, r.bytes, tag, FW_REQUESTER_ID, SEND);
+        WaitTags(&tag, 1, "a LitePCIe register read");
+        stim[S_CSR_RD]++;
+    }
+}
+
+//-------------------------------------------------------------
+// LpStopRun()
+//
+// The tester, LitePCIe's DMA: LP_STOP_N times, Reader and Writer in Loop
+// mode through the loopback, and the Writer's enable written 0 at a random
+// moment, its MemWr in flight (the driver stops it
+// so). A MemWr it began must end: the register read after it is answered
+// (TL.CPL-ALL; else every Completion waits behind it for ever); then the
+// driver's stop. At the end one buffer through, its data checked
+//-------------------------------------------------------------
+
+#define LP_STOP_N             16
+
+static void LpStopRun(pcieModelClass *pcie)
+{
+    LpOn(pcie);
+    LpFill(pcie, 0);
+    FaultMark("LitePCIe: the Writer disabled at random moments, its MemWr in flight");
+    for (int i = 0; i < LP_STOP_N; i++)
+    {
+        LpStart(pcie, LP_DMA_WRITER, lp_rx_base, true, false);
+        LpStart(pcie, LP_DMA_READER, lp_tx_base, true, false);
+        LinkIdle(Rand(2500), rc_node);
+        LpWr(pcie, LP_DMA0 + LP_DMA_WRITER + LP_DMA_ENABLE, 0);   // the Reader still running
+        stim[S_LP_STOP]++;
+        LpRd(pcie, LP_CTRL_SCRATCH);            // answered: TX does not hang
+        LpWr(pcie, LP_DMA0 + LP_DMA_READER + LP_DMA_ENABLE, 0);
+        LpRd(pcie, LP_CTRL_SCRATCH);
+        LpStop(pcie, LP_DMA_READER);
+        LpStop(pcie, LP_DMA_WRITER);
+    }
+    LinkIdle(2000, rc_node);
+    LpOne(pcie, "LitePCIe after the Writer was stopped mid-transfer: a buffer through Reader and Writer");
+}
+
+//-------------------------------------------------------------
+// LpShort()
+//
+// The tester, LitePCIe's DMA: descriptors of 4 bytes, under the 8 bytes
+// LitePCIe moves (its driver never writes one), for the Writer, then for the
+// Reader, each before an ordinary one. The endpoint must send no Malformed
+// TLP for them (a Length 0 is 1024 DW, 2.2.2: TL.LENGTH, TL.MALFORMED-like)
+// and go on: the ordinary buffer goes through, its data checked
+//-------------------------------------------------------------
+
+static void LpShort(pcieModelClass *pcie)
+{
+    LpOn(pcie);
+    for (int eng = 0; eng < 2; eng++)          // 0: a short Writer descriptor, 1: a short Reader one
+    {
+        FaultMark(eng ? "LitePCIe: a Reader descriptor of 4 bytes, then an ordinary one" :
+                        "LitePCIe: a Writer descriptor of 4 bytes, then an ordinary one");
+        LpFill(pcie, 0);
+        const uint64_t rx = lp_rx_base + (eng ? 0 : lp_bytes);   // where the buffer lands
+        LpProg(pcie, LP_DMA_WRITER, [&]() {
+            if (!eng)
+            {
+                LpPush(pcie, LP_DMA_WRITER, lp_rx_base, 4);
+            }
+            LpPush(pcie, LP_DMA_WRITER, rx, lp_bytes);
+        });
+        LpProg(pcie, LP_DMA_READER, [&]() {
+            if (eng)
+            {
+                LpPush(pcie, LP_DMA_READER, lp_tx_base + lp_bytes, 4);
+            }
+            LpPush(pcie, LP_DMA_READER, lp_tx_base, lp_bytes);
+        });
+        stim[S_LP_SHORT]++;
+        unsigned w  = 0;
+        uint64_t t0 = GetLinkTimeNs(rc_node);
+        while (w < 1 && GetLinkTimeNs(rc_node) < t0 + LP_WAIT_NS / 4)
+        {
+            LinkIdle(100, rc_node);
+            w = LpProgCount(LpRd(pcie, LP_DMA0 + LP_DMA_WRITER + LP_DMA_LOOP_STATUS));
+        }
+        unsigned bad = 0;
+        for (unsigned i = 0; i < lp_bytes / 4; i++)
+        {
+            bad += pcie->readRamWord(rx + 4 * i, 1) != LpPattern(0, i);
+        }
+        if (w < 1 || bad)
+        {
+            VPrint("**** ERROR: RC model: LitePCIe after a %s descriptor of 4 bytes: the ordinary buffer %s, %u of %u words wrong\n",
+                   eng ? "Reader" : "Writer", w ? "done" : "never done", bad, lp_bytes / 4);
+            errors++;
+        }
+        LpStop(pcie, LP_DMA_WRITER);
+        LpStop(pcie, LP_DMA_READER);
+    }
+}
+
+//-------------------------------------------------------------
+// ReqD3()
+//
+// The tester, full, LitePCIe's DMA: Reader and Writer in Loop mode, then the
+// endpoint to D3hot, Bus Master Enable still set. From 2 us after the PMCSR
+// write's Completion, 30 us without a request of the endpoint's (TL.REQ-D3,
+// our choice). Then back to D0, as PmL1()
+//-------------------------------------------------------------
+
+static void ReqD3(pcieModelClass *pcie)
+{
+    int pm = Cap(pcie, 0x01);
+    if (!pm || FullOnly("no request in D3hot, Bus Master Enable set"))
+    {
+        return;
+    }
+    LpOn(pcie);
+    LpFill(pcie, 0);
+    LpStart(pcie, LP_DMA_WRITER, lp_rx_base, true, false);
+    LpStart(pcie, LP_DMA_READER, lp_tx_base, true, false);
+    LinkIdle(2000, rc_node);
+    uint32_t pmcsr = CfgSweepRd(pcie, pm + 4);
+    bool     nsr   = (pmcsr & 8) != 0;
+    FaultMark("D3hot with the DMA running and Bus Master Enable set: no request");
+    Request(pcie, TL_CFGWR0, FW_EP | (pm + 4), (pmcsr & 0x0000fffc & ~0x8000u) | 3, NULL, 0, "PowerState D3hot, the DMA running");
+    stim[S_REQ_D3]++;
+    uint64_t t0 = GetLinkTimeNs(rc_node);
+    while (GetLinkTimeNs(rc_node) < t0 + 2000)
+    {
+        LinkIdle(10, rc_node);
+    }
+    unsigned r0, r1, left;
+    ChkEpDma(&r0, &left);
+    while (GetLinkTimeNs(rc_node) < t0 + 32000)
+    {
+        LinkIdle(100, rc_node);
+    }
+    ChkEpDma(&r1, &left);
+    char what[128];
+    snprintf(what, sizeof what, "%u request(s) of the endpoint's in 30 us of D3hot, Bus Master Enable set", r1 - r0);
+    ChkReqD3(r1 == r0, what);
+    Request(pcie, TL_CFGWR0, FW_EP | (pm + 4), pmcsr & 0x0000fffc & ~0x8000u, NULL, 0, "PowerState D0 after the DMA in D3hot");
+    LinkIdle(1000, rc_node);
+    if (!nsr)
+    {
+        ChkFnReset();
+        Reenumerate(pcie, "D3hot to D0 after the DMA, No_Soft_Reset 0");
+        return;
+    }
+    LpStop(pcie, LP_DMA_WRITER);
+    LpStop(pcie, LP_DMA_READER);
+}
+#endif
+
+//-------------------------------------------------------------
+// Cases()
+//
+// make CASE=<name>[,<name>...] (A7RC_CASE): after the firmware, the
+// configuration sweep and Max_Payload_Size, only these stages; the checker
+// judges as always. Names: the stage, in the order of the full run
+//-------------------------------------------------------------
+
+typedef void (*CaseFn)(pcieModelClass *);
+static void HotReset(pcieModelClass *pcie) { LinkReset(pcie, true); }
+static void LinkDisable(pcieModelClass *pcie) { LinkReset(pcie, false); }
+static void StressStage(pcieModelClass *pcie) { Stress(pcie, FW_WINDOW_BASE); }
+static void CreditsRun(pcieModelClass *pcie)       // the posted and non-posted credits run out (Burst, Stream)
+{
+    Burst(pcie);
+    Stream(pcie);
+}
+
+static const struct
+{
+    const char *name;
+    CaseFn      fn;
+} cases[] = {
+    {"stress", StressStage}, {"mix", Mix}, {"soak", Soak}, {"slow-acks", SlowAcks}, {"burst", Burst}, {"stream", Stream},
+    {"credits", CreditsRun}, {"be", ByteEnables}, {"noise", Noise}, {"ur", Unsupported}, {"messages", Messages},
+    {"ur-state", UrState}, {"odd", Odd}, {"faults", Faults},
+#ifndef A7RC_NO_DMA
+    {"dma", Dma},
+#endif
+    {"cpl-rx", CplRx}, {"cpl-unexp", CplUnexp}, {"cpl-to", CplTimeout},
+#ifndef EP_LITEPCIE_CSR
+    {"cpl-pass", CplPass},
+#endif
+    {"mrrs", Mrrs},
+#ifndef A7RC_NO_MSI
+    {"msi", Msi}, {"msi-be", MsiBe}, {"msi-off", MsiOff},
+#endif
+#ifdef EP_LITEPCIE_CSR
+    {"litepcie", LitePcie}, {"csr-rd", CsrRd}, {"lp-stop", LpStopRun}, {"lp-short", LpShort}, {"d3-dma", ReqD3},
+#endif
+    {"idle-to", IdleTimeout}, {"lock-to", LockTimeout}, {"no-skp", NoSkp}, {"speed", Speed}, {"retrain", Retrain},
+    {"retrain-burst", RetrainBurst},
+#ifdef EP_LINK_COUNTERS
+    {"link-counters", LinkCounters},
+#endif
+    {"rx-faults", RxFaults}, {"rx-rules", RxRules}, {"dllp-rsvd", DllpRsvd}, {"rx-l0s", RxL0s}, {"pm-l1", PmL1},
+    {"disable", LinkDisable}, {"hot-reset", HotReset}, {"loopback", LoopbackStage}, {"compliance", Compliance},
+    {"perst", Perst}, {"mps-over", MpsOver}, {"malformed", Malformed}, {"overflow", Overflow},
+};
+
+static void Cases(pcieModelClass *pcie, const char *list)
+{
+    std::string s(list);
+    for (size_t at = 0; at <= s.size();)
+    {
+        size_t      end  = s.find(',', at);
+        std::string name = s.substr(at, (end == std::string::npos ? s.size() : end) - at);
+        at               = (end == std::string::npos) ? s.size() + 1 : end + 1;
+        bool        hit  = false;
+        for (const auto &c : cases)
+        {
+            if (name == c.name)
+            {
+                VPrint("===> RC model: CASE %s\n", c.name);
+                c.fn(pcie);
+                hit = true;
+            }
+        }
+        if (!hit)
+        {
+            VPrint("**** ERROR: RC model: CASE \"%s\": no such testcase in this build (3.sw/a7rc/README.md, Testcases)\n", name.c_str());
+            errors++;
+        }
+    }
+}
 #endif
 
 //-------------------------------------------------------------
@@ -5322,10 +5948,16 @@ extern "C" void VUserMain2(int node)
     if (result == RESULT_PASS)
     {
         tester_on = true;
+        const char *one = getenv("A7RC_CASE");   // make CASE=<name>: that testcase only
         try
         {
             CfgSweep(pcie);
             SetMps(pcie);                    // make MPS=N
+            if (one && *one)
+            {
+                Cases(pcie, one);
+                throw Done();
+            }
             Stress(pcie, FW_WINDOW_BASE);    // BAR0, as Firmware() checked
             Mix(pcie);
             Soak(pcie);                      // make SOAK=N; off by default
@@ -5340,10 +5972,12 @@ extern "C" void VUserMain2(int node)
             UrState(pcie);
             Odd(pcie);
             Faults(pcie);
+            MpsOver(pcie);                   // Max_Payload_Size above Supported (full)
 #ifndef A7RC_NO_DMA                      // another project's endpoint without DMA
             Dma(pcie);
 #endif
             CplRx(pcie);                     // only with an endpoint that reads on EP_CPL_KICK (ep_dma.h)
+            CplUnexp(pcie);                  // an Unexpected Completion, the endpoint having read nothing
             CplTimeout(pcie);                // ... and on EP_CTO_KICK
 #ifndef EP_LITEPCIE_CSR                  // LitePCIe's DMA: in LitePcie()
             CplPass(pcie);                   // ... and writes on EP_PASS_KICK: reads behind its writes (D2a)
@@ -5351,9 +5985,16 @@ extern "C" void VUserMain2(int node)
             Mrrs(pcie);                      // Max_Read_Request_Size 128, 256; Device Control written
 #ifndef A7RC_NO_MSI                      // another project's endpoint without the MSI doorbell
             Msi(pcie);
+#ifndef HM_PROBE                         // the model endpoint's packet monitor is the probe's
+            MsiBe(pcie);                     // doorbells with partial Byte Enables
+            MsiOff(pcie);                    // MSI and Bus Master Enable cleared, an MSI waiting
+#endif
 #endif
 #ifdef EP_LITEPCIE_CSR                   // an endpoint with LitePCIe's DMA (usercode)
             LitePcie(pcie);
+            CsrRd(pcie);                     // its registers read > 1 DW and with partial Byte Enables
+            LpShort(pcie);                   // descriptors of 4 bytes
+            LpStopRun(pcie);                 // the Writer stopped mid-transfer
 #endif
             IdleTimeout(pcie);               // make IDLE_TO=1; off by default
             LockTimeout(pcie);               // make LOCK_TO=1; off by default
@@ -5366,7 +6007,11 @@ extern "C" void VUserMain2(int node)
 #endif
             RxFaults(pcie);                  // after the link counters: Receiver Errors of their own
             RxRules(pcie);                   // Device Numbers, reserved bits
+            DllpRsvd(pcie);                  // DLLPs of a reserved Type or VC1
             RxL0s(pcie);                     // the RC's Tx_L0s
+#ifdef EP_LITEPCIE_CSR
+            ReqD3(pcie);                     // D3hot with the DMA running: no request (full)
+#endif
             PmL1(pcie);                      // D3hot, L1, D0
             LinkReset(pcie, false);          // Link Disable: LinkUp 0, enumerated again
             LinkReset(pcie, true);           // Hot Reset (make HOT_RESET=0 leaves it out)
@@ -5376,6 +6021,9 @@ extern "C" void VUserMain2(int node)
             Malformed(pcie);                 // late: the credits are not judged after some
             Overflow(pcie);                // last: the credits are not defined after it
 #endif
+        }
+        catch (const Done &)
+        {
         }
         catch (const Silent &e)
         {
@@ -5435,8 +6083,12 @@ extern "C" void VUserMain2(int node)
         VPrint("\n===> RC MODEL RESULT: PASS\n\n");
     }
     // the report out before the run ends: XSIM may drop what is still buffered
-    // (WRAP=x1 lost its last 100 lines, the result among them)
+    // (WRAP=x1 lost its last 100 lines, the result among them). Its kernel,
+    // xsimk, writes into a pipe, and A7RC=1 lost the report's end there in 2
+    // of 3 regressions: printed after the $finish line, then cut. Half a
+    // second of wall time for the pipe to drain before $finish
     fflush(stdout);
+    usleep(500000);
 
     // PVH_FATAL ends the run through tb.Fatal's $fatal, so make exits non-zero
     vp2->write((errors || result != RESULT_PASS) ? PVH_FATAL : PVH_FINISH, 0, 0);

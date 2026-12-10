@@ -205,10 +205,11 @@ MUTANTS = [
     ('tl-msi', 'TL.MSI', None, 'lite', [
         ('msi', r'^        pcie->memWrite\(EP_MSI_MARKER, mark, 4, 0, rid, SEND\);$',
          '        // MUTANT: the marker after the MSI', 'replace'),
-        ('msi', r'^        pcie->memWrite\(addr, msg, 4, 0, rid, SEND\);$',
-         '        pcie->memWrite(EP_MSI_MARKER, mark, 4, 0, rid, SEND);   // MUTANT', 'after')]),
+        ('msi', r'^            pcie->memWrite\(addr, msg, 4, 0, rid, SEND\);$',
+         '            pcie->memWrite(EP_MSI_MARKER, mark, 4, 0, rid, SEND);   // MUTANT', 'after')]),
     ('tl-msi-en', 'TL.MSI', None, 'lite', [
-        ('msi', re.escape('(ctl & 0x00010000) && '), '/* MUTANT: MSI Enable ignored */ ', 'replace')]),
+        ('msi', re.escape('(ctl & 0x00010000) && '), '/* MUTANT: MSI Enable ignored */ ', 'replace'),
+        ('msi', re.escape('(pcie->readConfigSpace(ptr) & 0x00010000) && '), '/* MUTANT: MSI Enable ignored */ ', 'replace')]),
     # Messages (the endpoint model's ep_msg.h): no PME_TO_Ack; Set_Slot_Power_Limit
     # captured with value and scale swapped
     ('tl-pme-ack', 'TL.PME-ACK', None, 'full', [

@@ -203,6 +203,7 @@ enum
     R_CFG_DEV_NUM, R_TL_RSVD_RX, R_DL_RSVD_RX, R_PL_LOOPBACK, R_PL_COMPLIANCE, R_PL_RX_L0S,
     R_CPL_TO, R_BE_RX, R_REQ_TAG, R_MSI_64, R_CFG_BAR_PF,
     R_CPL_PASS, R_CFG_DEV_CTL, R_PL_PERST, R_PL_NOISE,
+    R_UR_DETECTED, R_REQ_D3, R_MPS_SUP,
     R_NUM
 };
 
@@ -307,7 +308,7 @@ static Rule rules[R_NUM] =
     {"PM.L23",          "5.3.2.3", FULL, "after its PME_TO_Ack, the endpoint initiates L2/L3 Ready: PM_Enter_L23 (the tester waits 100 us); never without a PME_TO_Ack before"},
     {"CFG.DEV-NUM",     "7.3.1",   FULL, "a Type 0 Configuration Request is completed whatever its Device Number (successfully, for function 0); the numbers of a write captured (2.2.6.2; TL.CPL-ID, TL.REQ-ID)"},
     {"TL.RSVD-RX",      "2.3",     LITE, "a request with reserved header bits set (DW0 byte 1 bits 7, 3, 1) is handled as without them: values in Reserved fields must be ignored by the Receiver; the write lands, the read completes with its data"},
-    {"DL.RSVD-RX",      "3.4.1",   LITE, "an Ack with reserved bits set is taken (Receivers ignore them): the TLPs it acknowledges are not sent again"},
+    {"DL.RSVD-RX",      "3.4.1",   LITE, "an Ack with reserved bits set is taken (Receivers ignore them): the TLPs it acknowledges are not sent again; a DLLP of a reserved Type encoding or of VC1-7 (Table 3-1) is discarded without further action (3.5.2.2, required): no error logged, no credit or Ack taken from it, the link works on"},
     {"PL.LOOPBACK",     "4.2.6.10", FULL, "the endpoint as loopback slave, after the RC's TS1s with Loopback: retransmits what it receives: the RC's Loopback.Active TS1s (N_FTS 1, 2, ...) come back in order, none lost; on the RC's EIOS it goes electrically idle, then trains from Detect"},
     {"PL.COMPLIANCE",   "4.2.6.2.2", FULL, "the endpoint in Polling.Active 24 ms without the RC out of electrical idle goes to Polling.Compliance: the compliance pattern (4.2.8); back to Polling.Active once the RC leaves electrical idle (make COMPLIANCE=1)"},
     {"PL.RX-L0S",       "4.2.6.6.1", FULL, "for an endpoint that advertises L0s support only: the RC's Tx_L0s (EIOS, idle, N_FTS FTS, SKP): the endpoint's receiver takes it, also with L0s disabled in its Link Control (5.4.1.1.1): no Recovery (its TS1) and no Nak, and the reads around it complete"},
@@ -320,6 +321,9 @@ static Rule rules[R_NUM] =
     {"CFG.DEV-CTL",     "7.8.4",   LITE, "Device Control at its first read and after every reset: the error reporting enables, Max_Payload_Size (128 bytes), Phantom Functions Enable, bit 15 0; Max_Read_Request_Size 010b (512 bytes); Enable Relaxed Ordering and Enable No Snoop 1, or hardwired 0 (a 1 written reads 0)"},
     {"PL.PERST",        "4.2.4.7.1", LITE, "a Fundamental Reset in the run (PERST#, 6.6.1): the endpoint sends nothing while it is asserted; once released its first ordered set is a TS1 of Polling (Link and Lane PAD) at 2.5 GT/s (4.2.4.8), no packet before; the first by 20 ms (Detect, 6.6.1)"},
     {"PL.NOISE",        "4.2.4.6", LITE, "line noise (make NOISE=US) towards the endpoint, then towards the RC, reads outstanding: the link back in L0 within 1 ms of its end, LinkUp held (Recovery: 4.2.4.6, the REPLAY_NUM rollover's retraining, 3.5.2.1), every read completed with its data; the link rules not judged from the noise until the link is quiet again"},
+    {"CFG.UR-DETECTED", "7.8.5",   LITE, "Device Status UR Detected set after every Unsupported Request the endpoint received, posted or not, also an Advisory one with Role-Based Error Reporting: logged whatever the error reporting enables (required; CFG.ERR-STATUS takes it either way, Figure 6-2 ends before it)"},
+    {"TL.REQ-D3",       "5.3.1.4.1", FULL, "no request of the endpoint's own (memory, I/O, MSI) while in D3hot, Bus Master Enable set or not, from 2 us after the RC's PMCSR write completed (our choice: 5.3.1.2 and 5.3.1.3 forbid it in D1 and D2 but for PME; 5.3.1.4.1 does not say it of D3hot)"},
+    {"TL.MPS-SUPPORTED", "7.8.4",  FULL, "Device Control Max_Payload_Size written above Max_Payload_Size Supported (Device Capabilities 2:0; software must not, 7.8.4): the endpoint sends no payload over what it supports, and takes a TLP over it as Malformed (TL.MALFORMED; our choice: the spec leaves it undefined)"},
 };
 
 static int PcieCapDw(void);
@@ -620,6 +624,8 @@ static bool     pm_low     = false, pm_low_l23 = false;
 // DL.RSVD-RX: the RC's Ack with reserved bits set (FAULT_TX_ACK_RSVD) and what it Acked
 static bool     ack_rsvd_open = false;
 static int      ack_rsvd_seq  = 0;
+// ... and the RC's DLLPs of a reserved Type or of VC1-7 (CHK_FAULT_DLLP_RSVD)
+static unsigned dllp_rsvd_sent = 0;
 // TL.MALFORMED: a Malformed PME_Turn_Off (TC 1-7): its PME_TO_Ack would show it taken
 static bool     mal_pme       = false;
 // CFG.DEV-CTL: Device Control's next read shows its defaults (the first, and
@@ -1263,6 +1269,13 @@ static void RxTlpHeader(const PktData_t *d, const uint32_t symbols, const uint32
           "Fmt/Type 0x%02x, Length %u DW, %u symbols to END (header: %u); MPS %d, MRRS %u", H(d, 0), (data || type <= 1) ? len : 0,
           symbols, lcrc_at + 5, chk_mps, chk_mrrs);
 
+    // TL.MPS-SUPPORTED: never over Max_Payload_Size Supported, whatever Device Control says
+    if (data && pcap >= 0 && cfg_seen[pcap + 1])
+    {
+        uint32_t sup = 128u << (cfg_first[pcap + 1] & 7);
+        Check(R_MPS_SUP, len * 4 <= sup, "Fmt/Type 0x%02x, Length %u DW, Max_Payload_Size Supported %u bytes", H(d, 0), len, sup);
+    }
+
     Check(R_ECRC, !TLP_HAS_DIGEST(d), "Fmt/Type 0x%02x with TD 1", H(d, 0));
     Check(R_POISON, !(H(d, 2) & 0x40) || data, "Fmt/Type 0x%02x poisoned (EP 1) without data", H(d, 0));
 
@@ -1843,6 +1856,12 @@ static void CfgRead(const int k, const uint32_t v)
             poison_np  = false;
             rxcpl_err_nf = false;
         }
+        // CFG.UR-DETECTED: 7.8.5 logs every UR, Advisory or not (required)
+        if (ur_since)
+        {
+            Check(R_UR_DETECTED, v & 0x00080000, "Device Status 0x%04x after %s Unsupported Request: UR Detected clear",
+                  v >> 16, (ur_since & UR_P) ? "a posted" : "a non-posted");
+        }
         if (!ur_since && ur_clear)
         {
             Check(R_ERR_STATUS, !(v & 0x00080000), "Device Status 0x%04x: UR Detected set, no Unsupported Request since it read 0",
@@ -2096,6 +2115,19 @@ static void CplOrder(const PktData_t *d, const Req &r, const uint32_t n, const u
         if (nw != nowrite.end() && !late)
         {
             bool taken = v == nw->second.first && v != e;
+            if (taken && e < 0)
+            {
+                // never written: the byte may hold that value by chance; only
+                // the whole DW, all four of the write's bytes, is evidence
+                uint64_t dw = (r.start + off + i) & ~3ull;
+                for (uint64_t b = dw; b < dw + 4 && taken; b++)
+                {
+                    auto     o = nowrite.find(b);
+                    uint64_t j = b - r.start - off;     // its index in this Completion's data
+                    taken = o != nowrite.end() && b >= r.start + off && j < n &&
+                            (p[skip + j] & 0xff) == o->second.first;
+                }
+            }
             if (!nw_failed)
             {
                 Check(nw->second.second, !taken, "tag %u, address 0x%llx: 0x%02x, the data of a write "
@@ -2335,7 +2367,12 @@ static void RxTlp(const pPkt_t pkt, const int edb)
     bool     has_data = d[TLP_TYPE_BYTE_OFFSET] & TL_TYPE_WRITE;
     uint32_t lcrc_at  = 15 + 4 * ((has_data ? Len(d) : 0) + TLP_HAS_DIGEST(d) + TLP_HDR_4DW(d));
     std::vector<PktData_t> c = Copy(d);
-    if (c.size() < lcrc_at + 5)
+    // Shorter than its header says: with a good LCRC before END the link layer
+    // takes it (Acked, its sequence number used), and it is a Malformed TLP
+    // (2.2.2), for TL.LENGTH below; only one without room for its header and
+    // LCRC is judged here
+    bool short_tlp = c.size() < lcrc_at + 5;
+    if (short_tlp && c.size() < 15u + 4u * TLP_HDR_4DW(d) + 6u)
     {
         Check(R_LCRC, false, "TLP of %u symbols, LCRC expected at %u", (unsigned)c.size() - 1, lcrc_at);
         return;
@@ -2408,7 +2445,7 @@ static void RxTlp(const pPkt_t pkt, const int edb)
 
         // Transaction Layer rules, once per TLP
         RxTlpHeader(d, c.size() - 1, lcrc_at);
-        if ((H(d, 0) & 0x1e) == 0x0a)
+        if ((H(d, 0) & 0x1e) == 0x0a && !short_tlp)   // a short one's data is not where its header says
         {
             RxCpl(d);
         }
@@ -2531,6 +2568,15 @@ static void RxTlp(const pPkt_t pkt, const int edb)
 
 // ---- RC packets -----------------------------------------------------------
 
+// A DLLP Type of Table 3-1 for VC0: Ack, Nak, PM, Vendor Specific, InitFC1/2
+// and UpdateFC of P, NP, Cpl
+static bool DllpOurs(const int type)
+{
+    bool fc = (type & 0xc0) && (type & 0x30) != 0x30;
+    return type == DL_ACK || type == DL_NAK || type == 0x20 || type == 0x21 || type == 0x23 || type == 0x24 || type == 0x30 ||
+           (fc && !(type & DL_VC_BITS));
+}
+
 static void TxPkt(const pPkt_t pkt)
 {
     const PktData_t *d = pkt->data;
@@ -2559,6 +2605,11 @@ static void TxPkt(const pPkt_t pkt)
         rc_fault_arm &= ~FAULT_TX_BAD_DLLP;     // sent with a bad CRC: the endpoint drops it
         corr_since    = true;                   // its Bad DLLP
         ErrExpect(EM_COR, Now());
+        return;
+    }
+    if (pkt->seq == DLLP_SEQ_ID && (rc_fault_arm & CHK_FAULT_DLLP_RSVD) && !DllpOurs(d[1] & 0xff))
+    {
+        dllp_rsvd_sent++;                       // DL.RSVD-RX: the endpoint discards it; the RC's own view unchanged
         return;
     }
     if (pkt->seq == DLLP_SEQ_ID)
@@ -2652,7 +2703,10 @@ static void TxPkt(const pPkt_t pkt)
         (uint32_t)((H(d, 8) << 8) | H(d, 9)) == (uint32_t)((ep_bus << 8) | (ep_dev << 3)))
     {
         uint32_t bc = ((H(d, 6) & 0xf) << 8) | H(d, 7);
-        ep_np_done += !(H(d, 0) & TL_TYPE_WRITE) || (bc ? bc : 4096) <= Len(d) * 4;
+        if (!(rc_fault_arm & CHK_FAULT_CPL_UNEXP))   // an Unexpected Completion completes none of its requests
+        {
+            ep_np_done += !(H(d, 0) & TL_TYPE_WRITE) || (bc ? bc : 4096) <= Len(d) * 4;
+        }
         // TL.REQ-TAG: its tag free again after its last Completion (its bytes
         // from the Lower Address on are all that is left)
         if (!(H(d, 0) & TL_TYPE_WRITE) || (bc ? bc : 4096) <= Len(d) * 4 - (H(d, 11) & 3))
@@ -3974,6 +4028,15 @@ bool ChkErrMsgPending(void)
     return err_pend[EM_COR] || err_pend[EM_NF] || err_pend[EM_FATAL];
 }
 
+unsigned ChkRcPostLeft(void)
+{
+    if (!rc_fc_valid[FC_POST] || rc_lim_hdr[FC_POST] == FC_INFINITE_CREDITS)
+    {
+        return 255;
+    }
+    return (rc_lim_hdr[FC_POST] - ep_cons_hdr[FC_POST]) & 0xff;
+}
+
 bool ChkEpPostCredits(unsigned *hdr, unsigned *data)
 {
     *hdr  = ep_init1_hdr[FC_POST];
@@ -4217,6 +4280,18 @@ bool ChkCtoSeen(uint64_t *t0)
 {
     *t0 = cto_n ? cto_t0 : 0;
     return cto_seen != 0;
+}
+
+void ChkDllpRsvdRx(const bool ok, const char *what)
+{
+    rc_fault_arm &= ~CHK_FAULT_DLLP_RSVD;
+    Check(R_DL_RSVD_RX, ok && dllp_rsvd_sent, "%s", dllp_rsvd_sent ? what : "no DLLP of a reserved Type or VC1-7 sent");
+    dllp_rsvd_sent = 0;
+}
+
+void ChkReqD3(const bool ok, const char *what)
+{
+    Check(R_REQ_D3, ok, "%s", what);
 }
 
 void ChkAckRsvd(void)
