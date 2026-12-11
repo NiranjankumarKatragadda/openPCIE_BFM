@@ -7,12 +7,19 @@ SIM ?= verilator
 TOPLEVEL_LANG = verilog
 OC_RTL ?= $(HOME)/openCologne-PCIE
 DUT_FILELIST ?=
-DUT_WRAPPER ?= ./cocotb_tl_trn_wrap.sv
+DUT_WRAPPER ?= $(CURDIR)/cocotb_tl_trn_wrap.sv
+
+# A relative DUT_FILELIST or DUT_WRAPPER is taken from the caller's folder:
+# make keeps it in $(PWD) through -C
+caller_path = $(abspath $(if $(filter /%,$(1)),,$(PWD)/)$(1))
+ifneq ($(strip $(DUT_FILELIST)),)
+  override DUT_FILELIST := $(call caller_path,$(strip $(DUT_FILELIST)))
+endif
+ifneq ($(strip $(DUT_WRAPPER)),)
+  override DUT_WRAPPER := $(call caller_path,$(strip $(DUT_WRAPPER)))
+endif
 
 ifneq ($(strip $(DUT_FILELIST)),)
-  ifeq ($(filter /%,$(strip $(DUT_FILELIST))),)
-    $(error DUT_FILELIST=$(DUT_FILELIST) must be an absolute path)
-  endif
   ifeq ($(wildcard $(DUT_FILELIST)),)
     $(error DUT_FILELIST=$(DUT_FILELIST) not found)
   endif
@@ -29,7 +36,7 @@ else
   OC_RENDER = $(OC_RTL)/4.build/hw_build/filelist.sh
   OC_MISSING := $(strip $(foreach f,$(OC_LISTS) $(OC_RENDER),$(if $(wildcard $(f)),,$(f))))
   ifneq ($(OC_MISSING),)
-    $(error OC_RTL=$(OC_RTL) lacks $(OC_MISSING): pass OC_RTL=/path/to/openCologne-PCIE or DUT_FILELIST=/abs/path/to/dut.f)
+    $(error OC_RTL=$(OC_RTL) lacks $(OC_MISSING): pass OC_RTL=/path/to/openCologne-PCIE or DUT_FILELIST=path/to/dut.f)
   endif
   DUT_SRCS := $(shell bash $(OC_RENDER) $(OC_LISTS) || echo OC_RENDER_FAILED)
   ifneq ($(filter OC_RENDER_FAILED,$(DUT_SRCS)),)
@@ -38,7 +45,7 @@ else
 endif
 
 ifeq ($(strip $(DUT_WRAPPER)),)
-  $(error DUT_WRAPPER must not be empty (pass DUT_WRAPPER=/path/to/dut_trn_wrap.sv))
+  $(error DUT_WRAPPER must not be empty (pass DUT_WRAPPER=path/to/dut_trn_wrap.sv))
 endif
 ifeq ($(wildcard $(DUT_WRAPPER)),)
   $(error DUT_WRAPPER=$(DUT_WRAPPER) not found)
@@ -59,8 +66,8 @@ include $(shell cocotb-config --makefiles)/Makefile.sim
 .PHONY: sim-all
 sim-all:
 	@status=0; \
-	$(MAKE) sim || status=1; \
+	$(MAKE) sim DUT_FILELIST="$(DUT_FILELIST)" DUT_WRAPPER="$(DUT_WRAPPER)" || status=1; \
 	if [ -z "$(strip $(DUT_FILELIST))" ]; then \
-		$(MAKE) sim DUT_WRAPPER=./cocotb_dll_tl_trn_wrap.sv COCOTB_TEST_MODULES=test_dll_rc SIM_BUILD=../work/cocotb_dll COCOTB_RESULTS_FILE=../work/cocotb_dll/results.xml || status=1; \
+		$(MAKE) sim DUT_WRAPPER=$(CURDIR)/cocotb_dll_tl_trn_wrap.sv COCOTB_TEST_MODULES=test_dll_rc SIM_BUILD=../work/cocotb_dll COCOTB_RESULTS_FILE=../work/cocotb_dll/results.xml || status=1; \
 	fi; \
 	exit $$status

@@ -25,9 +25,11 @@ Run `make -C 5.sim-regression cocotb OC_RTL=/path/to/openCologne-PCIE` (`OC_RTL`
 
 To test a different endpoint without editing `test_trn_rc.py`, pass a file list and a TRN-port wrapper module on the command line:
 
-- `DUT_FILELIST=/abs/path/to/dut.f`: Plain list of RTL source files (must be an absolute path; `#` and `//` comments ignored; relative entries inside the `.f` file are resolved against the `.f` file's directory; `-`/`+` flags are rejected). Overrides `OC_RTL`.
-- `DUT_WRAPPER=/path/to/dut_trn_wrap.sv`: Wrapper instantiating the DUT with the TRN ports expected by `test_trn_rc.py` (defaults to `./cocotb_tl_trn_wrap.sv`; must not be empty).
+- `DUT_FILELIST=path/to/dut.f`: Plain list of RTL source files (`#` and `//` comments ignored; relative entries inside the `.f` file are resolved against the `.f` file's directory; `-`/`+` flags are rejected). Overrides `OC_RTL`.
+- `DUT_WRAPPER=path/to/dut_trn_wrap.sv`: Wrapper instantiating the DUT with the TRN ports expected by `test_trn_rc.py` (defaults to `cocotb/cocotb_tl_trn_wrap.sv`; must not be empty).
 - `TOPLEVEL=dut_trn_wrap`: Top-level module name (defaults to the basename of `DUT_WRAPPER`).
+
+Relative paths are taken from the folder you run `make` in, also through `make -C`, `make sanity` and `make regression`; for example `make -C 5.sim-regression cocotb DUT_FILELIST=my_ep/dut.f DUT_WRAPPER=my_ep/dut_trn_wrap.sv` from the repo root. With `DUT_FILELIST`, `sim-all` runs `test_trn_rc` only: the DLL suite below wraps openCologne-PCIE's `dll_top` and is skipped.
 
 ## Unsupported Endpoint Features (as found at `openCologne-PCIE` `8393d36`, not rechecked since)
 
@@ -52,5 +54,5 @@ This suite is `openCologne-PCIE`-specific (`dll_top`): `cocotb_dll_tl_trn_wrap.s
 make -C 5.sim-regression/cocotb sim-all
 
 # Run only the DLL suite with Verilator
-make -C 5.sim-regression/cocotb sim DUT_WRAPPER=./cocotb_dll_tl_trn_wrap.sv COCOTB_TEST_MODULES=test_dll_rc SIM_BUILD=../work/cocotb_dll
+make -C 5.sim-regression/cocotb sim DUT_WRAPPER=5.sim-regression/cocotb/cocotb_dll_tl_trn_wrap.sv COCOTB_TEST_MODULES=test_dll_rc SIM_BUILD=../work/cocotb_dll
 ```

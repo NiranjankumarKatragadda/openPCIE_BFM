@@ -11,6 +11,11 @@
 # Usage: bash run-sanity.sh [make variables, e.g. SEED=2]
 
 set -u
+# A relative DUT_FILELIST or DUT_WRAPPER is taken from the caller's folder
+for v in DUT_FILELIST DUT_WRAPPER; do
+    p=${!v:-}
+    [ -n "$p" ] && [ "${p#/}" = "$p" ] && export "$v=$PWD/$p"
+done
 cd "$(dirname "$0")"
 LOG=work/logs/sanity
 mkdir -p $LOG
